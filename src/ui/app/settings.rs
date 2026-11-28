@@ -12,7 +12,7 @@
 //! connected falls back to the default.
 
 use super::*;
-use gpui::{anchored, deferred, relative};
+use gpui::{Div, anchored, deferred, relative};
 
 pub(super) const SETTINGS_CONTEXT: &str = "Settings";
 
@@ -27,6 +27,12 @@ pub(super) fn step_still(secs: u32, by: i64) -> u32 {
 /// The seconds typed so far after `key` (a digit or backspace); `None`
 /// when the key does not edit a number.
 pub(super) fn type_still(typed: &str, key: &str) -> Option<String> {
+    type_number(typed, key, MAX_STILL_SECONDS)
+}
+
+/// The number typed so far after `key` (a digit or backspace), at most
+/// `max`; `None` when the key does not edit a number.
+pub(super) fn type_number(typed: &str, key: &str, max: u32) -> Option<String> {
     let mut typed = typed.to_string();
     match key {
         "backspace" => {
@@ -37,8 +43,8 @@ pub(super) fn type_still(typed: &str, key: &str) -> Option<String> {
                 typed.clear();
             }
             typed.push_str(d);
-            if typed.parse::<u32>().is_ok_and(|v| v > MAX_STILL_SECONDS) {
-                typed = MAX_STILL_SECONDS.to_string();
+            if typed.parse::<u32>().is_ok_and(|v| v > max) {
+                typed = max.to_string();
             }
         }
         _ => return None,
@@ -50,22 +56,79 @@ fn still_label(secs: u32) -> String {
     if secs == 0 { "Until skipped".into() } else { format!("{secs} s") }
 }
 
-/// Settings rows: upscaling, stills, the dissolve, one per display, then
-/// the audio output.
+/// Settings rows: upscaling, stills, the dissolve, one per display, the
+/// audio output, then remote control's. Each tab shows a run of them.
+pub(super) const STILL_ROW: usize = 1;
 const DISSOLVE_ROW: usize = 2;
 const FIRST_SCREEN_ROW: usize = 3;
+
+/// The settings' tabs, picked on the left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    Playback,
+    Outputs,
+    Remote,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 3] = [SettingsTab::Playback, SettingsTab::Outputs, SettingsTab::Remote];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Playback => "Playback",
+            SettingsTab::Outputs => "Outputs",
+            SettingsTab::Remote => "Remote",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            SettingsTab::Playback => Icon::Film,
+            SettingsTab::Outputs => Icon::Display,
+            SettingsTab::Remote => Icon::Remote,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            SettingsTab::Playback => "settings-tab-playback",
+            SettingsTab::Outputs => "settings-tab-outputs",
+            SettingsTab::Remote => "settings-tab-remote",
+        }
+    }
+
+    /// The rows it shows, with `screens` displays connected.
+    fn rows(self, screens: usize) -> std::ops::Range<usize> {
+        let first_remote = FIRST_SCREEN_ROW + screens + 1;
+        match self {
+            SettingsTab::Playback => 0..FIRST_SCREEN_ROW,
+            SettingsTab::Outputs => FIRST_SCREEN_ROW..first_remote,
+            SettingsTab::Remote => first_remote..first_remote + remote::ROWS,
+        }
+    }
+
+    /// The tab `by` along, wrapping.
+    fn step(self, by: isize) -> SettingsTab {
+        let at = Self::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        Self::ALL[(at + by).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
 
 /// How often the connected displays are checked, so an output display
 /// plugged in or out is noticed.
 const DISPLAY_POLL: Duration = Duration::from_millis(500);
 
 pub(super) struct SettingsScreen {
+    pub(super) tab: SettingsTab,
+    /// A row of the tab's.
     pub(super) selected: usize,
     /// Digits typed into the still duration, while editing it.
     pub(super) typed: Option<String>,
     /// The audio output list, while it is open: the highlighted choice
     /// (0 for the system default, then one per device).
     pub(super) audio_menu: Option<usize>,
+    /// The row whose help is open.
+    pub(super) help: Option<usize>,
 }
 
 /// A connected display, as the settings name it.
@@ -101,6 +164,21 @@ fn plan(chosen: &[String], connected: &[&str], open: &[&str]) -> (Vec<String>, V
 
 fn display_for(uuid: &str, cx: &App) -> Option<DisplayId> {
     cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == uuid)).map(|d| d.id())
+}
+
+/// A tick box; dim when it can't be changed.
+pub(super) fn checkbox(on: bool, enabled: bool) -> Div {
+    div()
+        .size(px(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(if on { Theme::accent() } else { Theme::border() })
+        .when(!enabled, |el| el.opacity(0.4))
+        .when(on, |el| el.bg(Theme::accent()).child(icon(Icon::Check, px(12.), Theme::editor_bg())))
 }
 
 impl MediaPlayer {
@@ -156,6 +234,7 @@ impl MediaPlayer {
         if self.output_setting.is_empty() {
             if self.settings.is_none() {
                 self.open_settings(&OpenSettings, window, cx);
+                self.settings_tab(SettingsTab::Outputs, window, cx);
             }
             return;
         }
@@ -391,17 +470,38 @@ impl MediaPlayer {
         }
         self.picker = None;
         self.refresh_audio_devices();
-        self.settings = Some(SettingsScreen { selected: 0, typed: None, audio_menu: None });
+        self.settings = Some(SettingsScreen { tab: SettingsTab::Playback, selected: 0, typed: None, audio_menu: None, help: None });
         window.focus(&self.settings_focus);
         cx.notify();
     }
 
     /// Select a settings row, ending any typing.
-    fn settings_select(&mut self, ix: usize) {
+    pub(super) fn settings_select(&mut self, ix: usize) {
         if let Some(s) = self.settings.as_mut() {
             s.selected = ix;
             s.typed = None;
             s.audio_menu = None;
+            s.help = None;
+        }
+    }
+
+    /// Show a tab, its first row selected.
+    pub(super) fn settings_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
+        let screens = self.screens(window, cx).len();
+        if let Some(s) = self.settings.as_mut() {
+            s.tab = tab;
+            s.selected = tab.rows(screens).start;
+            s.typed = None;
+            s.audio_menu = None;
+            s.help = None;
+            self.settings_scroll.scroll_to_item(0);
+            cx.notify();
+        }
+    }
+
+    fn settings_step_tab(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.settings.as_ref().map(|s| s.tab.step(by)) {
+            self.settings_tab(tab, window, cx);
         }
     }
 
@@ -421,17 +521,31 @@ impl MediaPlayer {
             cx.notify();
             return;
         }
-        let len = (FIRST_SCREEN_ROW + self.screens(window, cx).len() + 1) as isize;
-        if let Some(s) = self.settings.as_mut()
-            && len > 0
-        {
-            s.selected = (s.selected as isize + by).rem_euclid(len) as usize;
+        let screens = self.screens(window, cx).len();
+        let first_remote = FIRST_SCREEN_ROW + screens + 1;
+        if let Some(s) = self.settings.as_mut() {
+            // Up and Down stay in the tab, wrapping.
+            let rows = s.tab.rows(screens);
+            let at = s.selected.clamp(rows.start, rows.end - 1) - rows.start;
+            s.selected = rows.start + (at as isize + by).rem_euclid(rows.len() as isize) as usize;
             s.typed = None;
+            s.help = None;
+            // Keep the row's section in view: each section is one child of
+            // the tab's body.
+            let section = match s.selected {
+                ix if ix < FIRST_SCREEN_ROW => ix,
+                ix if ix < first_remote - 1 => 0,
+                ix if ix < first_remote => 1,
+                ix if ix - first_remote == remote::OSC_ROW => 0,
+                ix if ix - first_remote >= remote::MSC_ROW => 2,
+                _ => 1,
+            };
+            self.settings_scroll.scroll_to_item(section);
             cx.notify();
         }
     }
 
-    fn settings_toggle(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn settings_toggle(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         // Enter in the open audio output list picks the highlighted one.
         if let Some(at) = self.settings.as_ref().and_then(|s| s.audio_menu) {
             self.pick_audio(at, window, cx);
@@ -461,7 +575,9 @@ impl MediaPlayer {
             _ => {
                 let screens = self.screens(window, cx);
                 let first_audio = FIRST_SCREEN_ROW + screens.len();
-                if ix == first_audio {
+                if ix > first_audio {
+                    self.remote_toggle(ix - first_audio - 1, was_typing.is_some(), cx);
+                } else if ix == first_audio {
                     self.toggle_audio_menu(cx);
                 } else if let Some(screen) = screens.into_iter().nth(ix - FIRST_SCREEN_ROW) {
                     self.toggle_output(screen.uuid, window, cx);
@@ -471,9 +587,14 @@ impl MediaPlayer {
     }
 
     /// Left and Right: a second less or more on the stills row, half a
-    /// second on the dissolve's.
-    fn settings_adjust(&mut self, by: i64, cx: &mut Context<Self>) {
+    /// second on the dissolve's; a step on remote control's.
+    fn settings_adjust(&mut self, by: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let first_remote = FIRST_SCREEN_ROW + self.screens(window, cx).len() + 1;
         match self.settings.as_mut() {
+            Some(s) if s.selected >= first_remote => {
+                let row = s.selected - first_remote;
+                self.remote_adjust(row, by, cx);
+            }
             Some(s) if s.selected == 1 => {
                 s.typed = None;
                 self.set_still_seconds(step_still(self.still_seconds, by), cx);
@@ -483,14 +604,23 @@ impl MediaPlayer {
         }
     }
 
-    /// Digits typed while the stills row is selected set the seconds
-    /// directly; Backspace deletes one. Applied as you type.
-    fn settings_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Digits typed while the stills row (or a remote number) is selected
+    /// set it directly; Backspace deletes one. Applied as you type.
+    fn settings_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
             return;
         }
-        let Some(s) = self.settings.as_mut().filter(|s| s.selected == 1) else { return };
+        let first_remote = FIRST_SCREEN_ROW + self.screens(window, cx).len() + 1;
+        if let Some(row) = self.settings.as_ref().and_then(|s| s.selected.checked_sub(first_remote))
+            && remote::typed_row(row)
+        {
+            if self.remote_type(row, &ks.key, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let Some(s) = self.settings.as_mut().filter(|s| s.selected == STILL_ROW) else { return };
         let Some(typed) = type_still(s.typed.as_deref().unwrap_or(""), &ks.key) else { return };
         let secs = typed.parse().unwrap_or(0);
         s.typed = Some(typed);
@@ -502,20 +632,11 @@ impl MediaPlayer {
         let settings = self.settings.as_ref()?;
         let screens = self.screens(window, cx);
         let first_audio = FIRST_SCREEN_ROW + screens.len();
-        let selected = settings.selected.min(first_audio);
-        let checkbox = |on: bool, enabled: bool| {
-            div()
-                .size(px(14.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(if on { Theme::accent() } else { Theme::border() })
-                .when(!enabled, |el| el.opacity(0.4))
-                .when(on, |el| el.bg(Theme::accent()).child(icon(Icon::Check, px(12.), Theme::editor_bg())))
-        };
+        let first_remote = first_audio + 1;
+        let tab = settings.tab;
+        let rows = tab.rows(screens.len());
+        let selected = settings.selected.clamp(rows.start, rows.end - 1);
+        let [osc_section, dmx_section, msc_section] = self.render_remote_settings(first_remote, selected, settings.typed.as_deref(), settings.help, cx);
 
         // Upscaling: row 0.
         let upscaler = upscale::available();
@@ -532,7 +653,7 @@ impl MediaPlayer {
             .when(upscaler.is_some(), |el| el.hover(|s| s.bg(Theme::hover())).cursor_pointer())
             .on_click(cx.listener(|this, _, window, cx| this.settings_toggle(0, window, cx)))
             .child(checkbox(self.upscaling && upscaler.is_some(), upscaler.is_some()))
-            .child(div().flex_1().min_w_0().truncate().text_color(Theme::text()).child("Upscale video"));
+            .child(one_line(div().text_color(Theme::text()).child("Upscale video")));
         let upscale_detail = match upscaler {
             Some(name) => format!("Upscales using {name}"),
             None => "No supported GPU".into(),
@@ -552,7 +673,7 @@ impl MediaPlayer {
             .rounded(px(4.))
             .text_sm()
             .when(selected == 1, |el| el.bg(Theme::selected()))
-            .child(div().flex_1().min_w_0().truncate().text_color(Theme::text()).child("Show stills for"))
+            .child(one_line(div().text_color(Theme::text()).child("Show stills for")))
             .child(icon_button("still-less", Icon::Minus, false, cx.listener(move |this, _, _, cx| {
                 this.settings_select(1);
                 this.set_still_seconds(step_still(secs, -1), cx)
@@ -606,7 +727,7 @@ impl MediaPlayer {
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.settings_toggle(DISSOLVE_ROW, window, cx)))
             .child(checkbox(self.dissolve, true))
-            .child(div().flex_1().min_w_0().truncate().text_color(Theme::text()).child("Dissolve between entries"))
+            .child(one_line(div().text_color(Theme::text()).child("Dissolve between entries")))
             .child(div().debug_selector(|| "dissolve-less".into()).child(icon_button("dissolve-less", Icon::Minus, false, cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.settings_select(DISSOLVE_ROW);
@@ -649,7 +770,7 @@ impl MediaPlayer {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| this.settings_toggle(ix, window, cx)))
                 .child(checkbox(on, true))
-                .child(div().flex_1().min_w_0().truncate().text_color(Theme::text()).child(screen.label.clone()))
+                .child(one_line(div().text_color(Theme::text()).child(screen.label.clone())))
                 .child(div().flex_none().text_xs().text_color(Theme::text_placeholder()).child(self.screen_detail(screen)))
         };
         let choices = screens.iter().enumerate().map(|(ix, s)| row(ix, s)).collect::<Vec<_>>();
@@ -674,7 +795,7 @@ impl MediaPlayer {
             .hover(|s| s.bg(Theme::hover()))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.settings_toggle(first_audio, window, cx)))
-            .child(div().flex_1().min_w_0().truncate().text_color(Theme::text()).child(audio_options[current].1.clone()))
+            .child(one_line(div().text_color(Theme::text()).child(audio_options[current].1.clone())))
             .child(icon(Icon::ChevronDown, px(14.), Theme::text_muted()));
         let audio_menu = settings.audio_menu.map(|highlighted| {
             let items = audio_options.iter().enumerate().map(|(ix, (_, name))| {
@@ -694,7 +815,7 @@ impl MediaPlayer {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| this.pick_audio(ix, window, cx)))
                     .child(div().size(px(14.)).flex_none().when(ix == current, |el| el.child(icon(Icon::Check, px(14.), Theme::accent()))))
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(one_line(div().child(name.clone())))
             });
             // Just under the button, over whatever is below it.
             div().absolute().top(relative(1.)).left_0().child(deferred(
@@ -729,8 +850,105 @@ impl MediaPlayer {
             ))
         });
 
+        let upscale_section = div()
+            .px(px(12.))
+            .pt(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Upscaling"))
+            .child(upscale_row)
+            .child(div().px(px(8.)).text_xs().text_color(Theme::text_muted()).child(upscale_detail))
+            .when_some(upscale_now, |el, now| el.child(div().px(px(8.)).text_xs().text_color(Theme::text_placeholder()).child(format!("Now: {now}"))));
+        let still_section = div()
+            .px(px(12.))
+            .pt(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Stills"))
+            .child(still_row);
+        let dissolve_section = div()
+            .px(px(12.))
+            .pt(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Transitions"))
+            .child(dissolve_row);
+        let outputs_section = div()
+            .px(px(12.))
+            .pt(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Outputs"))
+            .child(
+                div()
+                    .pb(px(6.))
+                    .text_xs()
+                    .text_color(Theme::text_muted())
+                    .child("Show video full screen on these displays."),
+            )
+            .children(choices)
+            .when(!self.outputs_on && !self.output_setting.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .text_xs()
+                        .text_color(Theme::warning())
+                        .child(format!("Outputs are off ({})", window.keystroke_text_for(&ToggleOutputs))),
+                )
+            });
+        let audio_section = div()
+            .px(px(12.))
+            .pt(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Audio output"))
+            .child(div().relative().child(audio_button).children(audio_menu))
+            .when(!chosen_connected, |el| {
+                el.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .text_xs()
+                        .text_color(Theme::warning())
+                        .child("Chosen output not connected. Using the system default."),
+                )
+            });
+        let sections: Vec<AnyElement> = match tab {
+            SettingsTab::Playback => vec![upscale_section.into_any_element(), still_section.into_any_element(), dissolve_section.into_any_element()],
+            SettingsTab::Outputs => vec![outputs_section.into_any_element(), audio_section.into_any_element()],
+            SettingsTab::Remote => vec![osc_section, dmx_section, msc_section],
+        };
+        let tabs = SettingsTab::ALL.map(|t| {
+            let id = t.id();
+            let on = t == tab;
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .h(px(30.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(4.))
+                .text_sm()
+                .text_color(if on { Theme::text() } else { Theme::text_muted() })
+                .when(on, |el| el.bg(Theme::selected()))
+                .hover(|s| s.bg(Theme::hover()))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| this.settings_tab(t, window, cx)))
+                .child(icon(t.icon(), px(14.), if on { Theme::accent() } else { Theme::text_muted() }))
+                .child(t.label())
+        });
+
         let panel = div()
             .id("settings")
+            .debug_selector(|| "settings".into())
             .key_context(SETTINGS_CONTEXT)
             .track_focus(&self.settings_focus)
             .on_action(cx.listener(|this, _: &PickerUp, window, cx| this.settings_move(-1, window, cx)))
@@ -740,22 +958,25 @@ impl MediaPlayer {
                 this.settings_toggle(ix, window, cx)
             }))
             .on_action(cx.listener(|this, _: &PickerDismiss, window, cx| {
-                // Escape closes the audio output list first.
-                match this.settings.as_mut().filter(|s| s.audio_menu.is_some()) {
+                // Escape closes the audio output list or a help card first.
+                match this.settings.as_mut().filter(|s| s.audio_menu.is_some() || s.help.is_some()) {
                     Some(s) => {
                         s.audio_menu = None;
+                        s.help = None;
                         cx.notify();
                     }
                     None => this.close_settings(window, cx),
                 }
             }))
             .on_key_down(cx.listener(Self::settings_key))
-            .on_action(cx.listener(|this, _: &SettingsLess, _, cx| this.settings_adjust(-1, cx)))
-            .on_action(cx.listener(|this, _: &SettingsMore, _, cx| this.settings_adjust(1, cx)))
+            .on_action(cx.listener(|this, _: &SettingsLess, window, cx| this.settings_adjust(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &SettingsMore, window, cx| this.settings_adjust(1, window, cx)))
+            .on_action(cx.listener(|this, _: &SettingsNextTab, window, cx| this.settings_step_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &SettingsPreviousTab, window, cx| this.settings_step_tab(-1, window, cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .occlude()
             .mt(px(72.))
-            .w(px(520.))
+            .w(px(668.))
             .flex()
             .flex_col()
             .bg(Theme::elevated_bg())
@@ -778,81 +999,36 @@ impl MediaPlayer {
             )
             .child(
                 div()
-                    .px(px(12.))
-                    .pt(px(12.))
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Upscaling"))
-                    .child(upscale_row)
-                    .child(div().px(px(8.)).text_xs().text_color(Theme::text_muted()).child(upscale_detail))
-                    .when_some(upscale_now, |el, now| el.child(div().px(px(8.)).text_xs().text_color(Theme::text_placeholder()).child(format!("Now: {now}")))),
-            )
-            .child(
-                div()
-                    .px(px(12.))
-                    .pt(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Stills"))
-                    .child(still_row),
-            )
-            .child(
-                div()
-                    .px(px(12.))
-                    .pt(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Transitions"))
-                    .child(dissolve_row),
-            )
-            .child(
-                div()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Outputs"))
+                    .h(window.viewport_size().height.min(px(72. + 40. + 480. + 24.)) - px(72. + 40. + 24.))
                     .child(
                         div()
-                            .pb(px(6.))
-                            .text_xs()
-                            .text_color(Theme::text_muted())
-                            .child("Show video full screen on these displays."),
+                            .w(px(148.))
+                            .flex_none()
+                            .p(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .border_r_1()
+                            .border_color(Theme::border_variant())
+                            .children(tabs),
                     )
-                    .children(choices)
-                    .when(!self.outputs_on && !self.output_setting.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px(px(8.))
-                                .pt(px(4.))
-                                .text_xs()
-                                .text_color(Theme::warning())
-                                .child(format!("Outputs are off ({})", window.keystroke_text_for(&ToggleOutputs))),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .px(px(12.))
-                    .pb(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Audio output"))
-                    .child(div().relative().child(audio_button).children(audio_menu))
-                    .when(!chosen_connected, |el| {
-                        el.child(
-                            div()
-                                .px(px(8.))
-                                .pt(px(4.))
-                                .text_xs()
-                                .text_color(Theme::warning())
-                                .child("Chosen output not connected. Using the system default."),
-                        )
-                    }),
+                    .child(
+                        // Scrolls when the window is too short for the tab.
+                        // Each section is one child, so a section can be
+                        // scrolled to.
+                        div()
+                            .id("settings-body")
+                            .debug_selector(|| "settings-body".into())
+                            .track_scroll(&self.settings_scroll)
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .min_w_0()
+                            .pb(px(12.))
+                            .flex()
+                            .flex_col()
+                            .children(sections),
+                    ),
             );
 
         Some(
@@ -862,6 +1038,8 @@ impl MediaPlayer {
                 .inset_0()
                 .flex()
                 .justify_center()
+                // The panel as tall as its content, not the window.
+                .items_start()
                 // A click outside only dismisses: it does not also reach
                 // what is underneath (such as the gear that opened this).
                 .occlude()

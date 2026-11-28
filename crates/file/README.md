@@ -1,11 +1,13 @@
 # airsplice-file
 
 Reads and writes `.airsplice` files: YAML documents that AirSplice tools
-share. airsplice-player saves its playlists in them.
+share. airsplice-player saves its playlists in them, and
+airsplice-lighting its shows.
 
 ```yaml
 version: 1
 player:
+  version: 1
   playlist:
     dissolve: 1
     entries:
@@ -24,6 +26,14 @@ adding an optional key does not change it. A reader refuses a file with a
 newer version than it knows, and reports that before looking at anything
 else in the file. A writer writes the newest version it knows.
 
+Each section has its own `version` too, under its key, with the same
+rules for what is inside it: it changes only when one of the section's
+keys changes meaning or shape, a reader refuses a section newer than it
+knows before reading anything else in it, and a writer writes the newest
+it knows, first in the section. A section without one, written before
+sections had versions, is version 1. `take_section_version` and
+`with_section_version` read and write it for any tool's section.
+
 ## Sections
 
 Each tool keeps its data under one top-level key named after the tool:
@@ -37,6 +47,7 @@ use a key named after your tool.
 
 | Key | Meaning |
 |---|---|
+| `version` | the section's version, 1 |
 | `playlist` | the playlist |
 
 ### `player.playlist`
@@ -58,6 +69,12 @@ setting applies. Seconds are numbers, 0 or more.
 
 Paths are relative to the file's folder, or absolute. Relative paths use
 `/` on every system.
+
+## `lighting`
+
+airsplice-lighting's show, with its own `version` (1): `output` (where DMX, OSC and MSC go), `patch`
+(the fixtures, by channel) and `cues` (in order, each holding only the
+levels it changes). Its own README describes the keys.
 
 ## Use
 

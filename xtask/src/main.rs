@@ -1,9 +1,12 @@
 //! Build and test tasks that need more than cargo, run as `cargo xtask <task>`.
 //!
-//! Each runs in Docker, in the Debian 13 image from `linux.Dockerfile`
+//! `remote` sends remote control to a player running on this machine (see
+//! remote.rs). The others run in Docker, in the Debian 13 image from `linux.Dockerfile`
 //! (glibc 2.41, as on current Raspberry Pi OS). On an ARM Mac the container
 //! is native ARM64, so the Pi builds are not emulated. Build output is kept
 //! in Docker volumes between runs.
+
+mod remote;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +23,8 @@ usage: cargo xtask <task>
                           find fixtures by paths compiled into them, so the
                           bundle must be unpacked at PATH on the Pi
                           (default /home/pi/airsplice-player)
+  remote <what>           send OSC, DMX or MIDI Show Control to a running
+                          player; `cargo xtask remote` for more
 
 Nothing is sent to the Pi; copy the result over yourself, e.g. with scp.";
 
@@ -36,6 +41,7 @@ fn main() -> ExitCode {
         ["pi"] => pi(),
         ["pi-tests"] => pi_tests("/home/pi/airsplice-player"),
         ["pi-tests", "--dir", dir] => pi_tests(dir),
+        ["remote", rest @ ..] => remote::run(rest),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

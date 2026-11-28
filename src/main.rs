@@ -50,6 +50,7 @@ fn main() {
                     cx.new(|cx| {
                         let mut player = MediaPlayer::new(files, SessionStore::default_location(), window, cx);
                         player.enable_os_media(window);
+                        player.enable_remote();
                         player
                     })
                 },

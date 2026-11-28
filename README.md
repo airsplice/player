@@ -33,6 +33,9 @@ has not been tested.
   and layout come back, paused, on the next launch.
 - **Playlist files.** `.airsplice` files (YAML) save a playlist and can give
   each entry its own dissolve length.
+- **Remote control** from show software over OSC, and from lighting desks
+  over DMX (Art-Net or sACN), patched like a media server, or MIDI Show
+  Control.
 
 Seeks land on the exact time asked for. The next entry is cued in the
 background, so moving on is instant. Moving between entries can dissolve
@@ -193,8 +196,10 @@ the Pi 5 has been tested; the Pi 4 has the same decoder and may work.
 | Close tab | Cmd+W | Ctrl+W |
 | Tab 1 to 8 / last tab | Cmd+1 to 8 / Cmd+9 | Ctrl+1 to 8 / Ctrl+9 |
 
-The settings choose the audio output, the external displays, upscaling,
-the dissolve and its length, and how long stills show. Autoplay, in the playlist pane, moves on to the next
+The settings have three tabs, picked on the left (Tab and Shift+Tab step
+through them): Playback for upscaling, how long stills show, and the
+dissolve and its length; Outputs for the external displays and the audio
+output; and Remote for [remote control](#remote-control). Autoplay, in the playlist pane, moves on to the next
 entry when one ends; repeat all loops the playlist and repeat one the entry.
 Drag the playlist's right edge to resize it (double-click to reset).
 
@@ -237,6 +242,79 @@ are skipped (the status bar says how many), and saving leaves them out.
 Saving rewrites the file without its comments but keeps what other
 AirSplice tools wrote in it. The format is described in
 [`crates/file`](crates/file/README.md).
+
+### Remote control
+
+OSC, DMX and MIDI Show Control are off until switched on in the settings
+(the Remote tab), since each opens a network port or the MIDI inputs. A clip played from a remote starts from its beginning and
+comes in with its own transition, as if picked in the playlist. Clips are
+numbered by their place in the playlist, from 1. The settings say when
+something is being received, or why a port could not be opened.
+
+**OSC** listens on UDP port 8000 unless set otherwise:
+
+| Address | Arguments | Does |
+|---|---|---|
+| `/airsplice/clip/<n>` | none | plays clip n |
+| `/airsplice/clip` | n | plays clip n |
+| `/airsplice/play`, `/airsplice/pause`, `/airsplice/stop` | none | play (resume), pause, stop (black) |
+| `/airsplice/next`, `/airsplice/previous` | none | the next or previous clip |
+| `/airsplice/intensity`, `/airsplice/volume` | 0 to 1 | picture level (0 is black), volume |
+| `/airsplice/mode` | `playlist`, `hold`, `loop` or `black` | how clips end, as on the DMX control channel |
+
+Control surfaces send 1 when a button is pressed and 0 when it is released;
+the 0 is ignored, so a button can send to any address that takes no
+arguments.
+
+**DMX** comes over Art-Net (universes from 0) or sACN (universes from 1,
+multicast or unicast). Patch the player like a media server, at a start
+address in one universe. Its channels, in this order, each only when
+switched on in the settings. Each shows its channel number and the level
+the desk is sending, and its ? describes its values:
+
+| Channel | Levels |
+|---|---|
+| Clip | 0 no clip; 1 to 255 that clip. With two channels (coarse, fine), 1 to 65535 |
+| Control | play mode, pause and stop (below) |
+| Intensity | 0 black to 255 full |
+| Volume | 0 silent to 255 full |
+
+| Control | Does |
+|---|---|
+| 0 to 9 | clips end as the playlist's autoplay and repeat say |
+| 10 to 49 | play once, hold the last frame |
+| 50 to 89 | loop the clip |
+| 90 to 129 | play once, then black |
+| 130 to 169 | pause, holding the frame |
+| 170 to 209 | stop: black |
+| 210 to 255 | reserved (no change) |
+
+Set the clip channel to snap in the desk's profile: a new level plays its
+clip at once, so a fade through levels would play each clip it passes.
+Sending the same clip again does nothing; to restart it, go through Stop or
+clip 0. When the player starts listening it takes up the levels the desk is
+holding, and when the desk goes quiet it keeps the last ones. With sACN,
+the highest priority source is followed and a backup at a lower priority
+takes over when it goes quiet. Play mode and intensity set from a remote
+show in the status bar.
+
+**MIDI Show Control** is heard on every MIDI input, network MIDI sessions
+included, and inputs plugged in later are picked up within a second. The
+player answers its device ID (0 to 111, 1 unless set otherwise) and the
+all-call (127), in any command format or only video ones. A cue number is a
+clip's place in the playlist, so only whole numbers fire (`3` or `3.0`);
+cue lists and paths are not used. The settings show the inputs heard and
+the last message.
+
+| Command | Does |
+|---|---|
+| GO n | plays clip n |
+| GO, no cue number | the next clip |
+| TIMED GO | as GO (the time is not used) |
+| STOP | pause |
+| RESUME | play (resume) |
+| LOAD n | cues clip n, paused on its first frame |
+| ALL OFF, RESET, GO OFF | stop: black |
 
 ## Why not FFmpeg
 
@@ -285,6 +363,10 @@ crates are young. The workarounds are listed under
 - Through PulseAudio's ALSA plugin, used only when the app cannot reach the
   sound server directly, sound can start about 2 s late (video waits, so
   sync is kept).
+- DMX from two sources at once is not merged: two Art-Net desks, or two
+  sACN sources at the same priority, take turns, the latest packet winning.
+- MIDI Show Control on Windows (WinMM) has not been built or run: CI is off
+  and the Windows build cannot be cross-checked from a Mac.
 
 ## Development
 
@@ -316,6 +398,7 @@ Tools in `examples/`:
 | Path | Contents |
 |---|---|
 | `src/ui/` | views, theme, key bindings, session store, OS media controls |
+| `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
 | `src/media/player.rs` | playback engine: demux, decode and audio threads, seeking |
 | `src/media/audio.rs` | audio output, resampling, the playback clock |
 | `src/media/video/` | decoder trait, reorder buffer, colour conversion, backends |

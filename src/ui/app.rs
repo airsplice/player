@@ -28,9 +28,11 @@ use super::tree::{self, Row};
 use crate::media::upscale::{self, Status as UpscaleStatus};
 use crate::media::picture::{self, is_picture};
 use crate::media::{Image, Player, Summary, audio, probe};
+use crate::remote::EndMode;
 
 mod dissolve;
 mod playlist_file;
+mod remote;
 mod settings;
 use settings::{Output, SETTINGS_CONTEXT, SettingsScreen};
 
@@ -77,6 +79,8 @@ actions!(
         OpenSettings,
         SettingsLess,
         SettingsMore,
+        SettingsNextTab,
+        SettingsPreviousTab,
         ToggleAutoplay,
     ]
 );
@@ -147,6 +151,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", PickerDismiss, Some(SETTINGS_CONTEXT)),
         KeyBinding::new("left", SettingsLess, Some(SETTINGS_CONTEXT)),
         KeyBinding::new("right", SettingsMore, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("tab", SettingsNextTab, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("shift-tab", SettingsPreviousTab, Some(SETTINGS_CONTEXT)),
     ]);
 }
 
@@ -198,6 +204,16 @@ enum Drag {
 
 /// The playlist pane's width range, in logical pixels.
 const SIDEBAR_WIDTH: std::ops::RangeInclusive<f32> = 160.0..=560.0;
+
+/// `text` on one line, filling the rest of its row and cut off at its edge
+/// when it does not fit: no ellipsis.
+pub(super) fn one_line(text: gpui::Div) -> gpui::Div {
+    text.flex_1().min_w_0().overflow_hidden().whitespace_nowrap()
+}
+
+/// The width of a character of the monospaced font at the smallest text
+/// size (0.6 of its 12 px), for columns of times.
+const MONO_XS_CHAR: f32 = 7.25;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickerKind {
@@ -358,6 +374,13 @@ pub struct MediaPlayer {
     output_checked: Instant,
     settings: Option<SettingsScreen>,
     settings_focus: FocusHandle,
+    settings_scroll: gpui::ScrollHandle,
+    /// Each playlist title as laid out, for tests to read what is drawn.
+    #[cfg(test)]
+    title_layouts: std::cell::RefCell<std::collections::HashMap<usize, gpui::TextLayout>>,
+    /// Remote control: the listeners and what remotes have set.
+    remote: remote::RemoteState,
+    _remote_events: Task<()>,
     current: Option<usize>,
     player: Option<Player>,
     ended: bool,
@@ -429,6 +452,15 @@ impl MediaPlayer {
                 }
             }
         });
+        // What remotes send is carried out as soon as it arrives.
+        let (remote_tx, remote_rx) = async_channel::unbounded();
+        let remote_events = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = remote_rx.recv().await {
+                if this.update_in(cx, |this, window, cx| this.remote_event(event, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut this = Self {
             focus,
             picker_focus: cx.focus_handle(),
@@ -471,6 +503,11 @@ impl MediaPlayer {
             output_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             settings: None,
             settings_focus: cx.focus_handle(),
+            settings_scroll: gpui::ScrollHandle::new(),
+            #[cfg(test)]
+            title_layouts: Default::default(),
+            remote: remote::RemoteState::new(&session.remote, remote_tx),
+            _remote_events: remote_events,
             current: None,
             player: None,
             ended: false,
@@ -655,6 +692,7 @@ impl MediaPlayer {
             autoplay: self.autoplay,
             collapsed_folders: self.collapsed.iter().cloned().collect(),
             sidebar_width: self.sidebar_width,
+            remote: self.remote.settings.to_session(),
         }
     }
 
@@ -699,6 +737,7 @@ impl MediaPlayer {
         self.poll_audio_devices(cx);
         self.save_session(false);
         self.sync_os_media(window, cx);
+        self.sync_remote();
         // Background tabs are paused; this picks up the frame each one is
         // cued on, so switching to it shows a picture at once.
         self.preload_next(window);
@@ -808,7 +847,7 @@ impl MediaPlayer {
     fn upcoming(&self) -> Option<usize> {
         let ix = self.current?;
         let len = self.playlist.len();
-        if !self.autoplay || self.repeat == Repeat::One {
+        if !self.autoplay || self.repeat == Repeat::One || self.remote.end_mode != EndMode::Playlist {
             return None;
         }
         match self.repeat {
@@ -851,6 +890,27 @@ impl MediaPlayer {
     }
 
     fn on_track_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A remote's play mode comes before the playlist's.
+        match self.remote.end_mode {
+            EndMode::Playlist => {}
+            EndMode::Hold => {
+                self.ended = true;
+                if let Some(p) = self.player.as_mut() {
+                    p.set_paused(true);
+                }
+                return;
+            }
+            EndMode::Loop => {
+                if let Some(p) = self.player.as_mut() {
+                    p.seek(0.0);
+                }
+                return;
+            }
+            EndMode::Black => {
+                self.stop(&Stop, window, cx);
+                return;
+            }
+        }
         let len = self.playlist.len();
         // Repeat one loops the entry; with autoplay off (or a tab whose file
         // has left the playlist) playback stops at the end.
@@ -1272,6 +1332,14 @@ impl MediaPlayer {
 
     fn still_duration(&self) -> Option<f64> {
         (self.still_seconds > 0).then_some(self.still_seconds as f64)
+    }
+
+    /// How long a playlist entry plays, once looked at: its own length, or
+    /// for a still the time stills show (none when they wait to be
+    /// skipped).
+    fn entry_duration(&self, path: &Path) -> Option<f64> {
+        let s = self.summaries.get(path)?;
+        s.duration.or_else(|| self.still_duration().filter(|_| s.has_video && is_picture(path)))
     }
 
     /// Set how long stills show, for every open file and those opened later.
@@ -1779,7 +1847,7 @@ impl MediaPlayer {
                     .child(div().text_color(Theme::text()).font_weight(FontWeight::MEDIUM).child("airsplice-player"))
                     .when_some(title, |el, title| {
                         el.child(icon(Icon::ChevronRight, px(12.), Theme::text_placeholder()))
-                            .child(div().text_color(Theme::text_muted()).truncate().child(title))
+                            .child(div().text_color(Theme::text_muted()).overflow_hidden().whitespace_nowrap().child(title))
                     }),
             )
             .child(
@@ -1809,18 +1877,10 @@ impl MediaPlayer {
                     .text_color(Theme::text_muted())
                     .child({
                         // Stills count for the time they show, when timed.
-                        let still = (self.still_seconds > 0).then_some(self.still_seconds as f64);
-                        let durations: Option<f64> = self
-                            .playlist
-                            .iter()
-                            .map(|p| {
-                                let s = self.summaries.get(p);
-                                s.and_then(|s| s.duration).or_else(|| still.filter(|_| s.is_some_and(|s| s.has_video) && is_picture(p)))
-                            })
-                            .sum();
+                        let durations: Option<f64> = self.playlist.iter().map(|p| self.entry_duration(p)).sum();
                         match durations {
                             Some(total) if !self.playlist.is_empty() => {
-                                format!("PLAYLIST  {}  ·  {}", self.playlist.len(), format_time(total))
+                                format!("PLAYLIST  {}  ·  {}", self.playlist.len(), format_length(total))
                             }
                             _ => format!("PLAYLIST  {}", self.playlist.len()),
                         }
@@ -1868,6 +1928,16 @@ impl MediaPlayer {
                 .child(div().text_center().child("Drop files or folders here"))
                 .into_any_element()
         } else {
+            // The time column: wide enough for the longest time listed, in
+            // the monospaced font's character width; none if no entry has
+            // a time.
+            let time_column = self
+                .playlist
+                .iter()
+                .filter_map(|p| self.entry_duration(p))
+                .map(|d| format_length(d).chars().count())
+                .max()
+                .map(|chars| px(chars as f32 * MONO_XS_CHAR + 1.));
             div()
                 .id("playlist-items")
                 .flex_1()
@@ -1895,17 +1965,18 @@ impl MediaPlayer {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(path.clone(), cx)))
                                 .child(icon(if collapsed { Icon::Folder } else { Icon::FolderOpen }, px(14.), Theme::text_muted()))
-                                .child(div().flex_1().min_w_0().text_sm().truncate().text_color(Theme::text_muted()).child(name))
+                                .child(one_line(div().text_sm().text_color(Theme::text_muted()).child(name)))
                                 .child(div().flex_none().text_xs().text_color(Theme::text_placeholder()).child(count.to_string()))
                                 .into_any_element();
                         }
                     };
                     let path = &self.playlist[ix];
                     let active = self.current == Some(ix);
+                    let time_width = time_column;
                     let playing = active && self.player.as_ref().is_some_and(|p| !p.is_paused());
                     let summary = self.summaries.get(path);
                     let video = summary.is_some_and(|s| s.has_video);
-                    let duration = summary.and_then(|s| s.duration);
+                    let duration = self.entry_duration(path);
                     let row_icon = if playing {
                         Icon::Play
                     } else if video {
@@ -1915,6 +1986,7 @@ impl MediaPlayer {
                     };
                     div()
                         .id(("track", ix))
+                        .debug_selector(move || format!("track {ix}"))
                         .group("track")
                         .relative()
                         .h(px(26.))
@@ -1936,21 +2008,22 @@ impl MediaPlayer {
                             }
                         }))
                         .child(icon(row_icon, px(14.), if active { Theme::accent() } else { Theme::text_muted() }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .truncate()
-                                .text_color(if active { Theme::text() } else { Theme::text_muted() })
-                                .child(self.display_name(path)),
-                        )
-                        // Its own dissolve length, from a playlist file.
+                        .child(one_line(div().debug_selector(move || format!("entry-title {ix}")).text_sm().text_color(if active { Theme::text() } else { Theme::text_muted() }).child({
+                            let title = gpui::StyledText::new(self.display_name(path));
+                            #[cfg(test)]
+                            self.title_layouts.borrow_mut().insert(ix, title.layout().clone());
+                            title
+                        })))
+                        // Its own dissolve length, from a playlist file. One
+                        // width for every length, so they line up.
                         .when_some(self.entry_dissolve.get(ix).copied().flatten(), |el, secs| {
                             el.child(
                                 div()
                                     .debug_selector(move || format!("entry-dissolve {ix}"))
                                     .flex_none()
+                                    .min_w(px(56.))
+                                    .flex()
+                                    .justify_center()
                                     .px(px(4.))
                                     .rounded(px(3.))
                                     .border_1()
@@ -1961,15 +2034,22 @@ impl MediaPlayer {
                                     .child(playlist_file::entry_dissolve_label(secs)),
                             )
                         })
-                        .when_some(duration, |el, d| {
+                        // A column as wide as the longest time, kept on rows
+                        // without one (stills), so the times and the
+                        // dissolve lengths line up.
+                        .when_some(time_width, |el, width| {
                             el.child(
                                 div()
+                                    .debug_selector(move || format!("entry-time {ix}"))
                                     .flex_none()
+                                    .w(width)
+                                    .flex()
+                                    .justify_end()
                                     .text_xs()
                                     .font_family(mono_font())
                                     .text_color(Theme::text_placeholder())
                                     .group_hover("track", |s| s.invisible())
-                                    .child(format_time(d)),
+                                    .children(duration.map(format_length)),
                             )
                         })
                         .child(
@@ -2066,7 +2146,7 @@ impl MediaPlayer {
                 .when(!active, |el| el.text_color(Theme::text_muted()).hover(|s| s.bg(Theme::hover())))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(ix, window, cx)))
                 .child(icon(glyph, px(14.), if playing { Theme::accent() } else { Theme::text_muted() }))
-                .child(div().min_w_0().truncate().child(self.display_name(&tab.path)))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(self.display_name(&tab.path)))
                 .child(
                     div().when(!active, |el| el.invisible().group_hover(group, |s| s.visible())).child(icon_button(
                         ("tab-close", ix),
@@ -2094,6 +2174,7 @@ impl MediaPlayer {
 
     fn render_stage(&self, cx: &mut Context<Self>) -> AnyElement {
         let layers = self.layers(false);
+        let intensity = self.intensity();
         if !layers.is_empty() {
             let top = layers.len() - 1;
             return div()
@@ -2127,6 +2208,10 @@ impl MediaPlayer {
                                 .object_fit(ObjectFit::Contain),
                         )
                 }))
+                // Dimmed by a remote: black over the picture.
+                .when(intensity < 1.0, |el| {
+                    el.child(div().debug_selector(|| "intensity".into()).absolute().inset_0().bg(gpui::black()).opacity(1.0 - intensity))
+                })
                 .into_any_element();
         }
         let content: AnyElement = match (&self.player, &self.error) {
@@ -2227,7 +2312,7 @@ impl MediaPlayer {
                         this.start_drag(Drag::Seek, e, cx)
                     })),
             )
-            .child(time(&duration.map_or("--:--".into(), format_time)));
+            .child(time(&duration.map_or("--:--".into(), format_length)));
 
         let controls = div()
             .flex()
@@ -2348,7 +2433,7 @@ impl MediaPlayer {
                 if let Some(a) = &info.album {
                     body = body.child(row("Album", a.clone()));
                 }
-                body = body.child(row("Duration", info.duration.map_or("Unknown".into(), format_time)));
+                body = body.child(row("Duration", info.duration.map_or("Unknown".into(), format_length)));
                 if let Some(v) = &info.video {
                     body = body
                         .child(section("VIDEO"))
@@ -2440,7 +2525,7 @@ impl MediaPlayer {
                         this.toggle_sidebar(&ToggleSidebar, window, cx)
                     })))
                     .child(div().text_color(Theme::text()).child(state))
-                    .when_some(summary, |el, s| el.child(div().truncate().child(s)))
+                    .when_some(summary, |el, s| el.child(div().overflow_hidden().whitespace_nowrap().child(s)))
                     .when_some(self.perf.shown().filter(|_| self.player.is_some()), |el, trouble| {
                         let mut lines = self.perf.detail().map(|d| d.lines()).unwrap_or_default();
                         if let Some(v) = self.player.as_ref().and_then(|p| p.info.video.as_ref()) {
@@ -2460,8 +2545,8 @@ impl MediaPlayer {
                                 .child(trouble.label()),
                         )
                     })
-                    .when_some(self.error.clone(), |el, e| el.child(div().truncate().text_color(Theme::error()).child(e)))
-                    .when_some(self.notice.clone(), |el, n| el.child(div().truncate().text_color(Theme::warning()).child(n))),
+                    .when_some(self.error.clone(), |el, e| el.child(div().overflow_hidden().whitespace_nowrap().text_color(Theme::error()).child(e)))
+                    .when_some(self.notice.clone(), |el, n| el.child(div().overflow_hidden().whitespace_nowrap().text_color(Theme::warning()).child(n))),
             )
             .child(
                 div()
@@ -2469,6 +2554,7 @@ impl MediaPlayer {
                     .items_center()
                     .gap(px(10.))
                     .flex_none()
+                    .when_some(self.remote_status(), |el, status| el.child(div().debug_selector(|| "sb-remote".into()).child(status)))
                     .child(self.repeat.label())
                     .when_some(self.output_status(), |el, status| el.child(status))
                     .child(div().debug_selector(|| "sb-output".into()).child(icon_button("sb-output", Icon::Display, self.outputs_live(), cx.listener(|this, _, window, cx| {
@@ -2542,9 +2628,9 @@ impl MediaPlayer {
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                         this.run_picker_item(item.take(), e.modifiers().secondary(), window, cx)
                     }))
-                    .child(div().min_w_0().truncate().child(label))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(label))
                     .when_some(detail, |el, d| {
-                        el.child(div().flex_none().max_w(px(220.)).truncate().text_xs().text_color(Theme::text_placeholder()).child(d))
+                        el.child(div().flex_none().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_xs().text_color(Theme::text_placeholder()).child(d))
                     })
             }))
             .when(empty, |el| el.child(div().px(px(12.)).py(px(8.)).text_sm().text_color(Theme::text_placeholder()).child("No matches")));
@@ -2837,6 +2923,12 @@ pub fn format_time(secs: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
+/// A length (of a file, a playlist) as a time: as `format_time`, but one
+/// shorter than a second shows as 0:01, never as nothing.
+pub fn format_length(secs: f64) -> String {
+    format_time(if secs > 0.0 && secs < 1.0 { 1.0 } else { secs })
+}
+
 fn fmt_khz(rate: u32) -> String {
     let s = format!("{:.3}", rate as f64 / 1000.0);
     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -2863,6 +2955,9 @@ mod tests {
         assert_eq!(format_time(61.0), "1:01");
         assert_eq!(format_time(3725.0), "1:02:05");
         assert_eq!(format_time(-3.0), "0:00");
+        assert_eq!(format_length(0.8), "0:01", "under a second");
+        assert_eq!(format_length(0.0), "0:00");
+        assert_eq!(format_length(61.5), "1:01");
     }
 
     #[test]
@@ -3337,7 +3432,7 @@ mod tests {
 
         // With no display chosen, the switch opens the settings to pick one.
         vcx.simulate_keystrokes("secondary-shift-f");
-        assert!(view.read_with(vcx, |v, _| v.settings.is_some()), "the switch opens settings");
+        assert!(view.read_with(vcx, |v, _| v.settings.as_ref().is_some_and(|s| s.tab == settings::SettingsTab::Outputs)), "the switch opens the outputs");
         vcx.simulate_keystrokes("escape");
         vcx.simulate_keystrokes("secondary-,");
         assert!(view.read_with(vcx, |v, _| v.settings.is_some()), "so does Cmd+,");
@@ -3346,9 +3441,9 @@ mod tests {
         let screens = view.update_in(vcx, |v, window, cx| v.screens(window, cx));
         assert_eq!((screens.len(), screens[0].label.as_str(), screens[0].here), (1, "Display 1", true));
 
-        // Down to it (past upscaling, stills and the dissolve), Enter turns
-        // it on: the picture goes there and follows playback.
-        vcx.simulate_keystrokes("down down down enter");
+        // Tab to the outputs (Cmd+, opens on playback); Enter turns the
+        // display on: the picture goes there and follows playback.
+        vcx.simulate_keystrokes("tab enter");
         vcx.run_until_parked();
         let out = *output_windows(&view, vcx).first().expect("output open");
         assert_eq!(vcx.windows().len(), 2);
@@ -3649,6 +3744,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn playlist_rows_line_up_and_long_titles_give_way(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let dir = crate::media::picture::tests::temp_dir("long-names");
+        let long = "a very long title for an entry that goes on and on and on well past the edge of the playlist";
+        // A file name reported with the problem: no spaces to break at.
+        let hyphens = "view-of-downtown-chicago-and-river-at-night-2026-09-24-22-16-39-utc";
+        let files = vec![dir.join(format!("{long}.ogg")), dir.join("s.wav"), dir.join(format!("{hyphens}.png"))];
+        std::fs::copy(fixture("stereo.ogg"), &files[0]).unwrap();
+        std::fs::copy(fixture("stereo_22k.wav"), &files[1]).unwrap();
+        let (_, stills) = slides("long-names-still");
+        std::fs::copy(&stills[0], &files[2]).unwrap();
+        let (view, vcx) = cx.add_window_view({
+            let files = files.clone();
+            |window, cx| MediaPlayer::new(files, None, window, cx)
+        });
+        tick_until(&view, vcx, "the times", |v| v.playlist[..2].iter().all(|p| v.summaries.get(p).is_some_and(|s| s.duration.is_some())));
+        // Lengths of different widths: 0.5 s, 1.25 s, Cut.
+        view.update(vcx, |v, cx| {
+            v.entry_dissolve = vec![Some(0.5), Some(1.25), Some(0.0)];
+            cx.notify()
+        });
+        let at = |vcx: &mut gpui::VisualTestContext, what: &str, ix: usize| {
+            vcx.debug_bounds(Box::leak(format!("{what} {ix}").into_boxed_str())).unwrap_or_else(|| panic!("no {what} {ix}"))
+        };
+        for width in [240.0, 160.0] {
+            view.update(vcx, |v, cx| {
+                v.sidebar_width = width;
+                cx.notify()
+            });
+            vcx.run_until_parked();
+            let rows: Vec<_> = (0..3).map(|ix| (at(vcx, "track", ix), at(vcx, "entry-dissolve", ix), at(vcx, "entry-time", ix))).collect();
+            // Titles are laid out whole, no ellipsis, and cut off at the
+            // edge of their space, before the dissolve length.
+            let titles: Vec<String> = view.read_with(vcx, |v, _| (0..3).map(|ix| v.title_layouts.borrow()[&ix].text()).collect());
+            let names: Vec<String> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            assert_eq!(titles, names, "{width}");
+            for (ix, (_, dissolve, _)) in rows.iter().enumerate() {
+                assert!(at(vcx, "entry-title", ix).right() <= dissolve.left(), "{width}: title {ix} ends before its dissolve length");
+            }
+            for (ix, (row, dissolve, time)) in rows.iter().enumerate() {
+                assert!(time.right() <= row.right() && dissolve.right() <= time.left(), "{width}: row {ix} fits: {row:?} {dissolve:?} {time:?}");
+                assert_eq!((dissolve.left(), dissolve.right(), time.left(), time.right()), (rows[0].1.left(), rows[0].1.right(), rows[0].2.left(), rows[0].2.right()), "{width}: row {ix} lines up with row 0");
+            }
+        }
+        // The still plays for the time stills show, and says so; until
+        // skipped, it has no time.
+        let still = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.entry_duration(&v.playlist[2]));
+        tick_until(&view, vcx, "the still looked at", |v| v.summaries.contains_key(&v.playlist[2]));
+        assert_eq!(still(vcx), Some(10.0), "the default 10 s");
+        view.update(vcx, |v, cx| v.set_still_seconds(75, cx));
+        assert_eq!(still(vcx), Some(75.0));
+        view.update(vcx, |v, cx| v.set_still_seconds(0, cx));
+        assert_eq!(still(vcx), None);
+    }
+
+    #[gpui::test]
     fn a_playlist_file_sets_each_entrys_dissolve(cx: &mut gpui::TestAppContext) {
         cx.update(bind_keys);
         let (dir, _) = slides("playlist-file");
@@ -3700,20 +3851,21 @@ mod tests {
         });
 
         // Saving over the file keeps what the other tool wrote; the entry
-        // that was not found is left out.
+        // that was not found is left out. The player's section gets its
+        // version (the file was written before sections had them).
         view.update_in(vcx, |v, _, _| v.save_playlist_to(&show));
         assert_eq!(view.read_with(vcx, |v, _| v.notice.clone()), None);
         let entries = "    entries:\n    - slide0.png\n    - path: slide1.png\n      dissolve: 0.5\n      splice:\n        in: 3\n    - path: slide2.png\n      dissolve: 0\n";
         assert_eq!(
             std::fs::read_to_string(&show).unwrap(),
-            format!("version: 1\nplayer:\n  playlist:\n{entries}    loop: true\n  volume: 0.5\nsplice:\n  cuts: []\n")
+            format!("version: 1\nplayer:\n  version: 1\n  playlist:\n{entries}    loop: true\n  volume: 0.5\nsplice:\n  cuts: []\n")
         );
 
         // A new file gets the extension, and the entry keys stay with it.
         view.update_in(vcx, |v, _, _| v.save_playlist_to(&dir.join("copy")));
         assert_eq!(view.read_with(vcx, |v, _| v.playlist_file.clone()), Some(dir.join("copy.airsplice")));
         let copy = std::fs::read_to_string(dir.join("copy.airsplice")).unwrap();
-        assert_eq!(copy, "version: 1\nplayer:\n  playlist:\n    entries:\n    - slide0.png\n    - path: slide1.png\n      dissolve: 0.5\n    - path: slide2.png\n      dissolve: 0\n");
+        assert_eq!(copy, "version: 1\nplayer:\n  version: 1\n  playlist:\n    entries:\n    - slide0.png\n    - path: slide1.png\n      dissolve: 0.5\n    - path: slide2.png\n      dissolve: 0\n");
 
         // A file from a newer format is not overwritten.
         let newer = dir.join("newer.airsplice");
@@ -3788,6 +3940,187 @@ mod tests {
             assert!(v.render_transition_button(cx).is_none());
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext) {
+        use crate::remote::Command;
+        cx.update(bind_keys);
+        let (dir, files) = slides("remote-commands");
+        let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+        let send = |vcx: &mut gpui::VisualTestContext, c: Command| view.update_in(vcx, |v, window, cx| v.remote_command(c, window, cx));
+        let playing = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.player.as_ref().map(|p| !p.is_paused()));
+
+        // As a listener sends them: carried out as they arrive.
+        let events = view.read_with(vcx, |v, _| v.remote.events.clone());
+        events.try_send(crate::remote::Event::Command(Command::Play(2))).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(vcx, |v, _| v.current), Some(1));
+        // Clips count from 1.
+        send(vcx, Command::Play(3));
+        assert_eq!(view.read_with(vcx, |v, _| v.current), Some(2));
+        send(vcx, Command::Play(9));
+        assert_eq!(view.read_with(vcx, |v, _| (v.current, v.notice.clone())), (Some(2), Some("No clip 9: the playlist has 3 entries".into())));
+
+        // Pause and play set the state; they never toggle it.
+        send(vcx, Command::Pause);
+        send(vcx, Command::Pause);
+        assert_eq!(playing(vcx), Some(false));
+        send(vcx, Command::Resume);
+        send(vcx, Command::Resume);
+        assert_eq!(playing(vcx), Some(true));
+
+        send(vcx, Command::Volume(0.25));
+        assert_eq!(view.read_with(vcx, |v, _| v.volume), 0.25);
+        assert_eq!(view.read_with(vcx, |v, _| v.remote_status()), None, "nothing set yet");
+        send(vcx, Command::Intensity(0.4));
+        send(vcx, Command::EndMode(EndMode::Loop));
+        assert_eq!(view.read_with(vcx, |v, _| v.remote_status()), Some("Loop  ·  Intensity 40%".into()));
+        tick_until(&view, vcx, "the slide's picture", |v| v.frame.is_some());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sb-remote").is_some(), "shown in the status bar");
+        assert!(vcx.debug_bounds("intensity").is_some(), "the picture dimmed");
+        assert_eq!(view.read_with(vcx, |v, _| v.upcoming()), None, "looping, so nothing comes next");
+
+        // Stop closes the clip: black.
+        send(vcx, Command::Stop);
+        assert_eq!(view.read_with(vcx, |v, _| (v.active, v.player.is_some())), (None, false));
+        send(vcx, Command::Stop);
+        send(vcx, Command::Next);
+        assert_eq!(playing(vcx), Some(true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn a_remotes_play_mode_decides_how_a_clip_ends(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let (dir, files) = slides("remote-end");
+        let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+        view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
+        let set = |vcx: &mut gpui::VisualTestContext, mode: EndMode| {
+            view.update_in(vcx, |v, window, cx| {
+                v.remote_command(crate::remote::Command::EndMode(mode), window, cx);
+                v.play_index(0, window, cx);
+            })
+        };
+
+        // Hold: the slide ends and stays, autoplay or not.
+        set(vcx, EndMode::Hold);
+        tick_until(&view, vcx, "the slide to end", |v| v.ended);
+        assert_eq!(view.read_with(vcx, |v, _| (v.current, v.frame.is_some())), (Some(0), true), "held on its picture");
+
+        // Loop: it plays again.
+        set(vcx, EndMode::Loop);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1600) {
+            view.update_in(vcx, |v, window, cx| v.tick(window, cx));
+            assert_eq!(view.read_with(vcx, |v, _| (v.ended, v.current)), (false, Some(0)), "looping");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Black: it closes.
+        set(vcx, EndMode::Black);
+        tick_until(&view, vcx, "the slide to close", |v| v.active.is_none());
+
+        // Playlist: autoplay moves on again.
+        set(vcx, EndMode::Playlist);
+        tick_until(&view, vcx, "the second slide", |v| v.current == Some(1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn remote_control_is_set_up_in_the_settings(cx: &mut gpui::TestAppContext) {
+        use crate::remote::Protocol;
+        cx.update(bind_keys);
+        let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(Vec::new(), None, window, cx));
+        view.update_in(vcx, |v, window, cx| v.open_settings(&OpenSettings, window, cx));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("remote-osc").is_none(), "on its own tab");
+        let click = |vcx: &mut gpui::VisualTestContext, what: &'static str| {
+            vcx.run_until_parked();
+            let b = vcx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}"));
+            // Rows by their label, at the left; buttons and fields in the
+            // middle.
+            let at = if matches!(what, "remote-osc" | "remote-dmx" | "remote-volume") { gpui::point(b.left() + px(30.), b.center().y) } else { b.center() };
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let settings = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.remote.settings.clone());
+        assert!(!settings(vcx).osc && !settings(vcx).dmx, "off until switched on");
+        click(vcx, "settings-tab-remote");
+
+        click(vcx, "remote-osc");
+        assert!(settings(vcx).osc);
+        // Click the port to type one.
+        click(vcx, "remote-osc-port");
+        vcx.simulate_keystrokes("9 0 0 1");
+        assert_eq!(settings(vcx).osc_port, 9001);
+
+        click(vcx, "remote-dmx");
+        click(vcx, "remote-sacn");
+        assert_eq!((settings(vcx).dmx, settings(vcx).protocol, settings(vcx).universe), (true, Protocol::Sacn, 1), "sACN universes start at 1");
+        click(vcx, "remote-clip-2");
+        click(vcx, "remote-volume");
+        // The address is kept so every channel fits in the universe.
+        click(vcx, "remote-address-value");
+        vcx.simulate_keystrokes("6 0 0");
+        assert_eq!(settings(vcx).address, 509);
+        assert_eq!(settings(vcx).patch(), "Universe 1, channels 509 to 512: clip (coarse, fine), control, volume");
+        // Left and Right step the number.
+        vcx.simulate_keystrokes("left");
+        assert_eq!(settings(vcx).address, 508);
+
+        // The ? beside an option opens what its values do, without
+        // changing it; Escape closes only that.
+        click(vcx, "remote-help-control");
+        let help = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.settings.as_ref().and_then(|s| s.help));
+        assert!(help(vcx).is_some() && vcx.debug_bounds("remote-help").is_some(), "the help card is open");
+        assert!(settings(vcx).personality.control, "and the channel is still on");
+        vcx.simulate_keystrokes("escape");
+        assert!(help(vcx).is_none() && view.read_with(vcx, |v, _| v.settings.is_some()));
+        click(vcx, "remote-help-clip");
+        click(vcx, "remote-help-clip");
+        assert!(help(vcx).is_none(), "a second click closes it");
+
+        // Each channel shows its value as the desk sends it, and a dash
+        // once it goes quiet.
+        let send = |vcx: &mut gpui::VisualTestContext, e: crate::remote::Event| {
+            view.update_in(vcx, |v, window, cx| v.remote_event(e, window, cx));
+            vcx.run_until_parked();
+        };
+        send(vcx, crate::remote::Event::Levels([0, 7, 20, 128, 0]));
+        assert_eq!(view.read_with(vcx, |v, _| v.remote.settings.channel_info(remote::CLIP_ROW, v.remote.levels)), Some(("Ch 508, 509".into(), Some("7".into()))));
+        assert!(vcx.debug_bounds("remote-clip-level").is_some() && vcx.debug_bounds("remote-volume-level").is_some());
+        send(vcx, crate::remote::Event::Receiving(crate::remote::Source::Dmx, false));
+        assert_eq!(view.read_with(vcx, |v, _| v.remote.levels), None);
+
+        // MIDI Show Control: below DMX, so Up from the top wraps to its
+        // last row and scrolls it into view.
+        vcx.simulate_keystrokes("escape");
+        view.update_in(vcx, |v, window, cx| {
+            v.open_settings(&OpenSettings, window, cx);
+            v.settings_tab(settings::SettingsTab::Remote, window, cx);
+        });
+        vcx.simulate_keystrokes("up");
+        vcx.simulate_keystrokes("left");
+        assert!(!settings(vcx).msc && settings(vcx).msc_any_format, "Left on the format row picks Any");
+        vcx.simulate_keystrokes("right");
+        assert!(!settings(vcx).msc_any_format, "Right picks video only");
+        click(vcx, "remote-msc");
+        assert!(settings(vcx).msc);
+        click(vcx, "remote-msc-device-value");
+        vcx.simulate_keystrokes("1 5 0");
+        assert_eq!(settings(vcx).msc_device, 111, "device IDs end at 111");
+        send(vcx, crate::remote::Event::Msc("GO 3".into()));
+        assert_eq!(view.read_with(vcx, |v, _| v.remote.msc_last.clone()).as_deref(), Some("GO 3"));
+
+        let saved = view.read_with(vcx, |v, _| v.snapshot(false).remote);
+        assert_eq!((saved.msc, saved.msc_device, saved.msc_any_format), (true, 111, false));
+        assert_eq!((saved.osc, saved.osc_port, saved.dmx_protocol.as_str(), saved.dmx_address), (true, 9001, "sacn", 508));
+        assert!(saved.dmx_wide_clip && saved.dmx_control && saved.dmx_volume && !saved.dmx_intensity);
+        // Tests never open ports.
+        view.update(vcx, |v, _| v.sync_remote());
+        assert!(view.read_with(vcx, |v, _| v.remote.running.is_none()));
     }
 
     /// Three one-colour stills in a fresh folder.
@@ -3996,9 +4329,9 @@ mod tests {
             v.audio_devices = vec![audio::OutputDevice { id: "coreaudio:desk".into(), name: "Desk speakers".into() }];
             v.audio_devices_at = Instant::now();
         });
-        // Past upscaling, stills, the dissolve and the one display, Enter
-        // opens the list on the current choice, under the button.
-        vcx.simulate_keystrokes("down down down down enter");
+        // On the outputs tab, past the one display, Enter opens the list
+        // on the current choice, under the button.
+        vcx.simulate_keystrokes("tab down enter");
         assert_eq!(view.read_with(vcx, |v, _| v.settings.as_ref().unwrap().audio_menu), Some(0));
         let button = vcx.debug_bounds("audio-choice").expect("audio output button");
         let menu = vcx.debug_bounds("audio-menu").expect("audio output list");
@@ -4188,6 +4521,68 @@ mod tests {
         assert_eq!(view.read_with(vcx, |v, _| v.sidebar_width), 160.0, "no narrower than 160");
         drag_to(vcx, 700.0);
         assert_eq!(view.read_with(vcx, |v, _| v.sidebar_width), 560.0, "no wider than 560");
+    }
+
+    #[gpui::test]
+    fn the_settings_end_with_their_content_inside_the_window(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(Vec::new(), None, window, cx));
+        for height in [500.0, 700.0, 900.0] {
+            vcx.simulate_resize(gpui::size(px(1000.), px(height)));
+            view.update_in(vcx, |v, window, cx| {
+                v.settings = None;
+                v.open_settings(&OpenSettings, window, cx);
+                v.settings_tab(settings::SettingsTab::Remote, window, cx)
+            });
+            vcx.run_until_parked();
+            let panel = vcx.debug_bounds("settings").unwrap();
+            let body = vcx.debug_bounds("settings-body").unwrap();
+            // Its bottom edge just under the scrolling part, with a gap
+            // above the window's edge.
+            assert!((panel.bottom() - body.bottom()).abs() <= px(1.), "{height}: panel {panel:?}, body {body:?}");
+            assert!(panel.bottom() <= px(height) - px(16.), "{height}: panel {panel:?}");
+        }
+        // Too short for the Remote tab: it scrolls.
+        vcx.simulate_resize(gpui::size(px(1000.), px(500.)));
+        vcx.run_until_parked();
+        assert!(view.read_with(vcx, |v, _| v.settings_scroll.max_offset().height) > px(0.));
+    }
+
+    #[gpui::test]
+    fn settings_tabs_keep_up_and_down_to_their_rows(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(Vec::new(), None, window, cx));
+        let at = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.settings.as_ref().map(|s| (s.tab, s.selected)).unwrap());
+        vcx.simulate_keystrokes("secondary-,");
+        assert_eq!(at(vcx), (settings::SettingsTab::Playback, 0), "opens on playback");
+        vcx.run_until_parked();
+        let dissolve = vcx.debug_bounds("dissolve-choice").expect("the dissolve row");
+        // Upscaling, stills, the dissolve, and round again.
+        vcx.simulate_keystrokes("down down down");
+        assert_eq!(at(vcx), (settings::SettingsTab::Playback, 0));
+        vcx.simulate_keystrokes("up");
+        assert_eq!(at(vcx), (settings::SettingsTab::Playback, 2));
+        // Tab and Shift-Tab change tab, on its first row.
+        let screens = view.update_in(vcx, |v, window, cx| v.screens(window, cx).len());
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(at(vcx), (settings::SettingsTab::Outputs, 3));
+        vcx.simulate_keystrokes("tab");
+        let first_remote = 3 + screens + 1;
+        assert_eq!(at(vcx), (settings::SettingsTab::Remote, first_remote));
+        vcx.simulate_keystrokes("up");
+        assert_eq!(at(vcx), (settings::SettingsTab::Remote, first_remote + remote::ROWS - 1), "the last remote row");
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(at(vcx), (settings::SettingsTab::Playback, 0), "wraps");
+        vcx.simulate_keystrokes("shift-tab");
+        assert_eq!(at(vcx).0, settings::SettingsTab::Remote);
+        // A click on a tab shows it.
+        vcx.run_until_parked();
+        let outputs = vcx.debug_bounds("settings-tab-outputs").expect("outputs tab").center();
+        vcx.simulate_click(outputs, gpui::Modifiers::none());
+        assert_eq!(at(vcx), (settings::SettingsTab::Outputs, 3));
+        // Another tab's rows are not there to click.
+        vcx.simulate_click(gpui::point(dissolve.left() + px(30.), dissolve.center().y), gpui::Modifiers::none());
+        assert!(view.read_with(vcx, |v, _| !v.dissolve));
     }
 
     #[gpui::test]

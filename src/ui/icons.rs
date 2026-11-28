@@ -34,6 +34,7 @@ pub enum Icon {
     Warning,
     Cut,
     Dissolve,
+    Remote,
 }
 
 impl Icon {
@@ -70,6 +71,7 @@ impl Icon {
             Icon::Warning => "warning",
             Icon::Cut => "cut",
             Icon::Dissolve => "dissolve",
+            Icon::Remote => "remote",
         }
     }
 
@@ -103,11 +105,13 @@ impl Icon {
             // half see-through.
             Icon::Cut => r##"<rect x="2.5" y="6" width="8" height="12" rx="1.5"/><rect x="13.5" y="6" width="8" height="12" rx="1.5"/>"##,
             Icon::Dissolve => r##"<rect x="2.5" y="6" width="12" height="12" rx="1.5"/><rect x="9.5" y="6" width="12" height="12" rx="1.5" fill="#fff" fill-opacity=".4"/>"##,
+            // A signal going out both ways.
+            Icon::Remote => r##"<circle cx="12" cy="12" r="2" fill="#fff"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>"##,
             Icon::Settings => r##"<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="6.5"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>"##,
         }
     }
 
-    const ALL: [Icon; 27] = [
+    const ALL: [Icon; 28] = [
         Icon::Play,
         Icon::Pause,
         Icon::SkipBack,
@@ -135,6 +139,7 @@ impl Icon {
         Icon::Warning,
         Icon::Cut,
         Icon::Dissolve,
+        Icon::Remote,
     ];
 }
 

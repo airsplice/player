@@ -55,6 +55,54 @@ pub struct Session {
     pub collapsed_folders: Vec<PathBuf>,
     /// The playlist pane's width, in logical pixels.
     pub sidebar_width: f32,
+    /// Remote control listeners and the DMX patch.
+    pub remote: RemoteSession,
+}
+
+/// The remote control settings. Off until switched on: they open network
+/// ports (and MIDI inputs).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSession {
+    pub osc: bool,
+    pub osc_port: u16,
+    pub dmx: bool,
+    /// "artnet" or "sacn".
+    pub dmx_protocol: String,
+    /// In the protocol's own numbering (Art-Net from 0, sACN from 1).
+    pub dmx_universe: u16,
+    /// The first channel, from 1.
+    pub dmx_address: u16,
+    /// Clip select on two channels (16 bit) rather than one.
+    pub dmx_wide_clip: bool,
+    pub dmx_control: bool,
+    pub dmx_intensity: bool,
+    pub dmx_volume: bool,
+    pub msc: bool,
+    /// MIDI Show Control device ID, 0 to 111.
+    pub msc_device: u8,
+    /// Every command format, or only video ones.
+    pub msc_any_format: bool,
+}
+
+impl Default for RemoteSession {
+    fn default() -> Self {
+        Self {
+            osc: false,
+            osc_port: 8000,
+            dmx: false,
+            dmx_protocol: "artnet".into(),
+            dmx_universe: 0,
+            dmx_address: 1,
+            dmx_wide_clip: false,
+            dmx_control: true,
+            dmx_intensity: false,
+            dmx_volume: false,
+            msc: false,
+            msc_device: 1,
+            msc_any_format: true,
+        }
+    }
 }
 
 /// One open tab: its file and where it was left.
@@ -91,6 +139,7 @@ impl Default for Session {
             autoplay: true,
             collapsed_folders: Vec::new(),
             sidebar_width: 240.0,
+            remote: RemoteSession::default(),
         }
     }
 }
@@ -237,6 +286,21 @@ mod tests {
             autoplay: false,
             collapsed_folders: vec![dir.clone()],
             sidebar_width: 320.0,
+            remote: RemoteSession {
+                osc: true,
+                osc_port: 9000,
+                dmx: true,
+                dmx_protocol: "sacn".into(),
+                dmx_universe: 3,
+                dmx_address: 101,
+                dmx_wide_clip: true,
+                dmx_control: false,
+                dmx_intensity: true,
+                dmx_volume: true,
+                msc: true,
+                msc_device: 12,
+                msc_any_format: false,
+            },
         };
         store.save(&session).unwrap();
         assert_eq!(store.load(), session);

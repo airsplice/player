@@ -50,7 +50,7 @@ impl OutputView {
 impl Render for OutputView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The picture, or during a dissolve the old one under the new.
-        let layers = self.player.upgrade().map(|p| p.read(cx).layers(true)).unwrap_or_default();
+        let (layers, intensity) = self.player.upgrade().map(|p| (p.read(cx).layers(true), p.read(cx).intensity())).unwrap_or((Vec::new(), 1.0));
         for old in std::mem::take(&mut self.shown) {
             if !layers.iter().any(|(l, _)| Arc::ptr_eq(l, &old)) {
                 let _ = window.drop_image(old);
@@ -78,5 +78,7 @@ impl Render for OutputView {
                     .child(super::letterbox::bars(&p))
                     .child(img(p).absolute().inset_0().size_full().object_fit(ObjectFit::Contain))
             }))
+            // Dimmed by a remote: black over the picture.
+            .when(intensity < 1.0, |el| el.child(div().absolute().inset_0().bg(rgb(0x000000)).opacity(1.0 - intensity)))
     }
 }

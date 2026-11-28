@@ -1,11 +1,12 @@
 //! `.airsplice` files: the YAML documents AirSplice tools share.
 //!
 //! A file names its format version and holds one section per tool, the
-//! player's under `player`:
+//! player's under `player`. Each section names its own version too:
 //!
 //! ```yaml
 //! version: 1
 //! player:
+//!   version: 1
 //!   playlist:
 //!     dissolve: 1        # seconds, for every entry without its own
 //!     entries:
@@ -16,7 +17,10 @@
 //!
 //! `version` is the format version. Adding an optional key never changes
 //! it; changing what an existing key means does, and a reader refuses a
-//! version newer than its own. Keys a tool does not know, at the top level
+//! version newer than its own. A section's `version` works the same way for
+//! what is inside it, so one tool can change its section without changing
+//! the file's format; a section without one (written before sections had
+//! versions) is version 1. Keys a tool does not know, at the top level
 //! or inside a section or entry, are kept as they were when it writes the
 //! file back, so tools can add their own without breaking each other.
 //! Relative paths are relative to the file's folder.
@@ -31,6 +35,37 @@ pub const EXTENSION: &str = "airsplice";
 
 /// The newest format version this crate reads, and the one it writes.
 pub const VERSION: u64 = 1;
+
+/// The newest version of the `player` section this crate reads, and the
+/// one it writes.
+pub const PLAYER_VERSION: u64 = 1;
+
+/// Take a section's `version` out of it, refusing one newer than
+/// `newest`, before anything else in the section is read. A section
+/// without one is version 1. Every tool's section is read this way.
+pub fn take_section_version(section: &str, map: &mut Mapping, newest: u64) -> Result<u64, Error> {
+    let version = match map.remove(VERSION_KEY) {
+        None => 1,
+        Some(Value::Number(n)) => n.as_u64().filter(|v| *v >= 1).ok_or_else(|| invalid(format!("{section}.version: a whole number from 1")))?,
+        Some(_) => return Err(invalid(format!("{section}.version: a whole number from 1"))),
+    };
+    if version > newest {
+        return Err(Error::NewerSection { section: section.into(), version, newest });
+    }
+    Ok(version)
+}
+
+/// A section's keys with its `version` first, as it is written.
+pub fn with_section_version(version: u64, map: Mapping) -> Mapping {
+    let mut out = Mapping::new();
+    out.insert(VERSION_KEY.into(), version.into());
+    for (k, v) in map {
+        if k.as_str() != Some(VERSION_KEY) {
+            out.insert(k, v);
+        }
+    }
+    out
+}
 
 /// Whether `path` has the `.airsplice` extension.
 pub fn is_airsplice_file(path: &Path) -> bool {
@@ -114,6 +149,8 @@ pub enum Error {
     NotAirsplice,
     /// Written for a newer version of the format.
     Newer(u64),
+    /// A section written for a newer version of it.
+    NewerSection { section: String, version: u64, newest: u64 },
     Invalid(String),
 }
 
@@ -124,6 +161,9 @@ impl fmt::Display for Error {
             Error::Yaml(e) => write!(f, "not valid YAML: {e}"),
             Error::NotAirsplice => f.write_str("not an airsplice file: it has no version"),
             Error::Newer(v) => write!(f, "written for airsplice format version {v}; this reads up to {VERSION}"),
+            Error::NewerSection { section, version, newest } => {
+                write!(f, "{section}: written for version {version} of this section; this reads up to {newest}")
+            }
             Error::Invalid(e) => f.write_str(e),
         }
     }
@@ -218,6 +258,7 @@ fn parse_player(value: Value) -> Result<Player, Error> {
         Value::Null => Mapping::new(),
         _ => return Err(invalid("player: expected a mapping")),
     };
+    take_section_version(PLAYER_KEY, &mut map, PLAYER_VERSION)?;
     let playlist = map.remove(PLAYLIST_KEY).map(parse_playlist).transpose()?;
     Ok(Player { playlist, other: map })
 }
@@ -265,11 +306,11 @@ fn player_value(p: &Player) -> Result<Value, Error> {
         map.insert(PLAYLIST_KEY.into(), playlist_value(list)?);
     }
     for (k, v) in &p.other {
-        if k.as_str() != Some(PLAYLIST_KEY) {
+        if !matches!(k.as_str(), Some(PLAYLIST_KEY | VERSION_KEY)) {
             map.insert(k.clone(), v.clone());
         }
     }
-    Ok(Value::Mapping(map))
+    Ok(Value::Mapping(with_section_version(PLAYER_VERSION, map)))
 }
 
 fn playlist_value(p: &Playlist) -> Result<Value, Error> {
@@ -312,6 +353,7 @@ mod tests {
     const SAMPLE: &str = "\
 version: 1
 player:
+  version: 1
   playlist:
     dissolve: 1
     entries:
@@ -345,6 +387,7 @@ player:
         let text = "\
 version: 1
 player:
+  version: 1
   playlist:
     entries:
     - path: a.mp4
@@ -385,6 +428,25 @@ splice:
         for (text, message) in cases {
             assert_eq!(Document::from_yaml(text).unwrap_err().to_string(), message, "{text}");
         }
+    }
+
+    #[test]
+    fn sections_have_their_own_versions() {
+        // Written before sections had versions: version 1, and given one.
+        let old = Document::from_yaml("version: 1\nplayer:\n  playlist:\n    entries:\n    - a.mp4\n").unwrap();
+        assert_eq!(old.to_yaml().unwrap(), "version: 1\nplayer:\n  version: 1\n  playlist:\n    entries:\n    - a.mp4\n");
+        // A newer player section is refused before its contents are read.
+        let err = Document::from_yaml("version: 1\nplayer:\n  version: 2\n  playlist: [whatever]\n").unwrap_err();
+        assert_eq!(err.to_string(), "player: written for version 2 of this section; this reads up to 1");
+        assert_eq!(Document::from_yaml("version: 1\nplayer:\n  version: soon\n").unwrap_err().to_string(), "player.version: a whole number from 1");
+        // Another tool's section, read with the same rule.
+        let mut map: Mapping = serde_norway::from_str("version: 3\ncues: []\n").unwrap();
+        assert_eq!(take_section_version("lighting", &mut map, 3).unwrap(), 3);
+        assert!(!map.contains_key("version"));
+        let mut newer: Mapping = serde_norway::from_str("version: 4\n").unwrap();
+        assert!(matches!(take_section_version("lighting", &mut newer, 3), Err(Error::NewerSection { version: 4, newest: 3, .. })));
+        let written = serde_norway::to_string(&with_section_version(3, map)).unwrap();
+        assert_eq!(written, "version: 3\ncues: []\n", "the version first");
     }
 
     #[test]

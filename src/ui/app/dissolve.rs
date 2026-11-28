@@ -237,7 +237,7 @@ impl MediaPlayer {
                 .hover(|s| s.bg(Theme::hover()))
                 .cursor_pointer()
                 .child(div().size(px(14.)).flex_none().when(checked, |el| el.child(icon(Icon::Check, px(14.), Theme::accent()))))
-                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(one_line(div().child(label)))
         };
         let dissolving = own.is_some_and(|s| s > 0.0);
         let length = own.filter(|s| *s > 0.0).unwrap_or(self.dissolve_secs);

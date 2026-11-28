@@ -54,6 +54,14 @@ notify = "8"
 # Direct3D 12 backend does not compile; CI's Windows job catches it.
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
 pollster = "1"
+# Remote control: OSC messages, and DMX over Art-Net and sACN (parsed in
+# src/remote). socket2 shares the listening ports with other show software
+# on the same machine; if-addrs lists the network interfaces, so sACN's
+# multicast is joined on each one and not just the default.
+rosc = "0.11.4"
+socket2 = { version = "0.6.5", features = ["all"] }
+if-addrs = "0.15.0"
+async-channel = "2.5.0"
 
 [profile.dev]
 # This crate too: per-pixel work and the image crate's generic code (built
@@ -85,10 +93,17 @@ nix = { version = "0.28", features = ["ioctl"] }
 # protocol), pure Rust: its outputs are the user's real sinks, one per HDMI
 # port, where raw ALSA lists a dozen aliases. ALSA remains the fallback.
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
+# MIDI Show Control input through the ALSA sequencer. The alsa crate cpal
+# already links: midir, the usual MIDI crate, wants an older one on Linux
+# and a newer core-foundation than GPUI's on macOS, so src/remote/midi
+# talks to each OS directly.
+alsa = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # The window handle souvlaki needs for Windows media controls.
 raw-window-handle = "0.6"
+# MIDI Show Control input through WinMM.
+windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_Media_Audio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Compile GPUI's Metal shaders at launch so building needs no separate Metal
@@ -103,6 +118,11 @@ objc2-core-foundation = "0.3.2"
 objc2 = "0.6"
 objc2-metal = "0.3.2"
 objc2-metal-fx = "0.3.2"
+# MIDI Show Control input through CoreMIDI (0.8: 0.9 needs a newer
+# core-foundation than GPUI's).
+coremidi = "0.8"
+# Runs the MIDI thread's run loop, so CoreMIDI notices new sources.
+core-foundation-sys = "0.8"
 
 [dev-dependencies]
 gpui = { version = "0.2.2", features = ["test-support"] }
