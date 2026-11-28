@@ -251,6 +251,10 @@ comes in with its own transition, as if picked in the playlist. Clips are
 numbered by their place in the playlist, from 1. The settings say when
 something is being received, or why a port could not be opened.
 
+Switching a remote on turns Autoplay off, so each entry stops at its end
+and waits for the remote. Autoplay can be turned back on, but the next
+command from a remote turns it off again.
+
 **OSC** listens on UDP port 8000 unless set otherwise:
 
 | Address | Arguments | Does |

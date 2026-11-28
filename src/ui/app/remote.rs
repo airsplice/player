@@ -290,8 +290,12 @@ impl MediaPlayer {
         }
         cx.notify();
     }
+    /// Carry out what a remote sent. Any command turns autoplay off
+    /// again: the remote says when the next entry plays, even after it
+    /// was switched back on by hand.
     pub(super) fn remote_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         log::info!(target: "airsplice_player::remote", "{command:?}");
+        self.autoplay = false;
         let playing = self.shown.player.as_ref().is_some_and(|p| !p.is_paused()) && !self.shown.ended;
         match command {
             Command::Play(n) => {
@@ -332,13 +336,25 @@ impl MediaPlayer {
         cx.notify();
     }
 
+    /// Switch a remote on or off. On, it turns autoplay off: the remote
+    /// says when the next entry plays.
+    fn switch_remote(&mut self, cx: &mut Context<Self>, switch: impl FnOnce(&mut RemoteSettings) -> &mut bool) {
+        let on = switch(&mut self.remote.settings);
+        *on = !*on;
+        if *on {
+            self.autoplay = false;
+        }
+        self.remote.settings.clamp();
+        cx.notify();
+    }
+
     /// Enter (or a click) on remote row `row`. `was_typing`: it ended
     /// typing a number there.
     pub(super) fn remote_toggle(&mut self, row: usize, was_typing: bool, cx: &mut Context<Self>) {
         match row {
             OSC_ROW if was_typing => cx.notify(),
-            OSC_ROW => self.change_remote(cx, |s| s.osc = !s.osc),
-            DMX_ROW => self.change_remote(cx, |s| s.dmx = !s.dmx),
+            OSC_ROW => self.switch_remote(cx, |s| &mut s.osc),
+            DMX_ROW => self.switch_remote(cx, |s| &mut s.dmx),
             UNIVERSE_ROW | ADDRESS_ROW => {
                 if !was_typing && let Some(s) = self.settings.as_mut() {
                     s.typed = Some(String::new());
@@ -349,7 +365,7 @@ impl MediaPlayer {
             CONTROL_ROW => self.change_remote(cx, |s| s.personality.control = !s.personality.control),
             INTENSITY_ROW => self.change_remote(cx, |s| s.personality.intensity = !s.personality.intensity),
             VOLUME_ROW => self.change_remote(cx, |s| s.personality.volume = !s.personality.volume),
-            MSC_ROW => self.change_remote(cx, |s| s.msc = !s.msc),
+            MSC_ROW => self.switch_remote(cx, |s| &mut s.msc),
             MSC_DEVICE_ROW => {
                 if !was_typing && let Some(s) = self.settings.as_mut() {
                     s.typed = Some(String::new());

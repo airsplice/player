@@ -82,9 +82,46 @@ fn a_remotes_play_mode_decides_how_a_clip_ends(cx: &mut gpui::TestAppContext) {
     set(vcx, EndMode::Black);
     tick_until(&view, vcx, "the slide to close", |v| v.tabs.active.is_none());
 
-    // Playlist: autoplay moves on again.
+    // Playlist: as autoplay says. The command turned it off; switched
+    // back on, it moves on again.
     set(vcx, EndMode::Playlist);
+    assert!(view.read_with(vcx, |v, _| !v.autoplay));
+    view.update_in(vcx, |v, window, cx| v.toggle_autoplay(&ToggleAutoplay, window, cx));
     tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn a_remote_turns_autoplay_off(cx: &mut gpui::TestAppContext) {
+    use crate::remote::Command;
+    cx.update(bind_keys);
+    let (dir, files) = slides("remote-autoplay");
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
+    let autoplay = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.autoplay);
+    let switch_on = |vcx: &mut gpui::VisualTestContext| view.update_in(vcx, |v, window, cx| v.toggle_autoplay(&ToggleAutoplay, window, cx));
+    assert!(autoplay(vcx), "on by default");
+
+    // Switching any remote on turns it off; switching one off leaves it.
+    // (The app never enabled the listeners, so no ports open.)
+    for row in [remote::OSC_ROW, remote::DMX_ROW, remote::MSC_ROW] {
+        view.update_in(vcx, |v, _, cx| v.remote_toggle(row, false, cx));
+        assert!(!autoplay(vcx), "row {row} switched on");
+        switch_on(vcx);
+        view.update_in(vcx, |v, _, cx| v.remote_toggle(row, false, cx));
+        assert!(autoplay(vcx), "row {row} switched off");
+    }
+
+    // Switched back on by hand, it is followed until a remote sends
+    // anything.
+    view.update_in(vcx, |v, _, cx| v.remote_toggle(remote::DMX_ROW, false, cx));
+    switch_on(vcx);
+    view.update_in(vcx, |v, window, cx| v.play_index(0, window, cx));
+    tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
+    view.update_in(vcx, |v, window, cx| v.remote_command(Command::Play(1), window, cx));
+    assert!(!autoplay(vcx) && !view.read_with(vcx, |v, _| v.snapshot(false).autoplay), "off, and saved");
+    tick_until(&view, vcx, "the slide to end", |v| v.shown.ended);
+    assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(0), "stayed on it");
     let _ = std::fs::remove_dir_all(dir);
 }
 
