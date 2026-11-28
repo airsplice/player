@@ -1,0 +1,160 @@
+# Architecture
+
+airsplice-player is one Rust crate (the app and its library) and two
+standalone crates, built as one Cargo workspace. The UI is GPUI, Zed's UI
+framework; decoding is pure Rust where a production-quality decoder exists,
+and the OS or a bundled C library where it does not.
+
+## Layers
+
+| Layer | Path | What it is |
+|---|---|---|
+| media | `src/media/` | The playback engine: demuxing, decoding, audio output and the clock, A/V sync, stills, upscaling. Knows nothing of windows. |
+| remote | `src/remote/` | Remote control: OSC, Art-Net and sACN (DMX), and MIDI Show Control listeners that turn packets into commands. |
+| ui | `src/ui/` | The window: views, models, key bindings, the session file, OS media controls, output windows. |
+| file | `crates/file/` | `.airsplice` files, the YAML documents AirSplice tools share. |
+| vp8 | `crates/vp8/` | A pure-Rust VP8 decoder, bit-exact with libvpx. |
+| vendor | `vendor/` | Patched copies of upstream crates, wired in with `[patch.crates-io]`; each has a `PATCHED.md` saying what changed and why. |
+| xtask | `xtask/` | `cargo xtask`: the Docker builds and tests for Linux and the Raspberry Pi, and a tool that sends remote control to a running player. |
+
+`src/main.rs` opens the window; everything else is in the library
+(`src/lib.rs`), so tests, examples and the Pi test bundle use the same code.
+
+### Dependency rules
+
+- `media` and `remote` never depend on `ui`. Nothing under them names
+  `crate::ui`. The UI calls into the engine through `media::Player` and
+  receives remote commands as values (`remote::Event`, `remote::Command`).
+- `media` and `remote` do not depend on each other.
+- `crates/file` and `crates/vp8` stand alone: they depend on nothing in
+  this repository, so other AirSplice tools can use them.
+- `xtask` is not a default workspace member; plain `cargo test` does not
+  build it. Its tests that read remote packets back use the player's own
+  parsers from `airsplice_player::remote`.
+
+## Threads
+
+| Thread | Started by | Does |
+|---|---|---|
+| UI (main) | GPUI | Runs every view and model. A ticker task on it wakes every few milliseconds (5 ms while video plays, 33 ms for sound only, 16 ms paused, 100 ms with nothing open, 8 ms during a dissolve) and calls `MediaPlayer::tick`. |
+| demux | `Player::open_sized` | Reads packets from the file, decodes audio and queues it for the device, and forwards video packets to the video thread. Seeks happen here. |
+| audio callback | cpal (CoreAudio, WASAPI, PulseAudio or ALSA) | Drains the audio queue into the device and advances the playback clock from the samples actually played. |
+| video | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA, upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
+| picture | `Player::open_picture` | For stills and animated GIFs, in place of the demux and video threads: decodes the picture at the size it is shown and feeds its frames into the same queue, timed by the wall clock. |
+| remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and sends `Event`s down an async channel. |
+| folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
+| upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
+
+Seeking is driven by a generation counter: the UI bumps it and resets the
+clock at once; every sample and frame carries the generation it was
+decoded for and is dropped if stale. No thread has to acknowledge a seek,
+so a seek cannot deadlock against a full queue while paused.
+
+## How things reach the screen and speakers
+
+**Sound.** The demux thread decodes audio packets, converts them to the
+device's channel layout and rate, and queues them. The cpal callback plays
+from that queue and moves the clock on. Volume, mute and the dissolve's
+crossfade are applied on the way out. The info panel's level meters read
+the peaks the callback records.
+
+**Pictures.** The video thread (or the picture thread) puts decoded BGRA
+frames in a queue ordered by presentation time. On each tick,
+`MediaPlayer::tick` calls `Player::take_frame`, which returns the newest
+frame whose time has come by the clock and drops older ones. The tick turns
+it into a GPUI `RenderImage`, stores it in the on-screen `Loaded`, and
+notifies the view; the next render draws it on the stage. Output windows
+on other displays read the same images through `MediaPlayer::layers`, so
+every screen shows the same frame. During a dissolve there are two layers,
+the outgoing picture under the incoming one.
+
+Video is decoded no larger than the biggest window showing it: the tick
+passes that size to the player, so decoders that convert on the CPU skip
+pixels nobody would see, and upscaling stops there.
+
+**Remote commands.** A listener thread parses a packet into an `Event` and
+sends it down an `async_channel`. A task on the UI thread receives it and
+calls `MediaPlayer::remote_event`: events about the remotes (levels,
+which inputs are live) are noted in `RemoteState`; a `Command` is carried
+out at once, through the same methods the keyboard uses.
+
+**Keys and clicks.** GPUI dispatches key bindings (see
+`src/ui/app/actions.rs`) to action handlers on `MediaPlayer`. Single-key
+shortcuts are bound in the `Player` key context, which wraps the workspace
+only, so typing in the command palette or a settings field never triggers
+them.
+
+## The UI: models and views
+
+The UI follows the model/view split GPUI apps use. `MediaPlayer`
+(`src/ui/app.rs`) is the window's view and the composition root: it owns
+plain models that hold the state, and coordinates between them where an
+action touches several at once or needs the window.
+
+| Model | File | Holds |
+|---|---|---|
+| `Playlist` | `app/playlist.rs` | Entries and each one's own dissolve length, the playlist file it came from, tags read for each entry, followed folders, files removed from them, collapsed folders. Adding paths and applying folder rescans. Reading and writing `.airsplice` files is in `app/playlist_file.rs`. |
+| `Tabs` | `app/tabs.rs` | Open tabs, each a file cued in the background, which is active, and the active tab's playlist entry. |
+| `Loaded` | `app/loaded.rs` | One file's playback state: its `Player`, current frame, cover art, error, whether it ended. The file on screen is `MediaPlayer::shown`; parked tabs and the preloaded next entry hold one each. |
+| `Outputs`, `AudioOutputs` | `app/outputs.rs` | Output windows and the displays chosen for them; the audio device chosen and those connected. |
+| `Transitions` | `app/dissolve.rs` | The dissolve setting and the dissolve under way. |
+| `Picker` | `app/picker.rs` | The command palette and file finder: query, matches, selection. |
+| `Pointer` | `app/pointer.rs` | What the mouse is dragging and where the sliders are. |
+| `FrameStats` | `app/frame_stats.rs` | Frames shown and renders made, for the debug log and the status bar's performance warning. |
+| `SettingsScreen` | `app/settings.rs` | The settings screen's tab, selected row, and what is being typed. |
+| `RemoteState`, `RemoteSettings` | `app/remote.rs` | Remote control's settings, the listeners running, and what remotes have set. |
+| `Autosave` | `app/autosave.rs` | Saving the session as it changes. |
+| `Repeat` | `app/repeat.rs` | The repeat mode and which entry comes next by it. |
+
+Each model's own logic is in its module, with unit tests beside it that
+need no window. What stays on `MediaPlayer` is what needs several models or
+the window: opening a file into a tab (playlist, tabs, the player, the
+dissolve), moving on at the end of an entry (repeat, autoplay, remote play
+mode, dissolve), keeping tabs on their entries when the playlist changes,
+reopening files when the audio device changes, syncing output windows with
+the displays, and the tick.
+
+Rendering is in `src/ui/app/view/`, one file per region of the window:
+`title_bar`, `playlist`, `tab_bar`, `stage`, `transport` (with the
+transition button and its menu), `info`, `status_bar`, `picker`,
+`settings` and `remote_settings`. `view/mod.rs` composes them and wires the
+actions. Views read the models and call back into `MediaPlayer`.
+
+Small reusable widgets (icon, icon button, slider, level meter, caret, tick
+box, one-line text) are in `src/ui/widgets.rs`; formatting of times, rates
+and file names is in `src/ui/format.rs`.
+
+The window's tests drive the real view through the real keymap on GPUI's
+test platform. They are in `src/ui/app/tests/`, one file per area, with
+shared helpers in `tests/mod.rs`.
+
+## Module map
+
+| Path | Contents |
+|---|---|
+| `src/main.rs` | the app: menus, the main window, quitting |
+| `src/ui/app.rs` | `MediaPlayer`: the window's view, owning the models and coordinating them |
+| `src/ui/app/actions.rs` | actions, their key bindings, and what each does |
+| `src/ui/app/*.rs` | the window's models (see above) |
+| `src/ui/app/view/` | rendering, one file per region of the window |
+| `src/ui/app/tests/` | the window's tests on GPUI's test platform |
+| `src/ui/widgets.rs`, `src/ui/format.rs` | small widgets; formatting helpers |
+| `src/ui/` (other files) | theme, icons, session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
+| `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
+| `src/media/player/mod.rs` | the `Player` API and the state its threads share |
+| `src/media/player/demux.rs` | the demux thread |
+| `src/media/player/audio_pipeline.rs` | audio decoding and its queue to the device |
+| `src/media/player/video_thread.rs` | the video thread: decoding, catching up, the frame queue |
+| `src/media/player/stills.rs` | stills and animated GIFs |
+| `src/media/player/seek.rs` | seeking to the keyframe before a target |
+| `src/media/player/probe.rs` | opening files, tags, durations, cover art |
+| `src/media/audio.rs` | audio output, resampling, the playback clock |
+| `src/media/video/` | decoder trait, reorder buffer, colour conversion, backends |
+| `src/media/video/hevc/` | Raspberry Pi V4L2 HEVC decoder |
+| `src/media/mp4_timing.rs` | MP4 composition offsets and edit lists |
+| `src/media/picture.rs` | stills and animations: outlines, frame timing, decoding |
+| `src/media/upscale/` | MetalFX, and the FSR 1 compute shaders (`fsr1.wgsl`) |
+| `crates/file/` | `.airsplice` files, shared with other AirSplice tools |
+| `crates/vp8/` | the VP8 decoder |
+| `vendor/` | patched upstream crates, each with a `PATCHED.md` |
+| `xtask/` | `cargo xtask`: the Docker builds for Linux and the Pi, and remote control for testing |

@@ -10,8 +10,6 @@
 //! An entry can set its own length (from an `.airsplice` playlist file),
 //! 0 cutting to it; that holds whether or not the setting is on.
 
-use gpui::{Corner, anchored, deferred, relative};
-
 use super::*;
 
 pub(super) const MIN_DISSOLVE: f32 = 0.5;
@@ -48,6 +46,52 @@ pub(super) struct Outgoing {
     since: Instant,
 }
 
+/// The dissolve setting, and the dissolve under way.
+pub(super) struct Transitions {
+    /// Dissolve from one entry into the next (a setting), over `secs`.
+    pub(super) on: bool,
+    pub(super) secs: f32,
+    /// The entry being dissolved away from, still playing under the new one.
+    pub(super) outgoing: Option<Outgoing>,
+    /// Set while an entry that will fade in is opened, so it starts silent.
+    pub(super) fading_in: bool,
+    /// The menu of the transition button (beside repeat) is open.
+    pub(super) menu_open: bool,
+}
+
+impl Transitions {
+    pub(super) fn new(on: bool, secs: f32) -> Self {
+        Self { on, secs: secs.clamp(MIN_DISSOLVE, MAX_DISSOLVE), outgoing: None, fading_in: false, menu_open: false }
+    }
+
+    /// Seconds moving into an entry with its own length `own` dissolves
+    /// over: that length, else the setting's; `None` when it cuts.
+    pub(super) fn length_into(&self, own: Option<f32>) -> Option<f32> {
+        let secs = match own {
+            Some(own) => own,
+            None if self.on => self.secs,
+            None => 0.0,
+        };
+        (secs > 0.0).then_some(secs)
+    }
+
+    /// How far the dissolve has got, 0 to 1; `None` when there is none.
+    pub(super) fn progress(&self) -> Option<f32> {
+        let out = self.outgoing.as_ref()?;
+        Some(out.started.map_or(0.0, |t| (t.elapsed().as_secs_f32() / out.secs).min(1.0)))
+    }
+
+    /// The volume a file starts at, at `volume`: silent when it is about to
+    /// fade in.
+    pub(super) fn start_volume(&self, volume: f32) -> f32 {
+        if self.fading_in { 0.0 } else { volume }
+    }
+
+    pub(super) fn set_secs(&mut self, secs: f32) {
+        self.secs = secs.clamp(MIN_DISSOLVE, MAX_DISSOLVE);
+    }
+}
+
 /// Sound levels (outgoing, incoming) at `progress`: an equal-power
 /// crossfade, so the overall loudness holds steady through it.
 fn gains(progress: f32) -> (f32, f32) {
@@ -59,12 +103,7 @@ impl MediaPlayer {
     /// Seconds moving into playlist entry `ix` dissolves over: the entry's
     /// own length, else the setting's; `None` when it cuts.
     pub(super) fn dissolve_into(&self, ix: usize) -> Option<f32> {
-        let secs = match self.entry_dissolve.get(ix).copied().flatten() {
-            Some(own) => own,
-            None if self.dissolve => self.dissolve_secs,
-            None => 0.0,
-        };
-        (secs > 0.0).then_some(secs)
+        self.transitions.length_into(self.playlist.own_dissolve(ix))
     }
 
     /// Take what is on screen to dissolve from into entry `ix`, with the
@@ -73,26 +112,26 @@ impl MediaPlayer {
     pub(super) fn dissolve_from(&mut self, ix: usize, window: &mut Window) -> Option<(Loaded, f32)> {
         self.end_dissolve(window);
         let secs = self.dissolve_into(ix)?;
-        self.player.as_ref()?;
+        self.shown.player.as_ref()?;
         Some((self.take_installed(), secs))
     }
 
     /// Start dissolving from `from` into what is now on screen. If the new
     /// entry could not be opened, its error shows at once instead.
     pub(super) fn begin_dissolve(&mut self, (from, secs): (Loaded, f32), window: &mut Window) {
-        if self.player.is_none() {
+        if self.shown.player.is_none() {
             from.release(window);
             return;
         }
-        self.outgoing = Some(Outgoing { loaded: from, secs, started: None, since: Instant::now() });
+        self.transitions.outgoing = Some(Outgoing { loaded: from, secs, started: None, since: Instant::now() });
     }
 
     /// Finish any dissolve now: the outgoing file closes and the new one
     /// plays at full volume.
     pub(super) fn end_dissolve(&mut self, window: &mut Window) {
-        if let Some(out) = self.outgoing.take() {
+        if let Some(out) = self.transitions.outgoing.take() {
             out.loaded.release(window);
-            if let Some(p) = &self.player {
+            if let Some(p) = &self.shown.player {
                 p.set_volume(self.volume, self.muted);
             }
         }
@@ -100,29 +139,24 @@ impl MediaPlayer {
 
     /// The volume a file starts at: silent when it is about to fade in.
     pub(super) fn entry_volume(&self) -> f32 {
-        if self.fading_in { 0.0 } else { self.volume }
+        self.transitions.start_volume(self.volume)
     }
 
     /// How far the dissolve has got, 0 to 1; `None` when there is none.
     pub(super) fn dissolve_progress(&self) -> Option<f32> {
-        let out = self.outgoing.as_ref()?;
-        Some(out.started.map_or(0.0, |t| (t.elapsed().as_secs_f32() / out.secs).min(1.0)))
+        self.transitions.progress()
     }
 
     /// Called every tick: moves the outgoing picture and both volumes on,
     /// and ends the dissolve when it is complete. True while one is under
     /// way, so the window redraws.
     pub(super) fn tick_dissolve(&mut self, window: &mut Window) -> bool {
-        let incoming_ready = match &self.player {
-            Some(p) => self.frame.is_some() || !p.shows_picture(),
+        let incoming_ready = match &self.shown.player {
+            Some(p) => self.shown.frame.is_some() || !p.shows_picture(),
             None => true,
         };
-        let Some(out) = self.outgoing.as_mut() else { return false };
-        if let Some(frame) = out.loaded.player.as_ref().and_then(Player::take_frame)
-            && let Some(old) = out.loaded.frame.replace(to_render_image(frame.width, frame.height, frame.bgra))
-        {
-            let _ = window.drop_image(old);
-        }
+        let Some(out) = self.transitions.outgoing.as_mut() else { return false };
+        out.loaded.pick_up_frame(window);
         if out.started.is_none() && (incoming_ready || out.since.elapsed() >= WAIT_FOR_PICTURE) {
             out.started = Some(Instant::now());
         }
@@ -132,10 +166,10 @@ impl MediaPlayer {
             return true;
         }
         let (gone, coming) = gains(progress);
-        if let Some(out) = self.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()) {
+        if let Some(out) = self.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()) {
             out.set_volume(self.volume * gone, self.muted);
         }
-        if let Some(p) = &self.player {
+        if let Some(p) = &self.shown.player {
             p.set_volume(self.volume * coming, self.muted);
         }
         true
@@ -145,11 +179,11 @@ impl MediaPlayer {
     /// entry) before the end of the entry on screen. Entries shorter than
     /// two dissolves play out.
     pub(super) fn dissolve_due(&self) -> bool {
-        let Some(p) = &self.player else { return false };
+        let Some(p) = &self.shown.player else { return false };
         let Some(secs) = self.upcoming().and_then(|ix| self.dissolve_into(ix)) else { return false };
         let secs = secs as f64;
-        self.outgoing.is_none()
-            && !self.ended
+        self.transitions.outgoing.is_none()
+            && !self.shown.ended
             && !p.is_paused()
             && p.info.duration.is_some_and(|d| d >= 2.0 * secs && p.position() >= d - secs)
     }
@@ -162,8 +196,8 @@ impl MediaPlayer {
         let pick = |frame: &Option<Arc<RenderImage>>, cover: &Option<Arc<RenderImage>>| {
             frame.clone().or_else(|| if covers { cover.clone() } else { None })
         };
-        let incoming = pick(&self.frame, &self.cover);
-        let outgoing = self.outgoing.as_ref().and_then(|o| pick(&o.loaded.frame, &o.loaded.cover));
+        let incoming = pick(&self.shown.frame, &self.shown.cover);
+        let outgoing = self.transitions.outgoing.as_ref().and_then(|o| pick(&o.loaded.frame, &o.loaded.cover));
         match (outgoing, incoming, self.dissolve_progress()) {
             // Not started: the new entry's picture is not up yet.
             (Some(out), _, Some(p)) if p <= 0.0 => vec![(out, 1.0)],
@@ -176,143 +210,23 @@ impl MediaPlayer {
     /// or `None` to follow the setting. Remembered, and saved in playlist
     /// files.
     pub(super) fn set_current_dissolve(&mut self, own: Option<f32>, cx: &mut Context<Self>) {
-        if let Some(d) = self.current.and_then(|ix| self.entry_dissolve.get_mut(ix)) {
+        if let Some(d) = self.tabs.current.and_then(|ix| self.playlist.entry_dissolve.get_mut(ix)) {
             *d = own;
             cx.notify();
         }
     }
 
     /// Lengthen or shorten the dissolve into the entry on screen.
-    fn step_current_dissolve(&mut self, by: i64, cx: &mut Context<Self>) {
-        let Some(ix) = self.current else { return };
-        let now = self.dissolve_into(ix).unwrap_or(self.dissolve_secs);
+    pub(super) fn step_current_dissolve(&mut self, by: i64, cx: &mut Context<Self>) {
+        let Some(ix) = self.tabs.current else { return };
+        let now = self.dissolve_into(ix).unwrap_or(self.transitions.secs);
         self.set_current_dissolve(Some(step_entry_dissolve(now, by)), cx);
-    }
-
-    /// Beside the repeat button: how the entry on screen comes in, and a
-    /// menu to change it. Dim while it follows the setting.
-    pub(super) fn render_transition_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ix = self.current?;
-        let own = self.entry_dissolve.get(ix).copied().flatten();
-        let secs = self.dissolve_into(ix);
-        let color = if own.is_some() { Theme::accent() } else { Theme::text_muted() };
-        let button = div()
-            .id("transition")
-            .debug_selector(|| "transition".into())
-            .h(px(24.))
-            .px(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .rounded(px(4.))
-            .text_xs()
-            .text_color(color)
-            .hover(|s| s.bg(Theme::hover()))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.transition_menu = !this.transition_menu;
-                cx.notify();
-            }))
-            .child(icon(if secs.is_some() { Icon::Dissolve } else { Icon::Cut }, px(14.), color))
-            .child(match secs {
-                Some(s) => super::playlist_file::entry_dissolve_label(s),
-                None => "Cut".into(),
-            });
-        Some(div().relative().child(button).children(self.transition_menu.then(|| self.render_transition_menu(own, cx))).into_any_element())
-    }
-
-    fn render_transition_menu(&self, own: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
-        let item = |id: &'static str, label: SharedString, checked: bool| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded(px(4.))
-                .text_sm()
-                .text_color(Theme::text())
-                .hover(|s| s.bg(Theme::hover()))
-                .cursor_pointer()
-                .child(div().size(px(14.)).flex_none().when(checked, |el| el.child(icon(Icon::Check, px(14.), Theme::accent()))))
-                .child(one_line(div().child(label)))
-        };
-        let dissolving = own.is_some_and(|s| s > 0.0);
-        let length = own.filter(|s| *s > 0.0).unwrap_or(self.dissolve_secs);
-        let step = |id: &'static str, glyph: Icon, by: i64| {
-            div().debug_selector(move || id.into()).child(icon_button(id, glyph, false, cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.step_current_dissolve(by, cx)
-            })))
-        };
-        let less = step("transition-less", Icon::Minus, -1);
-        let more = step("transition-more", Icon::Plus, 1);
-        let setting: SharedString = if self.dissolve {
-            format!("Use setting ({})", dissolve_label(self.dissolve_secs)).into()
-        } else {
-            "Use setting (cut)".into()
-        };
-        let pick = |own: Option<f32>| {
-            move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.set_current_dissolve(own, cx);
-                this.transition_menu = false;
-            }
-        };
-        // Above the button: the controls are at the bottom of the window.
-        div()
-            .absolute()
-            .bottom(relative(1.))
-            .left_0()
-            .child(deferred(
-                anchored().anchor(Corner::BottomLeft).snap_to_window_with_margin(px(8.)).child(
-                    div()
-                        .id("transition-menu")
-                        .occlude()
-                        .mb(px(4.))
-                        .w(px(220.))
-                        .p(px(4.))
-                        .flex()
-                        .flex_col()
-                        .bg(Theme::elevated_bg())
-                        .border_1()
-                        .border_color(Theme::border())
-                        .rounded(px(6.))
-                        .shadow_lg()
-                        // A click elsewhere closes it and does nothing else.
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.transition_menu = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(item("transition-cut", "Cut".into(), own == Some(0.0)).on_click(cx.listener(pick(Some(0.0)))))
-                        .child(
-                            item("transition-dissolve", "Dissolve".into(), dissolving)
-                                .on_click(cx.listener(pick(Some(length))))
-                                .child(less)
-                                .child(
-                                    div()
-                                        .w(px(40.))
-                                        .flex()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(if dissolving { Theme::text() } else { Theme::text_placeholder() })
-                                        .child(super::playlist_file::entry_dissolve_label(length)),
-                                )
-                                .child(more),
-                        )
-                        .child(div().my(px(4.)).h(px(1.)).bg(Theme::border()))
-                        .child(item("transition-setting", setting, own.is_none()).on_click(cx.listener(pick(None)))),
-                ),
-            ))
-            .into_any_element()
     }
 
     /// Turn the dissolve on or off for entries without their own length.
     /// Remembered.
     pub(super) fn set_dissolve(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.dissolve = on;
+        self.transitions.on = on;
         if !on {
             self.end_dissolve(window);
         }
@@ -320,7 +234,7 @@ impl MediaPlayer {
     }
 
     pub(super) fn set_dissolve_secs(&mut self, secs: f32, cx: &mut Context<Self>) {
-        self.dissolve_secs = secs.clamp(MIN_DISSOLVE, MAX_DISSOLVE);
+        self.transitions.set_secs(secs);
         cx.notify();
     }
 }
@@ -348,6 +262,19 @@ mod tests {
         // A longer length from a file stays until stepped down.
         assert_eq!(step_entry_dissolve(8.0, 1), 8.0);
         assert_eq!(step_entry_dissolve(8.0, -1), 5.0);
+    }
+
+    #[test]
+    fn an_entrys_own_length_comes_before_the_setting() {
+        let mut t = Transitions::new(false, 9.0);
+        assert_eq!(t.secs, MAX_DISSOLVE, "kept within the limits");
+        assert_eq!((t.length_into(None), t.length_into(Some(0.5)), t.length_into(Some(0.0))), (None, Some(0.5), None));
+        t.on = true;
+        t.set_secs(1.0);
+        assert_eq!((t.length_into(None), t.length_into(Some(0.0))), (Some(1.0), None), "0 still cuts");
+        assert_eq!((t.progress(), t.start_volume(0.8)), (None, 0.8));
+        t.fading_in = true;
+        assert_eq!(t.start_volume(0.8), 0.0, "starts silent to fade in");
     }
 
     #[test]

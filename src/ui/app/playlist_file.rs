@@ -4,7 +4,7 @@
 //! length the file gives it. Saving writes the playlist with those lengths.
 //! Saving over an existing file keeps what other tools wrote in it.
 
-use airsplice_file::{Document, Entry, Error, Playlist, is_airsplice_file, relative_path};
+use airsplice_file::{Document, Entry, Error, Playlist as FilePlaylist, is_airsplice_file, relative_path};
 
 use super::*;
 
@@ -66,14 +66,14 @@ fn file_seconds(secs: f32) -> f64 {
 
 impl MediaPlayer {
     pub(super) fn save_playlist(&mut self, _: &SavePlaylist, window: &mut Window, cx: &mut Context<Self>) {
-        if self.playlist.is_empty() {
+        if self.playlist.entries.is_empty() {
             self.notice = Some("The playlist is empty".into());
             cx.notify();
             return;
         }
-        let (folder, name) = match &self.playlist_file {
+        let (folder, name) = match &self.playlist.file {
             Some(file) => (file.parent().map(Path::to_path_buf), file_name(file)),
-            None => (self.playlist[0].parent().map(Path::to_path_buf), format!("Playlist.{}", airsplice_file::EXTENSION)),
+            None => (self.playlist.entries[0].parent().map(Path::to_path_buf), format!("Playlist.{}", airsplice_file::EXTENSION)),
         };
         let folder = folder.filter(|f| f.is_dir()).or_else(dirs::home_dir).unwrap_or_default();
         let rx = cx.prompt_for_new_path(&folder, Some(&name));
@@ -90,16 +90,22 @@ impl MediaPlayer {
 
     /// Write the playlist to `path`, adding the extension when it has none.
     pub(super) fn save_playlist_to(&mut self, path: &Path) {
-        match self.write_playlist(path) {
-            Ok(saved) => {
-                self.playlist_file = Some(saved);
-                self.notice = None;
-            }
+        match self.playlist.save_to(path) {
+            Ok(()) => self.notice = None,
             Err(e) => self.notice = Some(format!("Not saved: {e}")),
         }
     }
+}
 
-    fn write_playlist(&self, path: &Path) -> Result<PathBuf, String> {
+impl Playlist {
+    /// Write it to `path`, adding the extension when it has none, and
+    /// remember that file. Why not, when it was not written.
+    pub(super) fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        self.file = Some(self.write(path)?);
+        Ok(())
+    }
+
+    fn write(&self, path: &Path) -> Result<PathBuf, String> {
         let path = if is_airsplice_file(path) {
             path.to_path_buf()
         } else {
@@ -134,7 +140,7 @@ impl MediaPlayer {
             })
             .collect();
         let entries = self
-            .playlist
+            .entries
             .iter()
             .zip(&self.entry_dissolve)
             .map(|(file, dissolve)| Entry {
@@ -145,7 +151,7 @@ impl MediaPlayer {
             .collect();
         // Lengths are written per entry, so the playlist-wide one (already
         // given to each of its entries when opened) is not kept.
-        player.playlist = Some(Playlist { dissolve: None, entries, other: old.other });
+        player.playlist = Some(FilePlaylist { dissolve: None, entries, other: old.other });
         doc.player = Some(player);
         doc.write(&path).map_err(|e| format!("{name}: {e}"))?;
         Ok(path)

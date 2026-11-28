@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod folders;
+mod format;
 pub mod fuzzy;
 pub mod icons;
 pub mod letterbox;
@@ -11,3 +12,4 @@ pub mod perf;
 pub mod session;
 pub mod theme;
 pub mod tree;
+mod widgets;

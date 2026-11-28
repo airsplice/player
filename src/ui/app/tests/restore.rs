@@ -1,0 +1,83 @@
+//! Saving the session and restoring it at launch.
+
+use super::*;
+
+#[gpui::test]
+fn the_session_is_restored_paused_where_it_was_left(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let dir = std::env::temp_dir().join(format!("airsplice-player-session-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = SessionStore::new(dir.join("session.json"));
+    // Video-only files, so this runs without an audio device.
+    let files = vec![fixture("video_only.mp4"), fixture("bframes_h264.mp4")];
+
+    let (view, vcx) = cx.add_window_view({
+        let store = store.clone();
+        |window, cx| MediaPlayer::new(files, Some(store), window, cx)
+    });
+    vcx.simulate_keystrokes("n r r m secondary-b");
+    view.update_in(vcx, |v, _, cx| {
+        v.shown.player.as_mut().unwrap().seek(1.5);
+        v.set_volume(0.4, cx);
+        v.save_session(true);
+    });
+
+    // A fresh launch with no files restores everything, paused.
+    let (view, vcx) = cx.add_window_view({
+        let store = store.clone();
+        |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+    });
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.playlist.entries.len(), 2);
+        assert_eq!(v.tabs.current, Some(1));
+        let p = v.shown.player.as_ref().expect("current track reopened");
+        assert!(p.is_paused(), "restored paused");
+        assert!((p.position() - 1.5).abs() < 0.01, "restored at {}", p.position());
+        assert_eq!((v.volume, v.muted, v.repeat, v.sidebar_open), (0.4, false, Repeat::One, false));
+    });
+
+    // Files on the command line replace the playlist but keep settings.
+    let (view, vcx) = cx.add_window_view({
+        let store = store.clone();
+        |window, cx| MediaPlayer::new(vec![fixture("video_only.mp4")], Some(store), window, cx)
+    });
+    view.read_with(vcx, |v, _| {
+        assert_eq!((v.playlist.entries.len(), v.tabs.current, v.volume), (1, Some(0), 0.4));
+        assert!(!v.shown.player.as_ref().unwrap().is_paused(), "command-line files autoplay");
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let dir = std::env::temp_dir().join(format!("airsplice-player-tabs-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = SessionStore::new(dir.join("session.json"));
+    let files = vec![fixture("video_only.mp4"), fixture("bframes_h264.mp4")];
+    let (view, vcx) = cx.add_window_view({
+        let store = store.clone();
+        |window, cx| MediaPlayer::new(files, Some(store), window, cx)
+    });
+    view.update_in(vcx, |v, window, cx| {
+        v.shown.player.as_mut().unwrap().seek(1.5);
+        v.open_in_new_tab(1, window, cx);
+        v.activate_tab(1, window, cx);
+        v.shown.player.as_mut().unwrap().seek(0.8);
+        v.save_session(true);
+    });
+
+    let (view, vcx) = cx.add_window_view({
+        let store = store.clone();
+        |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+    });
+    view.read_with(vcx, |v, _| {
+        assert_eq!((v.tabs.open.len(), v.tabs.active, v.tabs.current), (2, Some(1), Some(1)));
+        let p = v.shown.player.as_ref().unwrap();
+        assert!(p.is_paused(), "restored paused");
+        assert!((p.position() - 0.8).abs() < 0.01, "active tab at {}", p.position());
+        let other = parked(v, 0).player.as_ref().unwrap();
+        assert!((other.position() - 1.5).abs() < 0.01, "background tab at {}", other.position());
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,0 +1,121 @@
+# Development
+
+See [architecture.md](architecture.md) for how the code is laid out.
+
+## Commands
+
+```sh
+cargo test                  # tests on this machine
+cargo clippy --all-targets  # lints
+cargo xtask linux           # clippy and tests on Linux, in Docker
+cargo xtask pi-tests        # test bundle for a Raspberry Pi
+cargo xtask remote          # send OSC, DMX or MSC to a running player
+```
+
+`cargo xtask pi` builds the Raspberry Pi app in Docker. Nothing is sent to
+the Pi; copy the result over yourself.
+
+## Gates before a push
+
+All of these pass on the tree being pushed, run after the last edit:
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo xtask linux           # in Docker; takes several minutes
+```
+
+## What the tests cover
+
+The tests decode fixtures with known content through every backend the
+machine has, check timestamps and display order, run the playback engine
+against real audio devices (A/V sync, pause, seeking in every container),
+and drive the UI through its key bindings on GPUI's test platform. Tests
+that need an audio device or hardware decoder skip, with a message, when
+there is none. Fixtures are in `tests/fixtures`; `generate.sh` there
+recreates them.
+
+Model tests sit beside each model in `src/ui/app/` and need no window. The
+window's tests are in `src/ui/app/tests/`, one file per area. The engine's
+tests sit beside each part of `src/media/player/`.
+
+## Examples
+
+Tools in `examples/`:
+
+| Example | Does |
+|---|---|
+| `bench_decode`, `bench_playback` | decode throughput and real-time delivery for any file |
+| `bench_seek` | how quickly playback resumes after a click or drag on the seek bar |
+| `bench_upscale` | time per frame for each upscaler the machine has |
+| `cmp_decoders` | software against hardware output, frame by frame |
+| `dump_frames` | raw decoded frames to a file, for comparing across machines |
+
+## Releases
+
+A release is three steps on `main`:
+
+1. The feature commit (or commits).
+2. A commit titled `Version X.Y.Z` that bumps the version in `Cargo.toml`
+   and `Cargo.lock`, and nothing else.
+3. An annotated tag named `X.Y.Z` (no `v`) on that commit, with the message
+   `airsplice-player X.Y.Z`:
+
+   ```sh
+   git tag -a 0.5.0 -m "airsplice-player 0.5.0"
+   ```
+
+## Conventions
+
+- Never run `cargo fmt` or rustfmt: formatting is not enforced and `main`
+  is not fmt-clean. Match the surrounding style by hand.
+- UI copy is terse and plain, for example "Upscales using MetalFX".
+- No em dashes in anything a user reads: UI, docs, commit messages. Use
+  commas, parentheses or a new sentence.
+- No ellipses in the UI: text that does not fit is cut off at its edge
+  (see `widgets::one_line`).
+- Never commit hosts, keys or passwords.
+- Tests use their own ports, never 6454 (Art-Net), 5568 (sACN) or 8000
+  (OSC), where a running app may be listening. Tests never open the app's
+  listeners at all: only the app calls `MediaPlayer::enable_remote`.
+- Tests never touch OS state: only the app calls
+  `MediaPlayer::enable_os_media`.
+
+## GPUI test quirks
+
+- A test window's first frame takes no clicks: redraw once after opening
+  (`cx.run_until_parked()`) before simulating one.
+- A click needs a mouse move first, onto the place clicked.
+- `debug_bounds` reads a map GPUI never clears between frames, so it can
+  prove something is drawn but not that it is gone. To check that
+  something went away, read the view's state instead.
+- Key contexts gate single-key shortcuts while typing: the player's keys
+  are bound in the `Player` context, which wraps the workspace only, so the
+  palette and settings fields can take letters and digits.
+
+## Upstream issues and vendor patches
+
+Each of these is worth fixing upstream, after which the workaround can go.
+Patched crates are in `vendor/`, each with a `PATCHED.md`, and wired in
+with `[patch.crates-io]` in `Cargo.toml`.
+
+- Symphonia 0.6.1's MP4 reader ignores composition offsets and edit lists,
+  so its timestamps are decode times. `src/media/mp4_timing.rs` corrects
+  them, which also trims AAC encoder delay.
+- Symphonia's MP4 reader rejects `avcC`/`hvcC` records over 1 KiB, which
+  excludes most x265 output. Patched in `vendor/symphonia-format-isomp4`.
+- Symphonia's MP4 reader ignores keyframes when seeking, its Matroska
+  reader can land past the target, and neither can seek after the end. The
+  engine reads forward from the last keyframe before the target and
+  reopens the file after end of stream.
+- Symphonia's AAC decoder rejects more than two channels. Patched in
+  `vendor/symphonia-codec-aac`, which also maps AAC's channel order (centre
+  first, LFE last) to the output's.
+- cros-codecs 0.0.6 panics on HEVC slices with more than 32 entry points
+  (common in 4K). Patched in `vendor/cros-codecs`.
+- The published rav1d 1.1.0 crate lacks a header its ARM assembly needs.
+  Patched in `vendor/rav1d`.
+- xattr 0.2.3 (via GPUI) does not build against current libc on Linux.
+  Patched in `vendor/xattr`.
+- OpenH264's threaded mode deadlocks on streams with B-frames, so software
+  H.264 decodes on one thread.
