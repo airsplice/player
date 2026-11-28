@@ -51,6 +51,35 @@ pub(super) const STILL_ROW: usize = 1;
 pub(super) const DISSOLVE_ROW: usize = 2;
 pub(super) const FIRST_SCREEN_ROW: usize = 3;
 
+/// Where each run of settings rows starts, with `screens` displays
+/// connected: the displays, the audio output, sharing (its size, then one
+/// row per output), then remote control's.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowMap {
+    pub(super) screens: usize,
+}
+
+impl RowMap {
+    pub(super) fn audio(self) -> usize {
+        FIRST_SCREEN_ROW + self.screens
+    }
+    /// The canvas size row; the outputs follow it.
+    pub(super) fn sharing(self) -> usize {
+        self.audio() + 1
+    }
+    /// Output `kind`'s row.
+    pub(super) fn output(self, kind: crate::output::Kind) -> usize {
+        self.sharing() + 1 + crate::output::Kind::available().iter().position(|k| *k == kind).unwrap_or(0)
+    }
+    /// The output on row `ix`, if it is one.
+    pub(super) fn output_at(self, ix: usize) -> Option<crate::output::Kind> {
+        ix.checked_sub(self.sharing() + 1).and_then(|i| crate::output::Kind::available().get(i).copied())
+    }
+    pub(super) fn remote(self) -> usize {
+        self.sharing() + 1 + crate::output::Kind::available().len()
+    }
+}
+
 /// The settings' tabs, picked on the left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingsTab {
@@ -88,7 +117,7 @@ impl SettingsTab {
 
     /// The rows it shows, with `screens` displays connected.
     pub(super) fn rows(self, screens: usize) -> std::ops::Range<usize> {
-        let first_remote = FIRST_SCREEN_ROW + screens + 1;
+        let first_remote = RowMap { screens }.remote();
         match self {
             SettingsTab::Playback => 0..FIRST_SCREEN_ROW,
             SettingsTab::Outputs => FIRST_SCREEN_ROW..first_remote,
@@ -140,7 +169,8 @@ impl SettingsScreen {
     /// `screens` displays connected. The section of the tab's body the
     /// row is in, to keep in view.
     pub(super) fn step_row(&mut self, by: isize, screens: usize) -> usize {
-        let first_remote = FIRST_SCREEN_ROW + screens + 1;
+        let map = RowMap { screens };
+        let first_remote = map.remote();
         // Up and Down stay in the tab, wrapping.
         let rows = self.tab.rows(screens);
         let at = self.selected.clamp(rows.start, rows.end - 1) - rows.start;
@@ -150,8 +180,9 @@ impl SettingsScreen {
         // Each section is one child of the tab's body.
         match self.selected {
             ix if ix < FIRST_SCREEN_ROW => ix,
-            ix if ix < first_remote - 1 => 0,
-            ix if ix < first_remote => 1,
+            ix if ix < map.audio() => 0,
+            ix if ix < map.sharing() => 1,
+            ix if ix < first_remote => 2,
             ix if ix - first_remote == remote::OSC_ROW => 0,
             ix if ix - first_remote >= remote::MSC_ROW => 2,
             _ => 1,
@@ -248,9 +279,15 @@ impl MediaPlayer {
             }
             _ => {
                 let screens = self.screens(window, cx);
-                let first_audio = FIRST_SCREEN_ROW + screens.len();
-                if ix > first_audio {
-                    self.remote_toggle(ix - first_audio - 1, was_typing.is_some(), cx);
+                let map = RowMap { screens: screens.len() };
+                let first_audio = map.audio();
+                if ix >= map.remote() {
+                    self.remote_toggle(ix - map.remote(), was_typing.is_some(), cx);
+                } else if let Some(kind) = map.output_at(ix) {
+                    self.toggle_sharing(kind, cx);
+                } else if ix == map.sharing() {
+                    // The size is stepped, not switched.
+                    cx.notify();
                 } else if ix == first_audio {
                     self.toggle_audio_menu(cx);
                 } else if let Some(screen) = screens.into_iter().nth(ix - FIRST_SCREEN_ROW) {
@@ -263,8 +300,13 @@ impl MediaPlayer {
     /// Left and Right: a second less or more on the stills row, half a
     /// second on the dissolve's; a step on remote control's.
     pub(super) fn settings_adjust(&mut self, by: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let first_remote = FIRST_SCREEN_ROW + self.screens(window, cx).len() + 1;
+        let map = RowMap { screens: self.screens(window, cx).len() };
+        let first_remote = map.remote();
         match self.settings.as_mut() {
+            Some(s) if s.selected == map.sharing() => {
+                self.sharing.step_size(by);
+                cx.notify();
+            }
             Some(s) if s.selected >= first_remote => {
                 let row = s.selected - first_remote;
                 self.remote_adjust(row, by, cx);
@@ -285,7 +327,7 @@ impl MediaPlayer {
         if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
             return;
         }
-        let first_remote = FIRST_SCREEN_ROW + self.screens(window, cx).len() + 1;
+        let first_remote = RowMap { screens: self.screens(window, cx).len() }.remote();
         if let Some(row) = self.settings.as_ref().and_then(|s| s.selected.checked_sub(first_remote))
             && remote::typed_row(row)
         {
@@ -330,7 +372,10 @@ mod tests {
         s.typed = Some("4".into());
         s.show_tab(SettingsTab::Outputs, 2);
         assert_eq!((s.selected, s.typed.as_deref()), (FIRST_SCREEN_ROW, None), "the first display, typing ended");
-        assert_eq!(s.step_row(-1, 2), 1, "back round to the audio output, in the second section");
+        let outputs = crate::output::Kind::available().len();
+        assert_eq!(s.step_row(-1, 2), 2, "back round to the last output, in the sharing section");
+        assert_eq!(s.selected, FIRST_SCREEN_ROW + 2 + 1 + outputs);
+        assert_eq!(s.step_row(-(outputs as isize) - 1, 2), 1, "the audio output, in the second section");
         assert_eq!(s.selected, FIRST_SCREEN_ROW + 2);
         s.show_tab(SettingsTab::Remote, 2);
         assert_eq!(s.step_row(-1, 2), 2, "the last remote row is MIDI Show Control's");

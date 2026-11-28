@@ -50,6 +50,10 @@ pub struct AudioState {
     last_played: u64,
     /// The latest time the clock reported, so it never steps backwards.
     last_now: f64,
+    /// This stream's place on the sound bus, and the block it played, for
+    /// outputs that carry sound (see `bus`).
+    tap: super::bus::Cursor,
+    tapped: Vec<f32>,
 }
 
 impl AudioState {
@@ -71,6 +75,8 @@ impl AudioState {
             last_fill: None,
             last_played: 0,
             last_now: f64::NEG_INFINITY,
+            tap: super::bus::Cursor::default(),
+            tapped: Vec::new(),
         }
     }
 
@@ -228,14 +234,19 @@ where
 {
     let channels = config.channels as usize;
     let rate = config.sample_rate as f64;
+    let bus = super::bus::bus();
     let stream = device.build_output_stream(
         *config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
-            let latency = ts.playback.duration_since(ts.callback).as_secs_f64();
+            let latency = ts.playback.duration_since(ts.callback);
             let mut st = state.lock().unwrap();
-            st.latency_frames = (latency * rate) as u64;
-            fill(&mut st, out, channels);
+            st.latency_frames = (latency.as_secs_f64() * rate) as u64;
+            fill(&mut st, out, channels, bus.is_on());
+            if bus.is_on() {
+                let st = &mut *st;
+                bus.add(&mut st.tap, rate as u32, channels, &st.tapped, Instant::now() + latency);
+            }
         },
         |err| log::error!("audio stream error: {err}"),
         None,
@@ -245,11 +256,13 @@ where
 
 /// One device callback's worth of samples: drains the queue into `out`,
 /// fills the rest with silence, advances the clock and counts a dropout
-/// when the queue runs dry mid-stream.
-fn fill<T>(st: &mut AudioState, out: &mut [T], channels: usize)
+/// when the queue runs dry mid-stream. With `tap`, what it plays is kept
+/// in `tapped` for the sound bus.
+fn fill<T>(st: &mut AudioState, out: &mut [T], channels: usize, tap: bool)
 where
     T: SizedSample + FromSample<f32>,
 {
+    st.tapped.clear();
     let gain = if st.muted { 0.0 } else { st.volume * st.volume };
     let silence = T::from_sample(0.0f32);
     st.last_fill = Some(Instant::now());
@@ -258,6 +271,9 @@ where
         st.last_played = 0;
         out.fill(silence);
         st.peak = [0.0; 2];
+        if tap {
+            st.tapped.resize(out.len(), 0.0);
+        }
         return;
     }
     let available = st.buf.len().min(out.len());
@@ -268,8 +284,14 @@ where
         let p = &mut peak[(i % channels).min(1)];
         *p = p.max(s.abs());
         *slot = T::from_sample(s);
+        if tap {
+            st.tapped.push(s);
+        }
     }
     out[available..].fill(silence);
+    if tap {
+        st.tapped.resize(out.len(), 0.0);
+    }
     if !st.ended {
         let full = available == out.len();
         if !full && st.flowing {
@@ -590,7 +612,7 @@ mod dropout_tests {
         // A block that ran dry: only what it played counts.
         let mut st = state(4);
         let mut out = [0.0f32; 8];
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.last_played, 2);
         let at = st.last_fill.unwrap();
         assert!((st.now_at(1000, at + ms(100)) - 0.004).abs() < 1e-9, "2 frames + 2 frames at 1 kHz");
@@ -600,18 +622,18 @@ mod dropout_tests {
     fn running_dry_mid_stream_is_a_dropout() {
         let mut st = state(6);
         let mut out = [0.0f32; 4];
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 0);
         // Two samples left for four slots: a gap the listener hears.
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 1);
         // Still dry: the same gap, not a new one.
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 1);
         st.buf.extend([0.1; 8]);
-        fill(&mut st, &mut out, 2);
-        fill(&mut st, &mut out, 2);
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
+        fill(&mut st, &mut out, 2, false);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 2);
     }
 
@@ -620,22 +642,22 @@ mod dropout_tests {
         let mut out = [0.0f32; 4];
         // Nothing queued yet after open or a seek.
         let mut st = state(0);
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 0);
         // A seek empties a flowing queue and pre-rolls.
         let mut st = state(4);
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         st.primed = false;
         st.buf.clear();
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         st.primed = true;
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 0);
         // The end of the file.
         let mut st = state(4);
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         st.ended = true;
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 0);
     }
 
@@ -643,11 +665,11 @@ mod dropout_tests {
     fn a_pause_is_not_a_dropout() {
         let mut st = state(8);
         let mut out = [0.0f32; 4];
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         st.paused = true;
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         st.paused = false;
-        fill(&mut st, &mut out, 2);
+        fill(&mut st, &mut out, 2, false);
         assert_eq!(st.dropouts, 0);
     }
 }

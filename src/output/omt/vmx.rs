@@ -1,0 +1,503 @@
+//! VMX, the video codec OMT carries: intra-only, 8x8 DCT, one quantiser
+//! matrix scaled by a quality factor, signed Exp-Golomb codes with runs of
+//! zeros, 16-line slices, 4:2:2 at 8 bits.
+//!
+//! An encoder written from libvmx (MIT, Copyright (c) 2025 Open Media
+//! Transport Contributors), which every OMT receiver decodes with. The
+//! bitstream is what matters, not matching libvmx's output bit for bit:
+//!
+//! - Header: format 1 (progressive), quality, slice count; or the extended
+//!   form 3, DC shift, format, quality, slice count.
+//! - Then every slice's DC stream (u32 length first), then every slice's
+//!   AC stream. Within each, the planes Y, Cb, Cr, each byte-aligned. The
+//!   header and the DC streams alone are the preview: an eighth-size
+//!   picture receivers ask for in place of the full one.
+//! - DC: the difference from the block before (in the plane, in the
+//!   slice) as a signed Exp-Golomb code, or `11` for no change. AC: each
+//!   block's 63 coefficients in zigzag order, runs of zeros as `1` then
+//!   the run length less one, spanning blocks; the DC position counts as
+//!   a zero.
+//!
+//! Y is level-shifted by -128 before the transform; Cb and Cr are not.
+
+use rayon::prelude::*;
+
+/// The quality factors; header byte q selects the first at least 100 - q.
+const QUALITY: [u32; 25] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64];
+
+/// The quantiser matrix, raster order (row = vertical frequency).
+const MATRIX: [u32; 64] = [
+    16, 16, 19, 22, 26, 27, 29, 34, //
+    16, 16, 22, 24, 27, 29, 34, 37, //
+    19, 22, 26, 27, 29, 34, 34, 38, //
+    22, 22, 26, 27, 29, 34, 37, 40, //
+    22, 26, 27, 29, 32, 35, 40, 48, //
+    26, 27, 29, 32, 35, 40, 48, 58, //
+    26, 27, 29, 34, 38, 46, 56, 69, //
+    27, 29, 35, 38, 46, 56, 69, 83,
+];
+
+pub const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29,
+    22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// The lowest quality rate control goes to, and where it starts.
+const MIN_QUALITY: u32 = 52;
+const START_QUALITY: u32 = 80;
+const MAX_QUALITY: u32 = 98;
+
+/// Frames larger than this are dropped by receivers.
+pub const MAX_FRAME: usize = 10 * 1024 * 1024 - 64;
+
+/// A picture as planes: Y at full width, Cb and Cr at half, 4:2:2.
+pub struct Planes {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+}
+
+/// BGRA to BT.709 limited-range 4:2:2 (chroma averaged over each pair of
+/// pixels). `width` must be even.
+pub fn planes_from_bgra(bgra: &[u8], width: usize, height: usize) -> Planes {
+    let cw = width / 2;
+    let mut y = vec![0u8; width * height];
+    let mut cb = vec![0u8; cw * height];
+    let mut cr = vec![0u8; cw * height];
+    // 8.8 fixed point, BT.709 studio swing.
+    const YR: i32 = 47; // 0.2126 * 219 / 255 * 256
+    const YG: i32 = 157; // 0.7152 * 219 / 255 * 256
+    const YB: i32 = 16; // 0.0722 * 219 / 255 * 256
+    const BR: i32 = -26; // -0.1146 * 224 / 255 * 256
+    const BG: i32 = -86; // -0.3854 * 224 / 255 * 256, rounded so grey has no colour
+    const BB: i32 = 112; // 0.5 * 224 / 255 * 256
+    const RR: i32 = 112;
+    const RG: i32 = -102; // -0.4542 * 224 / 255 * 256
+    const RB: i32 = -10; // -0.0458 * 224 / 255 * 256
+    y.par_chunks_mut(width)
+        .zip(cb.par_chunks_mut(cw))
+        .zip(cr.par_chunks_mut(cw))
+        .enumerate()
+        .for_each(|(row, ((yr, cbr), crr))| {
+            let src = &bgra[row * width * 4..(row + 1) * width * 4];
+            for x in 0..cw {
+                let mut sum = (0i32, 0i32, 0i32);
+                for k in 0..2 {
+                    let p = &src[(2 * x + k) * 4..];
+                    let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                    yr[2 * x + k] = (16 + ((YR * r + YG * g + YB * b + 128) >> 8)).clamp(0, 255) as u8;
+                    sum = (sum.0 + r, sum.1 + g, sum.2 + b);
+                }
+                let (r, g, b) = sum;
+                cbr[x] = (128 + ((BR * r + BG * g + BB * b + 256) >> 9)).clamp(0, 255) as u8;
+                crr[x] = (128 + ((RR * r + RG * g + RB * b + 256) >> 9)).clamp(0, 255) as u8;
+            }
+        });
+    Planes { width, height, y, cb, cr }
+}
+
+/// An encoded frame and the length of its preview prefix.
+pub struct Frame {
+    pub bytes: Vec<u8>,
+    pub preview: usize,
+}
+
+/// The encoder for one picture size, with its rate control.
+pub struct Encoder {
+    width: usize,
+    height: usize,
+    dc_shift: u32,
+    quality: u32,
+    min_quality: u32,
+    /// Bytes per frame the rate control aims between.
+    target: (usize, usize),
+    /// The cosine table for the transform.
+    cos: [[f32; 8]; 8],
+}
+
+impl Encoder {
+    /// For `width` (even) by `height`, at the default profile's bitrate.
+    pub fn new(width: usize, height: usize) -> Encoder {
+        // libvmx's standard OMT profile: megabits per second (at 60 fps)
+        // and DC precision, by height.
+        let (mbps, dc_shift) = match height {
+            h if h >= 2160 => (300.0, 3),
+            h if h >= 1440 => (300.0, 0),
+            h if h >= 1080 => (200.0, 0),
+            h if h >= 720 => (68.0, 3),
+            _ => (36.0, 3),
+        };
+        let per_frame = mbps / (60.0 * 8.0) * 1_048_576.0;
+        let mut cos = [[0f32; 8]; 8];
+        for (u, row) in cos.iter_mut().enumerate() {
+            let c = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            for (x, v) in row.iter_mut().enumerate() {
+                *v = 0.5 * c * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos();
+            }
+        }
+        Encoder { width, height, dc_shift, quality: START_QUALITY, min_quality: MIN_QUALITY, target: ((per_frame * 0.95) as usize, (per_frame * 1.05) as usize), cos }
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Encode `planes` at the current quality, then move the quality
+    /// toward the bitrate.
+    pub fn encode(&mut self, planes: &Planes) -> Frame {
+        let index = QUALITY.iter().position(|&f| f >= 100 - self.quality).unwrap_or(QUALITY.len() - 1);
+        let factor = QUALITY[index];
+        let frame = encode(planes, factor, self.dc_shift, &self.cos);
+        self.adjust(frame.bytes.len());
+        frame
+    }
+
+    /// libvmx's rate control: a little up when under the target, down when
+    /// over, never below the floor it has found.
+    fn adjust(&mut self, size: usize) {
+        let q = self.quality;
+        if size < self.target.0 {
+            if q < self.min_quality {
+                self.min_quality = q;
+            }
+            self.quality = match q {
+                q if q < 76 => q + 4,
+                q if q < 92 => q + 2,
+                q if q < MAX_QUALITY => q + 1,
+                q => q,
+            };
+        } else if size > self.target.1 {
+            if q > 92 {
+                self.quality = q - 1;
+            } else if q > self.min_quality {
+                self.quality = q.saturating_sub(2).max(1);
+            } else {
+                self.min_quality = q;
+            }
+        }
+        // Far too large for receivers: drop fast.
+        if size > MAX_FRAME {
+            self.quality = self.quality.saturating_sub(10).max(1);
+            self.min_quality = self.min_quality.min(self.quality);
+        }
+        self.quality = self.quality.clamp(1, MAX_QUALITY);
+    }
+}
+
+/// An MSB-first bit writer.
+#[derive(Default)]
+pub struct Bits {
+    bytes: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+impl Bits {
+    pub fn put(&mut self, value: u64, count: u32) {
+        debug_assert!(count <= 32);
+        self.acc = (self.acc << count) | (value & ((1u64 << count) - 1));
+        self.n += count;
+        while self.n >= 8 {
+            self.n -= 8;
+            self.bytes.push((self.acc >> self.n) as u8);
+        }
+    }
+
+    /// Exp-Golomb: `k + 1` in `2 floor(log2(k + 1)) + 1` bits.
+    pub fn ue(&mut self, k: u32) {
+        let v = k as u64 + 1;
+        let len = 64 - v.leading_zeros();
+        self.put(0, len - 1);
+        self.put(v, len);
+    }
+
+    /// Pad with zeros to a whole byte.
+    pub fn align(&mut self) {
+        if self.n > 0 {
+            self.put(0, 8 - self.n);
+        }
+    }
+
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        self.align();
+        self.bytes
+    }
+}
+
+/// The signed mapping: 0, -1, 1, -2, 2 to 0, 1, 2, 3, 4.
+pub fn mag_sign(v: i32) -> u32 {
+    if v >= 0 { (v as u32) * 2 } else { (-(v as i64) * 2 - 1) as u32 }
+}
+
+fn encode(p: &Planes, factor: u32, dc_shift: u32, cos: &[[f32; 8]; 8]) -> Frame {
+    let slices = p.height.div_ceil(16);
+    let divisors: [i32; 64] = std::array::from_fn(|i| (MATRIX[i] * factor) as i32);
+    let coded: Vec<(Vec<u8>, Vec<u8>)> = (0..slices)
+        .into_par_iter()
+        .map(|s| {
+            let (mut dc, mut ac) = (Bits::default(), Bits::default());
+            let cw = p.width / 2;
+            for (plane, width, shift) in [(&p.y, p.width, -128), (&p.cb, cw, 0), (&p.cr, cw, 0)] {
+                encode_plane(plane, width, p.height, s, shift, &divisors, dc_shift, cos, &mut dc, &mut ac);
+            }
+            (dc.into_bytes(), ac.into_bytes())
+        })
+        .collect();
+    let quality = 100 - factor;
+    let mut bytes = if dc_shift > 0 { vec![3, dc_shift as u8, 1, quality as u8, slices as u8] } else { vec![1, quality as u8, slices as u8] };
+    for (dc, _) in &coded {
+        bytes.extend_from_slice(&(dc.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(dc);
+    }
+    let preview = bytes.len();
+    for (_, ac) in &coded {
+        bytes.extend_from_slice(&(ac.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(ac);
+    }
+    Frame { bytes, preview }
+}
+
+/// One plane's part of slice `s`: its two rows of 8x8 blocks, edges
+/// repeated past the picture.
+#[allow(clippy::too_many_arguments)]
+fn encode_plane(plane: &[u8], width: usize, height: usize, s: usize, shift: i32, divisors: &[i32; 64], dc_shift: u32, cos: &[[f32; 8]; 8], dc: &mut Bits, ac: &mut Bits) {
+    let stride = width.div_ceil(8) * 8;
+    let mut pred = 0i32;
+    let mut run = 0u32;
+    let mut block = [0f32; 64];
+    let mut f = [0f32; 64];
+    let round = if dc_shift > 0 { 1 << (dc_shift - 1) } else { 0 };
+    for by in [0, 8] {
+        for bx in (0..stride).step_by(8) {
+            for y in 0..8 {
+                let row = (s * 16 + by + y).min(height - 1) * width;
+                for x in 0..8 {
+                    block[y * 8 + x] = (plane[row + (bx + x).min(width - 1)] as i32 + shift) as f32;
+                }
+            }
+            fdct(&block, &mut f, cos);
+            let level = f[0].round() as i32;
+            let value = (level + round) >> dc_shift;
+            let diff = value - pred;
+            pred = value;
+            if diff == 0 {
+                dc.put(0b11, 2);
+            } else {
+                dc.ue(mag_sign(diff));
+            }
+            // The DC position counts as a zero in the AC stream.
+            run += 1;
+            for &at in &ZIGZAG[1..] {
+                let d = divisors[at];
+                let x = 16.0 * f[at];
+                let mut lv = ((x.abs() + d as f32 / 2.0) / d as f32).floor() as i32;
+                lv = lv.min(32767 / d);
+                if x < 0.0 {
+                    lv = -lv;
+                }
+                if lv == 0 {
+                    run += 1;
+                    continue;
+                }
+                if run > 0 {
+                    ac.put(1, 1);
+                    ac.ue(run - 1);
+                    run = 0;
+                }
+                ac.ue(mag_sign(lv));
+            }
+        }
+    }
+    if run > 0 {
+        ac.put(1, 1);
+        ac.ue(run - 1);
+    }
+    dc.align();
+    ac.align();
+}
+
+/// The JPEG-normalised 8x8 DCT: `f[v * 8 + u]`, F(0,0) is 8 times the mean.
+fn fdct(block: &[f32; 64], out: &mut [f32; 64], cos: &[[f32; 8]; 8]) {
+    let mut tmp = [0f32; 64];
+    // Rows: horizontal frequencies.
+    for y in 0..8 {
+        for u in 0..8 {
+            tmp[y * 8 + u] = (0..8).map(|x| block[y * 8 + x] * cos[u][x]).sum();
+        }
+    }
+    // Columns: vertical frequencies.
+    for u in 0..8 {
+        for v in 0..8 {
+            out[v * 8 + u] = (0..8).map(|y| tmp[y * 8 + u] * cos[v][y]).sum();
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A plain VMX decoder for the tests, from the same rules: it reads what
+    /// the encoder writes back into planes. (The reference decoder is
+    /// libvmx; see `docs/development.md`.)
+    pub fn decode(bytes: &[u8], width: usize, height: usize) -> Planes {
+        struct Reader<'a> {
+            b: &'a [u8],
+            pos: usize,
+        }
+        impl Reader<'_> {
+            fn bit(&mut self) -> u32 {
+                let v = (self.b[self.pos / 8] >> (7 - self.pos % 8)) & 1;
+                self.pos += 1;
+                v as u32
+            }
+            fn ue(&mut self) -> u32 {
+                let mut zeros = 0;
+                while self.bit() == 0 {
+                    zeros += 1;
+                }
+                let mut v = 1u32;
+                for _ in 0..zeros {
+                    v = (v << 1) | self.bit();
+                }
+                v - 1
+            }
+            fn align(&mut self) {
+                self.pos = self.pos.div_ceil(8) * 8;
+            }
+        }
+        let se = |m: u32| if m.is_multiple_of(2) { (m / 2) as i32 } else { -(m.div_ceil(2) as i32) };
+        let (dc_shift, factor, slices, mut at) = if bytes[0] == 3 { (bytes[1] as u32, 100 - bytes[3] as u32, bytes[4] as usize, 5) } else { (0, 100 - bytes[1] as u32, bytes[2] as usize, 3) };
+        let mut sections = Vec::new();
+        for _ in 0..slices * 2 {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            sections.push(&bytes[at + 4..at + 4 + len]);
+            at += 4 + len;
+        }
+        let cw = width / 2;
+        let mut planes = [vec![0u8; width * height], vec![0u8; cw * height], vec![0u8; cw * height]];
+        for s in 0..slices {
+            let mut dc = Reader { b: sections[s], pos: 0 };
+            let mut ac = Reader { b: sections[slices + s], pos: 0 };
+            for (pi, (pw, shift)) in [(width, 128.0), (cw, 0.0), (cw, 0.0)].into_iter().enumerate() {
+                let stride = pw.div_ceil(8) * 8;
+                let blocks = stride / 8 * 2;
+                let mut pred = 0i32;
+                let mut coefs = vec![[0f32; 64]; blocks];
+                for c in coefs.iter_mut() {
+                    if dc.bit() == 1 {
+                        dc.bit();
+                    } else {
+                        dc.pos -= 1;
+                        pred += se(dc.ue());
+                    }
+                    c[0] = (pred << dc_shift) as f32;
+                }
+                let mut n = 0;
+                while n < blocks * 64 {
+                    if ac.bit() == 1 {
+                        n += ac.ue() as usize + 1;
+                    } else {
+                        ac.pos -= 1;
+                        let v = se(ac.ue());
+                        let z = ZIGZAG[n % 64];
+                        coefs[n / 64][z] = ((v * (MATRIX[z] * factor) as i32) >> 4) as f32;
+                        n += 1;
+                    }
+                }
+                dc.align();
+                ac.align();
+                for (i, c) in coefs.iter().enumerate() {
+                    let (bx, by) = ((i % (stride / 8)) * 8, (i / (stride / 8)) * 8);
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            let mut v = 0.0;
+                            for vv in 0..8 {
+                                for u in 0..8 {
+                                    let cu = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                                    let cv = if vv == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                                    v += cu * cv * c[vv * 8 + u] * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos() * (((2 * y + 1) as f32 * vv as f32 * std::f32::consts::PI) / 16.0).cos();
+                                }
+                            }
+                            let (px, py) = (bx + x, s * 16 + by + y);
+                            if px < pw && py < height {
+                                planes[pi][py * pw + px] = (v / 4.0 + shift).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let [y, cb, cr] = planes;
+        Planes { width, height, y, cb, cr }
+    }
+
+    fn gradient(w: usize, h: usize) -> Vec<u8> {
+        (0..h).flat_map(|y| (0..w).flat_map(move |x| [(x * 255 / w) as u8, (y * 255 / h) as u8, ((x + y) % 256) as u8, 255])).collect()
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.len() as f64;
+        10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10()
+    }
+
+    #[test]
+    fn bits_and_codes_are_as_vmx_writes_them() {
+        let mut b = Bits::default();
+        b.ue(0); // 1
+        b.ue(1); // 010
+        b.ue(4); // 00101
+        b.put(0b11, 2);
+        assert_eq!(b.into_bytes(), vec![0b1010_0010, 0b1110_0000]);
+        assert_eq!([0, -1, 1, -2, 2].map(mag_sign), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn colours_convert_to_studio_range() {
+        let p = planes_from_bgra(&[0, 0, 0, 255, 255, 255, 255, 255], 2, 1);
+        assert_eq!((p.y[0], p.y[1]), (16, 235), "black and white");
+        assert_eq!((p.cb[0], p.cr[0]), (128, 128), "grey has no colour");
+        let red = planes_from_bgra(&[0, 0, 255, 255, 0, 0, 255, 255], 2, 1);
+        assert_eq!(red.y[0], 63);
+        assert!(red.cr[0] > 230 && red.cb[0] < 110);
+    }
+
+    #[test]
+    fn a_frame_decodes_to_the_picture_and_its_preview_is_the_dc() {
+        for (w, h) in [(64, 32), (50, 20), (16, 16)] {
+            let planes = planes_from_bgra(&gradient(w, h), w, h);
+            let mut enc = Encoder::new(w, h);
+            let frame = enc.encode(&planes);
+            assert_eq!(frame.bytes[0], 3, "small pictures use the extended header (DC shift 3)");
+            assert_eq!(frame.bytes[4] as usize, h.div_ceil(16), "slices");
+            let back = decode(&frame.bytes, w, h);
+            assert!(psnr(&planes.y, &back.y) > 38.0, "luma {w}x{h}: {}", psnr(&planes.y, &back.y));
+            assert!(psnr(&planes.cb, &back.cb) > 38.0, "chroma {w}x{h}");
+            // The preview: the header and every DC stream, nothing else.
+            let dc_len: usize = (0..h.div_ceil(16)).map(|s| {
+                let mut at = 5;
+                for _ in 0..s {
+                    at += 4 + u32::from_le_bytes(frame.bytes[at..at + 4].try_into().unwrap()) as usize;
+                }
+                4 + u32::from_le_bytes(frame.bytes[at..at + 4].try_into().unwrap()) as usize
+            }).sum();
+            assert_eq!(frame.preview, 5 + dc_len);
+        }
+    }
+
+    #[test]
+    fn rate_control_finds_the_bitrate() {
+        let (w, h) = (1280, 720);
+        let planes = planes_from_bgra(&gradient(w, h), w, h);
+        let mut enc = Encoder::new(w, h);
+        let start = enc.quality;
+        for _ in 0..30 {
+            enc.encode(&planes);
+        }
+        // A smooth gradient is cheap: quality climbs to the top.
+        assert!(enc.quality > start);
+        assert!(enc.quality <= MAX_QUALITY);
+    }
+}

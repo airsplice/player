@@ -2,5 +2,6 @@
 //! framework) with Rust decoders.
 
 pub mod media;
+pub mod output;
 pub mod remote;
 pub mod ui;

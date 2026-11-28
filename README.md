@@ -36,6 +36,9 @@ has not been tested.
 - **Remote control** from show software over OSC, and from lighting desks
   over DMX (Art-Net or sACN), patched like a media server, or MIDI Show
   Control.
+- **Sharing** the picture with other apps over [Syphon](#sharing) (macOS)
+  or Spout (Windows), and the picture and sound over the network with
+  OMT. All three are written in Rust against their protocols.
 
 Seeks land on the exact time asked for. The next entry is cued in the
 background, so moving on is instant. Moving between entries can dissolve
@@ -320,6 +323,29 @@ the last message.
 | LOAD n | cues clip n, paused on its first frame |
 | ALL OFF, RESET, GO OFF | stop: black |
 
+### Sharing
+
+Settings > Outputs > Sharing sends what is on screen to other apps:
+
+| Output | Reaches | Carries |
+|---|---|---|
+| Syphon (macOS) | apps on this Mac, such as OBS, Resolume and MadMapper | picture |
+| Spout (Windows) | apps on this PC | picture |
+| OMT | receivers on the network ([Open Media Transport](https://openmediatransport.org)), listed as `HOSTNAME (AirSplice Player)` | picture and sound |
+
+The picture is composed at the size chosen there (1280×720, 1920×1080 or
+3840×2160): the playlist entry fitted inside it, black around a picture of
+another shape, dissolves and a remote's intensity included, as the
+audience sees it. While a sharing output is on, video is decoded at that
+size at least. OMT's sound is what the speakers play, after volume and
+mute, kept in step with the picture.
+
+Syphon writes the picture's bottom row first, the convention Syphon
+clients follow. OMT listens on the first free TCP port from 6400 and
+announces itself over DNS-SD; receivers can also connect to
+`omt://host:port`. Its video is encoded with VMX, OMT's codec, at the
+bitrate libvmx aims for.
+
 ## Why not FFmpeg
 
 FFmpeg plays nearly everything and is the usual base for a player. This one
@@ -343,6 +369,9 @@ timing, reordering and colour conversion are under its control.
 | Images | [image](https://github.com/image-rs/image), [gif](https://github.com/image-rs/image-gif) |
 | Media keys, Now Playing | [souvlaki](https://github.com/Sinono3/souvlaki) |
 | Upscaling | MetalFX through objc2; [wgpu](https://github.com/gfx-rs/wgpu) running a WGSL port of FSR 1 |
+| Syphon | own server on CoreFoundation and IOSurface, following the [Syphon framework](https://github.com/Syphon/Syphon-Framework) (BSD) |
+| Spout | own sender on Direct3D 11 through [windows](https://github.com/microsoft/windows-rs) (`crates/spout`), following the [Spout SDK](https://github.com/leadedge/Spout2) by Lynn Jarvis (BSD 2-Clause) |
+| OMT | own sender and VMX encoder, ported from [libomtnet and libvmx](https://github.com/openmediatransport) (MIT, Copyright (c) 2025 Open Media Transport Contributors); DNS-SD through [mdns-sd](https://github.com/keepsimple1/mdns-sd) |
 
 Two parts are not Rust: software H.264 uses Cisco's
 [OpenH264](https://github.com/cisco/openh264) (C++, built from bundled
@@ -371,6 +400,12 @@ crates are young. The workarounds are listed under
   sACN sources at the same priority, take turns, the latest packet winning.
 - MIDI Show Control on Windows (WinMM) has not been built or run: CI is off
   and the Windows build cannot be cross-checked from a Mac.
+- Spout has been type-checked for Windows but not run: sharing a texture
+  between processes needs Windows and a GPU.
+- Syphon has been checked against the protocol and a framework-free
+  client, not yet by eye in OBS, Resolume or MadMapper.
+- OMT sends 8-bit video without alpha, and does not act on a receiver's
+  tally or quality requests.
 
 ## Development
 

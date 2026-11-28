@@ -25,6 +25,13 @@ cargo clippy --all-targets -- -D warnings
 cargo xtask linux           # in Docker; takes several minutes
 ```
 
+Spout is Windows-only and cannot run here; type-check it with:
+
+```sh
+rustup target add x86_64-pc-windows-msvc   # once
+cargo check -p airsplice-spout --target x86_64-pc-windows-msvc
+```
+
 ## What the tests cover
 
 The tests decode fixtures with known content through every backend the
@@ -35,7 +42,27 @@ that need an audio device or hardware decoder skip, with a message, when
 there is none. Fixtures are in `tests/fixtures`; `generate.sh` there
 recreates them.
 
-Model tests sit beside each model in `src/ui/app/` and need no window. The
+Model tests sit beside each model in `src/ui/app/` and need no window.
+
+Outputs to other apps:
+
+- **Syphon** (`tests/syphon.rs`) is a Syphon client written against the
+  protocol. It has its own `main` (`harness = false`) because distributed
+  notifications arrive only on the main thread's run loop, which libtest
+  does not run tests on. It checks the announce and re-announce, joining,
+  the surface (global, BGRA, bottom row first), resizing and retiring.
+- **OMT** has a socket test of subscriptions, previews and sound, and a
+  plain VMX decoder written from the same rules for round trips. The
+  encoder was checked once against the reference decoder, libvmx, built
+  from source: every pattern decoded, with sizes and PSNR within a
+  percent of libvmx's own encoder at the same quality. Do that again after
+  changing `src/output/omt/vmx.rs`: build libvmx, decode the encoder's
+  frames with `VMX_LoadFrom` and `VMX_DecodeUYVY`, and compare. The
+  official receiver (`Examples/C++/omtrecvtest` in the OMT repos, against
+  the release's libomt) shows the whole stream decoding, sound included.
+- **The mixer and audio bus** have unit tests beside them, and
+  `tests/sharing.rs` in the window's tests switches an output on in the
+  settings and checks the picture it gets. The
 window's tests are in `src/ui/app/tests/`, one file per area. The engine's
 tests sit beside each part of `src/media/player/`.
 

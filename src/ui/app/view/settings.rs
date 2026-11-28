@@ -2,15 +2,16 @@
 
 use super::*;
 use super::super::outputs::Screen;
-use super::super::settings::{DISSOLVE_ROW, FIRST_SCREEN_ROW, step_still, still_label};
+use super::super::settings::{DISSOLVE_ROW, FIRST_SCREEN_ROW, RowMap, step_still, still_label};
 use gpui::{anchored, deferred, relative};
 
 impl MediaPlayer {
     pub(super) fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let settings = self.settings.as_ref()?;
         let screens = self.screens(window, cx);
-        let first_audio = FIRST_SCREEN_ROW + screens.len();
-        let first_remote = first_audio + 1;
+        let map = RowMap { screens: screens.len() };
+        let first_audio = map.audio();
+        let first_remote = map.remote();
         let tab = settings.tab;
         let rows = tab.rows(screens.len());
         let selected = settings.selected.clamp(rows.start, rows.end - 1);
@@ -299,7 +300,7 @@ impl MediaPlayer {
             });
         let sections: Vec<AnyElement> = match tab {
             SettingsTab::Playback => vec![upscale_section.into_any_element(), still_section.into_any_element(), dissolve_section.into_any_element()],
-            SettingsTab::Outputs => vec![outputs_section.into_any_element(), audio_section.into_any_element()],
+            SettingsTab::Outputs => vec![outputs_section.into_any_element(), audio_section.into_any_element(), self.render_sharing_settings(map, selected, cx)],
             SettingsTab::Remote => vec![osc_section, dmx_section, msc_section],
         };
         let tabs = SettingsTab::ALL.map(|t| {

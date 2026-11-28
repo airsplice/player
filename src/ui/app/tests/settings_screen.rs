@@ -90,7 +90,7 @@ fn settings_tabs_keep_up_and_down_to_their_rows(cx: &mut gpui::TestAppContext) {
     vcx.simulate_keystrokes("tab");
     assert_eq!(at(vcx), (settings::SettingsTab::Outputs, 3));
     vcx.simulate_keystrokes("tab");
-    let first_remote = 3 + screens + 1;
+    let first_remote = settings::RowMap { screens }.remote();
     assert_eq!(at(vcx), (settings::SettingsTab::Remote, first_remote));
     vcx.simulate_keystrokes("up");
     assert_eq!(at(vcx), (settings::SettingsTab::Remote, first_remote + remote::ROWS - 1), "the last remote row");

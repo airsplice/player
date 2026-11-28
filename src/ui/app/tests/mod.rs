@@ -15,6 +15,7 @@ mod playlist_pane;
 mod remote_control;
 mod restore;
 mod settings_screen;
+mod sharing;
 mod tab_bar;
 mod transitions;
 mod watched_folders;

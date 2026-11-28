@@ -57,6 +57,26 @@ pub struct Session {
     pub sidebar_width: f32,
     /// Remote control listeners and the DMX patch.
     pub remote: RemoteSession,
+    /// Video sent to other apps and over the network.
+    pub sharing: SharingSession,
+}
+
+/// The outputs to other apps and the network (see `crate::output`), and
+/// the size their picture is composed at. Off until switched on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharingSession {
+    pub syphon: bool,
+    pub spout: bool,
+    pub omt: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for SharingSession {
+    fn default() -> Self {
+        Self { syphon: false, spout: false, omt: false, width: 1920, height: 1080 }
+    }
 }
 
 /// The remote control settings. Off until switched on: they open network
@@ -140,6 +160,7 @@ impl Default for Session {
             collapsed_folders: Vec::new(),
             sidebar_width: 240.0,
             remote: RemoteSession::default(),
+            sharing: SharingSession::default(),
         }
     }
 }
@@ -301,6 +322,7 @@ mod tests {
                 msc_device: 12,
                 msc_any_format: false,
             },
+            sharing: SharingSession { syphon: true, spout: false, omt: true, width: 1280, height: 720 },
         };
         store.save(&session).unwrap();
         assert_eq!(store.load(), session);

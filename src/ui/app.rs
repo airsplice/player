@@ -44,6 +44,7 @@ mod repeat;
 mod playlist_file;
 mod remote;
 mod settings;
+mod sharing;
 mod tabs;
 mod view;
 pub use actions::*;
@@ -112,6 +113,8 @@ pub struct MediaPlayer {
     /// Remote control: the listeners and what remotes have set.
     remote: remote::RemoteState,
     _remote_events: Task<()>,
+    /// Video sent to other apps and over the network.
+    sharing: sharing::Sharing,
     /// The file on screen: the active tab's playback state.
     shown: Loaded,
     volume: f32,
@@ -194,6 +197,7 @@ impl MediaPlayer {
             title_layouts: Default::default(),
             remote: remote::RemoteState::new(&session.remote, remote_tx),
             _remote_events: remote_events,
+            sharing: sharing::Sharing::new(&session.sharing),
             shown: Loaded::default(),
             volume: session.volume,
             muted: session.muted,
@@ -356,6 +360,7 @@ impl MediaPlayer {
             collapsed_folders: self.playlist.collapsed.iter().cloned().collect(),
             sidebar_width: self.sidebar_width,
             remote: self.remote.settings.to_session(),
+            sharing: self.sharing.to_session(),
         }
     }
 
@@ -403,6 +408,7 @@ impl MediaPlayer {
             cx.notify();
         }
         if self.shown.player.is_none() {
+            self.share_picture();
             return;
         }
         // Video is never shown larger than the biggest window showing it:
@@ -411,7 +417,11 @@ impl MediaPlayer {
         let size = window.viewport_size();
         let scale = window.scale_factor();
         let main = ((f32::from(size.width) * scale) as u32, (f32::from(size.height) * scale) as u32);
-        let limit = if self.outputs.largest.0 as u64 * self.outputs.largest.1 as u64 > main.0 as u64 * main.1 as u64 { self.outputs.largest } else { main };
+        let mut limit = if self.outputs.largest.0 as u64 * self.outputs.largest.1 as u64 > main.0 as u64 * main.1 as u64 { self.outputs.largest } else { main };
+        // Outputs to other apps take the picture at their canvas size.
+        if self.sharing.running() && self.sharing.size.0 as u64 * self.sharing.size.1 as u64 > limit.0 as u64 * limit.1 as u64 {
+            limit = self.sharing.size;
+        }
         if limit != self.limit {
             self.limit = limit;
             self.limit_changed = Instant::now();
@@ -455,6 +465,7 @@ impl MediaPlayer {
             self.on_track_end(window, cx);
             changed = true;
         }
+        self.share_picture();
         if changed {
             cx.notify();
         }

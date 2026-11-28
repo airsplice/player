@@ -11,6 +11,8 @@ and the OS or a bundled C library where it does not.
 |---|---|---|
 | media | `src/media/` | The playback engine: demuxing, decoding, audio output and the clock, A/V sync, stills, upscaling. Knows nothing of windows. |
 | remote | `src/remote/` | Remote control: OSC, Art-Net and sACN (DMX), and MIDI Show Control listeners that turn packets into commands. |
+| output | `src/output/` | Sharing: the mixer that composes what is on screen at a fixed size, and the Syphon, Spout and OMT outputs it feeds. |
+| spout | `crates/spout/` | The Spout sender (Windows), on Direct3D 11 and Win32 alone. |
 | ui | `src/ui/` | The window: views, models, key bindings, the session file, OS media controls, output windows. |
 | file | `crates/file/` | `.airsplice` files, the YAML documents AirSplice tools share. |
 | vp8 | `crates/vp8/` | A pure-Rust VP8 decoder, bit-exact with libvpx. |
@@ -26,6 +28,8 @@ and the OS or a bundled C library where it does not.
   `crate::ui`. The UI calls into the engine through `media::Player` and
   receives remote commands as values (`remote::Event`, `remote::Command`).
 - `media` and `remote` do not depend on each other.
+- `output` depends on `media` for the sound bus (`media::bus`) only, and
+  never on `ui`. The UI hands it pictures as `output::Pixels`.
 - `crates/file` and `crates/vp8` stand alone: they depend on nothing in
   this repository, so other AirSplice tools can use them.
 - `xtask` is not a default workspace member; plain `cargo test` does not
@@ -44,6 +48,10 @@ and the OS or a bundled C library where it does not.
 | remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and sends `Event`s down an async channel. |
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
 | upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
+| output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds pictures back to go with the sound, takes the sound from the bus, and passes both on. |
+| one per output | `output::Mixer::start` | Each output (Syphon, Spout, OMT) works on its own thread behind a short queue, dropping its own pictures when behind. |
+| syphon | `output::syphon` | The server's message port. Announce requests arrive on the main thread's run loop (GPUI's). One more thread per client sends it messages. |
+| omt | `output::omt` | Accepts receivers; each connection has a reader (commands) and a writer (frames, from a short queue). |
 
 Seeking is driven by a generation counter: the UI bumps it and resets the
 clock at once; every sample and frame carries the generation it was
@@ -71,6 +79,15 @@ the outgoing picture under the incoming one.
 Video is decoded no larger than the biggest window showing it: the tick
 passes that size to the player, so decoders that convert on the CPU skip
 pixels nobody would see, and upscaling stops there.
+
+**Sharing.** Each tick, `MediaPlayer::share_picture` hands the mixer the
+layers on screen (and the intensity) when they have changed. The mixer
+composes them on its thread, at the canvas size (a single picture that
+already fits is passed on uncopied), and holds the result back by
+`output::DELAY`. Every audio device stream adds what it plays to the sound
+bus while an output wants sound; the mixer takes the mix the same delay
+behind real time, once every stream has added its part, so picture and
+sound leave together, timestamped on the same clock.
 
 **Remote commands.** A listener thread parses a packet into an `Event` and
 sends it down an `async_channel`. A task on the UI thread receives it and
@@ -103,6 +120,7 @@ action touches several at once or needs the window.
 | `FrameStats` | `app/frame_stats.rs` | Frames shown and renders made, for the debug log and the status bar's performance warning. |
 | `SettingsScreen` | `app/settings.rs` | The settings screen's tab, selected row, and what is being typed. |
 | `RemoteState`, `RemoteSettings` | `app/remote.rs` | Remote control's settings, the listeners running, and what remotes have set. |
+| `Sharing` | `app/sharing.rs` | Which sharing outputs are on, the canvas size, why one could not start, and the mixer. |
 | `Autosave` | `app/autosave.rs` | Saving the session as it changes. |
 | `Repeat` | `app/repeat.rs` | The repeat mode and which entry comes next by it. |
 
@@ -117,7 +135,7 @@ the displays, and the tick.
 Rendering is in `src/ui/app/view/`, one file per region of the window:
 `title_bar`, `playlist`, `tab_bar`, `stage`, `transport` (with the
 transition button and its menu), `info`, `status_bar`, `picker`,
-`settings` and `remote_settings`. `view/mod.rs` composes them and wires the
+`settings`, `remote_settings` and `sharing_settings`. `view/mod.rs` composes them and wires the
 actions. Views read the models and call back into `MediaPlayer`.
 
 Small reusable widgets (icon, icon button, slider, level meter, caret, tick
@@ -141,6 +159,13 @@ shared helpers in `tests/mod.rs`.
 | `src/ui/widgets.rs`, `src/ui/format.rs` | small widgets; formatting helpers |
 | `src/ui/` (other files) | theme, icons, session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
 | `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
+| `src/output/mod.rs` | the mixer, the `Sink` trait, and starting each output |
+| `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
+| `src/output/syphon.rs` | the Syphon server |
+| `src/output/omt/` | the OMT sender, and the VMX encoder (`vmx.rs`) |
+| `src/media/bus.rs` | the sound bus the device streams add to |
+| `crates/spout/` | the Spout sender |
+| `src/ui/app/sharing.rs` | the sharing settings and handing the mixer what is on screen |
 | `src/media/player/mod.rs` | the `Player` API and the state its threads share |
 | `src/media/player/demux.rs` | the demux thread |
 | `src/media/player/audio_pipeline.rs` | audio decoding and its queue to the device |

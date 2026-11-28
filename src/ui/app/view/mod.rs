@@ -26,6 +26,7 @@ mod picker;
 mod playlist;
 mod remote_settings;
 mod settings;
+mod sharing_settings;
 mod stage;
 mod status_bar;
 mod tab_bar;
