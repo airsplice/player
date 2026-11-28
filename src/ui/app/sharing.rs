@@ -48,6 +48,7 @@ impl Sharing {
                 Kind::Syphon => s.syphon,
                 Kind::Spout => s.spout,
                 Kind::Omt => s.omt,
+                Kind::Ndi => s.ndi,
             })
             .collect();
         let size = output::SIZES.iter().copied().find(|&z| z == (s.width, s.height)).unwrap_or(output::SIZES[1]);
@@ -58,7 +59,7 @@ impl Sharing {
 
     pub(super) fn to_session(&self) -> SharingSession {
         let on = |k| self.chosen.contains(&k);
-        SharingSession { syphon: on(Kind::Syphon), spout: on(Kind::Spout), omt: on(Kind::Omt), width: self.size.0, height: self.size.1 }
+        SharingSession { syphon: on(Kind::Syphon), spout: on(Kind::Spout), omt: on(Kind::Omt), ndi: on(Kind::Ndi), width: self.size.0, height: self.size.1 }
     }
 
     /// Start opening outputs with `opener`, and start those switched on.

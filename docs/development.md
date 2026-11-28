@@ -62,6 +62,12 @@ Outputs to other apps:
   same PSNR libvmx's own decoder gets. The
   official receiver (`Examples/C++/omtrecvtest` in the OMT repos, against
   the release's libomt) shows the whole stream decoding, sound included.
+- **NDI** is tested where NDI's runtime is: the unit tests check the
+  structures' layout and the message when it is missing. Its interop was
+  checked in Docker (ARM64, the Pi's library) against a receiver built on
+  NDI's SDK: the runtime installed from NDI's Linux SDK inside the
+  container, a picture and stereo sound received with the right size,
+  colour and levels. Nothing of NDI's goes in the repository.
 - **The mixer and audio bus** have unit tests beside them, and
   `tests/sharing.rs` in the window's tests switches an output on in the
   settings and checks the picture it gets. The

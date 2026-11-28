@@ -65,3 +65,20 @@ fn an_output_switched_on_in_the_settings_gets_the_picture_at_its_size(cx: &mut g
     assert!(view.read_with(vcx, |v, _| !v.sharing.running()));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[gpui::test]
+fn ndi_without_its_runtime_says_where_to_get_it(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(Vec::new(), None, window, cx));
+    view.update_in(vcx, |v, _, _| v.sharing.enable(|_| anyhow::bail!("NDI Runtime not installed")));
+    view.update_in(vcx, |v, window, cx| v.open_settings(&OpenSettings, window, cx));
+    view.update_in(vcx, |v, window, cx| v.settings_tab(settings::SettingsTab::Outputs, window, cx));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("ndi-download").is_none(), "not until it is switched on");
+    let at = vcx.debug_bounds("sharing-ndi").expect("the NDI row").center();
+    vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    vcx.simulate_click(at, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.sharing.problems.get(&Kind::Ndi).cloned()), Some("NDI Runtime not installed".into()));
+    assert!(vcx.debug_bounds("ndi-download").is_some(), "a link to NDI's download");
+}

@@ -1,5 +1,5 @@
 //! Outputs to other apps and over the network: Syphon (macOS), Spout
-//! (Windows) and OMT.
+//! (Windows), OMT, and NDI® (through NDI's runtime, when installed).
 //!
 //! The UI hands the mixer what is on screen as layers ([`Scene`]); the
 //! mixer thread composes them onto a canvas of the size the settings say
@@ -16,6 +16,7 @@
 //! This layer depends on `media` for the bus only, and never on `ui`.
 
 pub mod compose;
+pub mod ndi;
 pub mod omt;
 #[cfg(target_os = "macos")]
 pub mod syphon;
@@ -84,6 +85,7 @@ pub enum Kind {
     Syphon,
     Spout,
     Omt,
+    Ndi,
 }
 
 impl Kind {
@@ -96,7 +98,7 @@ impl Kind {
         if cfg!(target_os = "windows") {
             kinds.push(Kind::Spout);
         }
-        kinds.push(Kind::Omt);
+        kinds.extend([Kind::Omt, Kind::Ndi]);
         kinds
     }
 
@@ -105,6 +107,7 @@ impl Kind {
             Kind::Syphon => "Syphon",
             Kind::Spout => "Spout",
             Kind::Omt => "OMT",
+            Kind::Ndi => "NDI®",
         }
     }
 }
@@ -119,6 +122,7 @@ pub fn open(kind: Kind) -> anyhow::Result<Box<dyn Sink>> {
         #[cfg(target_os = "macos")]
         Kind::Syphon => Ok(Box::new(syphon::Syphon::start()?)),
         Kind::Omt => Ok(Box::new(omt::Omt::start()?)),
+        Kind::Ndi => Ok(Box::new(ndi::Ndi::start()?)),
         #[cfg(windows)]
         Kind::Spout => Ok(Box::new(spout::SpoutSink(airsplice_spout::Spout::start(NAME)?))),
         _ => anyhow::bail!("Not available yet"),

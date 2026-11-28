@@ -69,13 +69,14 @@ pub struct SharingSession {
     pub syphon: bool,
     pub spout: bool,
     pub omt: bool,
+    pub ndi: bool,
     pub width: u32,
     pub height: u32,
 }
 
 impl Default for SharingSession {
     fn default() -> Self {
-        Self { syphon: false, spout: false, omt: false, width: 1920, height: 1080 }
+        Self { syphon: false, spout: false, omt: false, ndi: false, width: 1920, height: 1080 }
     }
 }
 
@@ -322,7 +323,7 @@ mod tests {
                 msc_device: 12,
                 msc_any_format: false,
             },
-            sharing: SharingSession { syphon: true, spout: false, omt: true, width: 1280, height: 720 },
+            sharing: SharingSession { syphon: true, spout: false, omt: true, ndi: true, width: 1280, height: 720 },
         };
         store.save(&session).unwrap();
         assert_eq!(store.load(), session);

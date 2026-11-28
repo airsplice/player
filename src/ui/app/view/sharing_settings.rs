@@ -51,7 +51,7 @@ impl MediaPlayer {
             let detail = match kind {
                 Kind::Syphon => "Apps on this Mac",
                 Kind::Spout => "Apps on this PC",
-                Kind::Omt => "Network",
+                Kind::Omt | Kind::Ndi => "Network",
             };
             let problem = self.sharing.problems.get(&kind).cloned();
             div()
@@ -77,9 +77,39 @@ impl MediaPlayer {
                         .child(div().flex_none().text_xs().text_color(Theme::text_placeholder()).child(detail)),
                 )
                 .when_some(problem.filter(|_| on), |el, p| {
-                    el.child(div().px(px(8.)).pb(px(4.)).text_xs().text_color(Theme::warning()).child(p))
+                    // NDI not installed: where to get it.
+                    let get = (kind == Kind::Ndi).then(|| {
+                        div()
+                            .id("ndi-download")
+                            .debug_selector(|| "ndi-download".into())
+                            .text_color(Theme::accent())
+                            .cursor_pointer()
+                            .on_click(|_, _, cx| cx.open_url(crate::output::ndi::DOWNLOAD))
+                            .child("Get the NDI Runtime")
+                    });
+                    el.child(div().px(px(8.)).pb(px(4.)).flex().gap(px(6.)).text_xs().text_color(Theme::warning()).child(p).children(get))
                 })
         });
+
+        // NDI's terms: a link to ndi.video beside where it is chosen, and
+        // the trademark notice.
+        let ndi_notice = div()
+            .px(px(8.))
+            .pt(px(6.))
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .text_xs()
+            .text_color(Theme::text_placeholder())
+            .child("NDI® is a registered trademark of Vizrt NDI AB.")
+            .child(
+                div()
+                    .id("ndi-link")
+                    .text_color(Theme::accent())
+                    .cursor_pointer()
+                    .on_click(|_, _, cx| cx.open_url("https://ndi.video"))
+                    .child("ndi.video"),
+            );
 
         div()
             .px(px(12.))
@@ -91,6 +121,7 @@ impl MediaPlayer {
             .child(div().pb(px(6.)).text_xs().text_color(Theme::text_muted()).child("Send video and sound to other apps and the network."))
             .child(size_row)
             .children(rows)
+            .child(ndi_notice)
             .into_any_element()
     }
 }

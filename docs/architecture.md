@@ -11,7 +11,7 @@ and the OS or a bundled C library where it does not.
 |---|---|---|
 | media | `src/media/` | The playback engine: demuxing, decoding, audio output and the clock, A/V sync, stills, upscaling. Knows nothing of windows. |
 | remote | `src/remote/` | Remote control: OSC, Art-Net and sACN (DMX), and MIDI Show Control listeners that turn packets into commands. |
-| output | `src/output/` | Sharing: the mixer that composes what is on screen at a fixed size, and the Syphon, Spout and OMT outputs it feeds. |
+| output | `src/output/` | Sharing: the mixer that composes what is on screen at a fixed size, and the Syphon, Spout, OMT and NDI outputs it feeds. |
 | omt | `crates/omt/` | OMT: sending, receiving, DNS-SD discovery, and the VMX encoder and decoder. Shared with airsplice-display. |
 | syphon | `crates/syphon/` | Syphon (macOS): a server, a client and the directory of servers, on CoreFoundation and IOSurface alone. Shared with airsplice-display. |
 | spout | `crates/spout/` | Spout (Windows): a sender and a receiver, on Direct3D 11 and Win32 alone. Shared with airsplice-display. |
@@ -52,7 +52,7 @@ and the OS or a bundled C library where it does not.
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
 | upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
 | output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds pictures back to go with the sound, takes the sound from the bus, and passes both on. |
-| one per output | `output::Mixer::start` | Each output (Syphon, Spout, OMT) works on its own thread behind a short queue, dropping its own pictures when behind. |
+| one per output | `output::Mixer::start` | Each output (Syphon, Spout, OMT, NDI) works on its own thread behind a short queue, dropping its own pictures when behind. |
 | syphon | `output::syphon` | The server's message port. Announce requests arrive on the main thread's run loop (GPUI's). One more thread per client sends it messages. |
 | omt | `output::omt` | Accepts receivers; each connection has a reader (commands) and a writer (frames, from a short queue). |
 
@@ -165,6 +165,7 @@ shared helpers in `tests/mod.rs`.
 | `src/output/mod.rs` | the mixer, the `Sink` trait, and starting each output |
 | `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
 | `src/output/syphon.rs`, `omt.rs` | the Syphon and OMT outputs, on the shared crates |
+| `src/output/ndi.rs` | the NDI output, through NDI's runtime when installed |
 | `src/media/bus.rs` | the sound bus the device streams add to |
 | `crates/omt/`, `crates/syphon/`, `crates/spout/` | the protocols, sending and receiving |
 | `src/ui/app/sharing.rs` | the sharing settings and handing the mixer what is on screen |

@@ -64,6 +64,8 @@ if-addrs = "0.15.0"
 async-channel = "2.5.0"
 # OMT output (crates/omt).
 airsplice-omt = { path = "crates/omt" }
+# Loads NDI's runtime, when the user has installed it (src/output/ndi.rs).
+libloading = "0.8.9"
 
 [profile.dev]
 # This crate too: per-pixel work and the image crate's generic code (built

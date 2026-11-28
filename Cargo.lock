@@ -93,6 +93,7 @@ dependencies = [
  "if-addrs",
  "image",
  "libc",
+ "libloading",
  "log",
  "nix 0.28.0",
  "notify",

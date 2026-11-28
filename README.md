@@ -37,8 +37,9 @@ has not been tested.
   over DMX (Art-Net or sACN), patched like a media server, or MIDI Show
   Control.
 - **Sharing** the picture with other apps over [Syphon](#sharing) (macOS)
-  or Spout (Windows), and the picture and sound over the network with
-  OMT. All three are written in Rust against their protocols.
+  or Spout (Windows), and the picture and sound over the network with OMT
+  or NDI®. Syphon, Spout and OMT are written in Rust against their
+  protocols; NDI uses NDI's runtime, when installed.
 
 Seeks land on the exact time asked for. The next entry is cued in the
 background, so moving on is instant. Moving between entries can dissolve
@@ -332,6 +333,7 @@ Settings > Outputs > Sharing sends what is on screen to other apps:
 | Syphon (macOS) | apps on this Mac, such as OBS, Resolume and MadMapper | picture |
 | Spout (Windows) | apps on this PC | picture |
 | OMT | receivers on the network ([Open Media Transport](https://openmediatransport.org)), listed as `HOSTNAME (AirSplice Player)` | picture and sound |
+| NDI® | NDI receivers on the network, listed as `HOSTNAME (AirSplice Player)` | picture and sound |
 
 The picture is composed at the size chosen there (1280×720, 1920×1080 or
 3840×2160): the playlist entry fitted inside it, black around a picture of
@@ -345,6 +347,14 @@ clients follow. OMT listens on the first free TCP port from 6400 and
 announces itself over DNS-SD; receivers can also connect to
 `omt://host:port`. Its video is encoded with VMX, OMT's codec, at the
 bitrate libvmx aims for.
+
+NDI needs the NDI Runtime, installed separately from
+[ndi.video](https://ndi.video/tools/) (NDI Tools includes it). The player
+ships nothing of NDI's: it loads the runtime when the NDI output is
+switched on, from where NDI's installers put it or the folder in
+`NDI_RUNTIME_DIR_V6`. On Linux it also needs Avahi (`libavahi-client3`,
+which Raspberry Pi OS includes). Until it is installed, the NDI row says
+so and links to the download. NDI® is a registered trademark of Vizrt NDI AB.
 
 ## Why not FFmpeg
 
@@ -371,6 +381,7 @@ timing, reordering and colour conversion are under its control.
 | Upscaling | MetalFX through objc2; [wgpu](https://github.com/gfx-rs/wgpu) running a WGSL port of FSR 1 |
 | Syphon | own server on CoreFoundation and IOSurface, following the [Syphon framework](https://github.com/Syphon/Syphon-Framework) (BSD) |
 | Spout | own sender on Direct3D 11 through [windows](https://github.com/microsoft/windows-rs) (`crates/spout`), following the [Spout SDK](https://github.com/leadedge/Spout2) by Lynn Jarvis (BSD 2-Clause) |
+| NDI® | NDI's runtime, installed by the user, loaded with [libloading](https://github.com/nagisa/rust_libloading); [ndi.video](https://ndi.video) |
 | OMT | own sender and VMX encoder, ported from [libomtnet and libvmx](https://github.com/openmediatransport) (MIT, Copyright (c) 2025 Open Media Transport Contributors); DNS-SD through [mdns-sd](https://github.com/keepsimple1/mdns-sd) |
 
 Two parts are not Rust: software H.264 uses Cisco's
