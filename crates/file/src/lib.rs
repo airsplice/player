@@ -8,6 +8,7 @@
 //! player:
 //!   version: 1
 //!   playlist:
+//!     name: Stage Left   # what a player with it open shares as
 //!     dissolve: 1        # seconds, for every entry without its own
 //!     entries:
 //!     - intro.mp4
@@ -90,6 +91,9 @@ pub struct Player {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playlist {
+    /// The name a player with this playlist open shares its outputs under
+    /// (Syphon, Spout, OMT, NDI).
+    pub name: Option<String>,
     /// Seconds each entry dissolves in over, unless it gives its own.
     pub dissolve: Option<f64>,
     pub entries: Vec<Entry>,
@@ -265,6 +269,11 @@ fn parse_player(value: Value) -> Result<Player, Error> {
 
 fn parse_playlist(value: Value) -> Result<Playlist, Error> {
     let Value::Mapping(mut map) = value else { return Err(invalid("player.playlist: expected a mapping with entries")) };
+    let name = match map.remove("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(n.trim().to_string()).filter(|n| !n.is_empty()),
+        Some(_) => return Err(invalid("player.playlist: name is text")),
+    };
     let dissolve = map.remove("dissolve").map(|v| seconds(v, "player.playlist")).transpose()?;
     let entries = match map.remove("entries") {
         None | Some(Value::Null) => Vec::new(),
@@ -273,7 +282,7 @@ fn parse_playlist(value: Value) -> Result<Playlist, Error> {
         }
         Some(_) => return Err(invalid("player.playlist: entries is a list")),
     };
-    Ok(Playlist { dissolve, entries, other: map })
+    Ok(Playlist { name, dissolve, entries, other: map })
 }
 
 fn parse_entry(value: Value, at: &str) -> Result<Entry, Error> {
@@ -315,13 +324,16 @@ fn player_value(p: &Player) -> Result<Value, Error> {
 
 fn playlist_value(p: &Playlist) -> Result<Value, Error> {
     let mut map = Mapping::new();
+    if let Some(n) = &p.name {
+        map.insert("name".into(), n.as_str().into());
+    }
     if let Some(d) = p.dissolve {
         map.insert("dissolve".into(), seconds_value(d));
     }
     let entries = p.entries.iter().map(entry_value).collect::<Result<Vec<_>, _>>()?;
     map.insert("entries".into(), Value::Sequence(entries));
     for (k, v) in &p.other {
-        if !matches!(k.as_str(), Some("dissolve" | "entries")) {
+        if !matches!(k.as_str(), Some("name" | "dissolve" | "entries")) {
             map.insert(k.clone(), v.clone());
         }
     }
@@ -355,6 +367,7 @@ version: 1
 player:
   version: 1
   playlist:
+    name: Stage Left
     dissolve: 1
     entries:
     - intro.mp4
@@ -369,6 +382,7 @@ player:
         let doc = Document::from_yaml(SAMPLE).unwrap();
         let p = doc.player.unwrap().playlist.unwrap();
         assert_eq!(p.dissolve, Some(1.0));
+        assert_eq!(p.name.as_deref(), Some("Stage Left"));
         let paths: Vec<_> = p.entries.iter().map(|e| e.path.to_str().unwrap()).collect();
         assert_eq!(paths, ["intro.mp4", "slides/title.png", "/media/talk.mp4"]);
         let into: Vec<_> = p.entries.iter().map(|e| p.dissolve_into(e)).collect();

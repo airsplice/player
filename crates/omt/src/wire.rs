@@ -16,6 +16,8 @@ pub const METADATA: u8 = 1;
 pub const VMX1: u32 = u32::from_le_bytes(*b"VMX1");
 pub const FPA1: u32 = u32::from_le_bytes(*b"FPA1");
 pub const PREVIEW_FLAG: i32 = 8;
+/// The VMX frame has an alpha plane.
+pub const ALPHA_FLAG: i32 = 2;
 pub const BT709: i32 = 709;
 
 pub const SUBSCRIBE_VIDEO: &str = r#"<OMTSubscribe Video="true" />"#;

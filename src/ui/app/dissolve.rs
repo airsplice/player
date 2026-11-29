@@ -206,6 +206,24 @@ impl MediaPlayer {
         }
     }
 
+    /// The layers for the sharing outputs (cover art counting as a
+    /// picture), each marked when it may be transparent: an image or
+    /// animation, or cover art. Video never is.
+    pub(super) fn share_layers(&self) -> Vec<(Arc<RenderImage>, f32, bool)> {
+        let pick = |l: &Loaded| match (&l.frame, &l.cover) {
+            (Some(f), _) => Some((f.clone(), l.player.as_ref().is_some_and(|p| p.is_picture()))),
+            (None, Some(c)) => Some((c.clone(), true)),
+            (None, None) => None,
+        };
+        let incoming = pick(&self.shown);
+        let outgoing = self.transitions.outgoing.as_ref().and_then(|o| pick(&o.loaded));
+        match (outgoing, incoming, self.dissolve_progress()) {
+            (Some((out, a)), _, Some(p)) if p <= 0.0 => vec![(out, 1.0, a)],
+            (Some((out, oa)), Some((inc, ia)), Some(p)) => vec![(out, 1.0, oa), (inc, p, ia)],
+            (_, inc, _) => inc.into_iter().map(|(i, a)| (i, 1.0, a)).collect(),
+        }
+    }
+
     /// Set how the entry on screen comes in: its own length (0 cuts),
     /// or `None` to follow the setting. Remembered, and saved in playlist
     /// files.

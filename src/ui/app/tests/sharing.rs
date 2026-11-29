@@ -25,7 +25,7 @@ fn an_output_switched_on_in_the_settings_gets_the_picture_at_its_size(cx: &mut g
     cx.update(bind_keys);
     let (dir, files) = slides("sharing");
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, _, _| v.sharing.enable(|_| Ok(Box::new(Recorder))));
+    view.update_in(vcx, |v, _, _| v.sharing.enable(|_, _| Ok(Box::new(Recorder)), None));
     view.update_in(vcx, |v, window, cx| v.open_settings(&OpenSettings, window, cx));
     view.update_in(vcx, |v, window, cx| v.settings_tab(settings::SettingsTab::Outputs, window, cx));
     vcx.run_until_parked();
@@ -63,5 +63,50 @@ fn an_output_switched_on_in_the_settings_gets_the_picture_at_its_size(cx: &mut g
     // Off: it stops.
     click(vcx, "sharing-omt");
     assert!(view.read_with(vcx, |v, _| !v.sharing.running()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// How many outputs the test opener started, and under which name last.
+static STARTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[gpui::test]
+fn a_playlists_name_is_what_its_outputs_share_as(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let (dir, files) = slides("sharing-name");
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    view.update_in(vcx, |v, _, _| {
+        v.sharing.enable(
+            |_, name| {
+                STARTED.lock().unwrap().push(name.to_string());
+                Ok(Box::new(Recorder))
+            },
+            None,
+        )
+    });
+    view.update_in(vcx, |v, _, cx| v.toggle_sharing(Kind::Omt, cx));
+    assert_eq!(STARTED.lock().unwrap().last().map(String::as_str), Some("AirSplice Player"), "the player's own name at first");
+    view.update_in(vcx, |v, window, cx| v.open_settings(&OpenSettings, window, cx));
+    view.update_in(vcx, |v, window, cx| v.settings_tab(settings::SettingsTab::Outputs, window, cx));
+    vcx.run_until_parked();
+
+    // Click the name and type one; Enter keeps it.
+    let at = vcx.debug_bounds("sharing-name").expect("the name field").center();
+    vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    vcx.simulate_click(at, gpui::Modifiers::none());
+    vcx.simulate_keystrokes("s t a g e backspace e");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.playlist.name.clone()), Some("stage".into()));
+    assert_eq!(view.read_with(vcx, |v, _| v.sharing.name.name.clone()), "stage");
+    assert_eq!(STARTED.lock().unwrap().last().map(String::as_str), Some("stage"), "the running output started again under it");
+    assert_eq!(view.read_with(vcx, |v, _| v.snapshot(false).playlist_name), Some("stage".into()), "kept in the session");
+
+    // Saved with the playlist, and back when it is opened again.
+    let file = dir.join("named.airsplice");
+    view.update_in(vcx, |v, _, _| v.save_playlist_to(&file));
+    view.update_in(vcx, |v, window, cx| v.clear_playlist(&ClearPlaylist, window, cx));
+    assert_eq!(view.read_with(vcx, |v, _| (v.playlist.name.clone(), v.sharing.name.name.clone())), (None, "AirSplice Player".into()), "a cleared playlist has no name");
+    view.update_in(vcx, |v, window, cx| v.add_paths(std::slice::from_ref(&file), window, cx));
+    assert_eq!(view.read_with(vcx, |v, _| (v.playlist.name.clone(), v.sharing.name.name.clone())), (Some("stage".into()), "stage".into()));
     let _ = std::fs::remove_dir_all(dir);
 }

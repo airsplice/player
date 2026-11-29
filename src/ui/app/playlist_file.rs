@@ -8,11 +8,19 @@ use airsplice_file::{Document, Entry, Error, Playlist as FilePlaylist, is_airspl
 
 use super::*;
 
-/// `paths` with each playlist file replaced by its entries, each with its
-/// dissolve length; and what went wrong reading them, for the status bar.
-pub(super) fn expand(paths: &[PathBuf]) -> (Vec<(PathBuf, Option<f32>)>, Vec<String>) {
+/// What opening paths gave: each playlist file replaced by its entries,
+/// each with its dissolve length; what went wrong reading them, for the
+/// status bar; and the last playlist file's name, if one was opened.
+pub(super) struct Expanded {
+    pub(super) items: Vec<(PathBuf, Option<f32>)>,
+    pub(super) problems: Vec<String>,
+    pub(super) name: Option<Option<String>>,
+}
+
+pub(super) fn expand(paths: &[PathBuf]) -> Expanded {
     let mut items = Vec::new();
     let mut problems = Vec::new();
+    let mut opened_name = None;
     for path in paths {
         if !is_airsplice_file(path) {
             items.push((path.clone(), None));
@@ -30,6 +38,7 @@ pub(super) fn expand(paths: &[PathBuf]) -> (Vec<(PathBuf, Option<f32>)>, Vec<Str
             problems.push(format!("{name}: no playlist in it"));
             continue;
         };
+        opened_name = Some(playlist.name.clone());
         let folder = path.parent().unwrap_or(Path::new(""));
         let mut missing = 0;
         for entry in &playlist.entries {
@@ -46,7 +55,7 @@ pub(super) fn expand(paths: &[PathBuf]) -> (Vec<(PathBuf, Option<f32>)>, Vec<Str
             n => problems.push(format!("{name}: {n} entries not found")),
         }
     }
-    (items, problems)
+    Expanded { items, problems, name: opened_name }
 }
 
 /// An entry's own dissolve length, as the playlist shows it.
@@ -151,7 +160,7 @@ impl Playlist {
             .collect();
         // Lengths are written per entry, so the playlist-wide one (already
         // given to each of its entries when opened) is not kept.
-        player.playlist = Some(FilePlaylist { dissolve: None, entries, other: old.other });
+        player.playlist = Some(FilePlaylist { name: self.name.clone(), dissolve: None, entries, other: old.other });
         doc.player = Some(player);
         doc.write(&path).map_err(|e| format!("{name}: {e}"))?;
         Ok(path)

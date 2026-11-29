@@ -340,6 +340,17 @@ audience sees it. While a sharing output is on, video is decoded at that
 size at least. OMT's sound is what the speakers play, after volume and
 mute, kept in step with the picture.
 
+A picture with transparency (PNG, WebP, GIF) is sent with it, around it
+too: the bars are clear rather than black, and a remote's intensity fades
+it out. Syphon, Spout and NDI carry it as BGRA, OMT as VMX's alpha plane.
+Video is always opaque.
+
+Each output is listed under the playlist's name, typed in the Sharing
+section and saved in the playlist file, or "AirSplice Player" when it has
+none. When several players on one computer share under the same name, the
+later ones are numbered ("Stage Left 2") so receivers can tell them apart;
+the Sharing section says which name this one uses.
+
 Syphon writes the picture's bottom row first, the convention Syphon
 clients follow. OMT listens on the first free TCP port from 6400 and
 announces itself over DNS-SD; receivers can also connect to

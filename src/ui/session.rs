@@ -15,6 +15,8 @@ pub struct Session {
     pub entry_dissolve: Vec<Option<f32>>,
     /// The playlist file last opened or saved, offered when saving again.
     pub playlist_file: Option<PathBuf>,
+    /// The playlist's name, which its outputs share under.
+    pub playlist_name: Option<String>,
     pub current: Option<usize>,
     pub position: f64,
     pub volume: f32,
@@ -138,6 +140,7 @@ impl Default for Session {
             playlist: Vec::new(),
             entry_dissolve: Vec::new(),
             playlist_file: None,
+            playlist_name: None,
             current: None,
             position: 0.0,
             volume: 0.8,
@@ -286,6 +289,7 @@ mod tests {
             playlist: vec![track.clone()],
             entry_dissolve: vec![Some(2.5)],
             playlist_file: Some(dir.join("show.airsplice")),
+            playlist_name: Some("Stage Left".into()),
             current: Some(0),
             position: 12.5,
             volume: 0.3,

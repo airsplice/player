@@ -10,7 +10,7 @@ use crate::ui::session::SharingSession;
 
 /// What starts an output: `output::open` in the app; tests put in their
 /// own so they open nothing.
-pub(super) type Opener = fn(Kind) -> anyhow::Result<Box<dyn Sink>>;
+pub(super) type Opener = fn(Kind, &str) -> anyhow::Result<Box<dyn Sink>>;
 
 impl Pixels for RenderImage {
     fn size(&self) -> (u32, u32) {
@@ -31,6 +31,12 @@ pub(super) struct Sharing {
     mixer: Mixer,
     /// Set by the app, never by tests, unless a test puts in its own.
     opener: Option<Opener>,
+    /// The name this player shares under, held while it runs, and the name
+    /// it was claimed for (the playlist's, or the player's own).
+    pub(super) name: crate::output::name::Claimed,
+    base: String,
+    /// Where names are claimed; `None` (tests) takes the name as it is.
+    names: Option<std::path::PathBuf>,
     /// What was last handed to the mixer: each layer's picture and
     /// opacity, and the intensity.
     last: Option<(Vec<(usize, u32)>, u32)>,
@@ -53,7 +59,8 @@ impl Sharing {
         let size = output::SIZES.iter().copied().find(|&z| z == (s.width, s.height)).unwrap_or(output::SIZES[1]);
         let mixer = Mixer::new();
         mixer.set_canvas(size);
-        Sharing { chosen, size, problems: HashMap::new(), mixer, opener: None, last: None, shown_at: None, interval: 1.0 / 30.0 }
+        let name = crate::output::name::claim_none(output::NAME);
+        Sharing { chosen, size, problems: HashMap::new(), mixer, opener: None, name, base: output::NAME.into(), names: None, last: None, shown_at: None, interval: 1.0 / 30.0 }
     }
 
     pub(super) fn to_session(&self) -> SharingSession {
@@ -62,16 +69,45 @@ impl Sharing {
     }
 
     /// Start opening outputs with `opener`, and start those switched on.
-    pub(super) fn enable(&mut self, opener: Opener) {
+    pub(super) fn enable(&mut self, opener: Opener, names: Option<std::path::PathBuf>) {
         self.opener = Some(opener);
+        self.names = names;
+        self.name = self.claim(&self.base.clone());
         for kind in self.chosen.clone() {
+            self.start(kind);
+        }
+    }
+
+    fn claim(&self, base: &str) -> crate::output::name::Claimed {
+        match &self.names {
+            Some(dir) => crate::output::name::claim(dir, base),
+            None => crate::output::name::claim_none(base),
+        }
+    }
+
+    /// Share as `base` (numbered if another player has it): outputs
+    /// running start again under it.
+    pub(super) fn set_base(&mut self, base: &str) {
+        if base == self.base {
+            return;
+        }
+        self.base = base.to_string();
+        if self.opener.is_none() {
+            self.name = crate::output::name::claim_none(base);
+            return;
+        }
+        // Let go of the old name before claiming the new one.
+        self.name = crate::output::name::claim_none(base);
+        self.name = self.claim(base);
+        for kind in self.chosen.clone() {
+            self.mixer.stop(kind);
             self.start(kind);
         }
     }
 
     fn start(&mut self, kind: Kind) {
         let Some(open) = self.opener else { return };
-        match open(kind) {
+        match open(kind, &self.name.name) {
             Ok(sink) => {
                 self.problems.remove(&kind);
                 self.mixer.start(kind, sink);
@@ -111,13 +147,13 @@ impl Sharing {
     }
 
     /// Hand the mixer what is on screen, when it has changed.
-    pub(super) fn show(&mut self, layers: &[(Arc<RenderImage>, f32)], intensity: f32) {
+    pub(super) fn show(&mut self, layers: &[(Arc<RenderImage>, f32, bool)], intensity: f32) {
         if !self.mixer.any() {
             self.last = None;
             return;
         }
         let key = (
-            layers.iter().map(|(l, o)| (Arc::as_ptr(l) as usize, (o * 1000.0) as u32)).collect::<Vec<_>>(),
+            layers.iter().map(|(l, o, _)| (Arc::as_ptr(l) as usize, (o * 1000.0) as u32)).collect::<Vec<_>>(),
             (intensity * 1000.0) as u32,
         );
         if self.last.as_ref() == Some(&key) {
@@ -131,7 +167,7 @@ impl Sharing {
             self.interval = self.interval * 0.9 + secs * 0.1;
         }
         let fps = 1.0 / self.interval;
-        let layers = layers.iter().map(|(l, o)| Layer { image: l.clone() as Arc<dyn Pixels>, opacity: *o }).collect();
+        let layers = layers.iter().map(|(l, o, a)| Layer { image: l.clone() as Arc<dyn Pixels>, opacity: *o, may_have_alpha: *a }).collect();
         self.mixer.show(Scene { layers, intensity, fps, at: now });
     }
 }
@@ -140,12 +176,27 @@ impl MediaPlayer {
     /// Start the outputs to other apps switched on. Called by the app, not
     /// tests, so tests open nothing.
     pub fn enable_sharing(&mut self) {
-        self.sharing.enable(output::open);
+        // Claimed only by the app: tests share under the name as it is.
+        self.sync_share_name();
+        self.sharing.enable(output::open, Some(output::name::default_dir()));
+    }
+
+    /// Share as the playlist's name, or the player's own.
+    pub(super) fn sync_share_name(&mut self) {
+        let base = self.playlist.name.clone().unwrap_or_else(|| output::NAME.to_string());
+        self.sharing.set_base(&base);
+    }
+
+    /// Name the playlist (empty: none), which its outputs share as.
+    pub(super) fn set_playlist_name(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.playlist.name = Some(text.trim().to_string()).filter(|t| !t.is_empty());
+        self.sync_share_name();
+        cx.notify();
     }
 
     /// Hand the outputs what is on screen, when it has changed.
     pub(super) fn share_picture(&mut self) {
-        let layers = self.layers(true);
+        let layers = self.share_layers();
         let intensity = self.intensity();
         self.sharing.show(&layers, intensity);
     }
@@ -185,7 +236,7 @@ mod tests {
         let mut sharing = Sharing::new(&SharingSession::default());
         sharing.toggle(Kind::Omt);
         assert!(sharing.problems.is_empty(), "nothing opened before the app enables it");
-        sharing.enable(|_| anyhow::bail!("Port in use"));
+        sharing.enable(|_, _| anyhow::bail!("Port in use"), None);
         assert_eq!(sharing.problems.get(&Kind::Omt).map(String::as_str), Some("Port in use"));
         assert!(!sharing.running());
         sharing.toggle(Kind::Omt);

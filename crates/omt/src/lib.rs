@@ -17,7 +17,7 @@ pub mod wire;
 
 pub use discovery::{Discovery, Source};
 pub use receiver::{Received, Receiver};
-pub use sender::Sender;
+pub use sender::{Image, Sender};
 
 /// The ports senders listen on, first free one taken.
 pub const PORTS: std::ops::RangeInclusive<u16> = 6400..=6600;

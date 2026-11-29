@@ -7,7 +7,50 @@ use super::super::sharing::size_label;
 use crate::output::Kind;
 
 impl MediaPlayer {
-    pub(super) fn render_sharing_settings(&self, map: RowMap, selected: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_sharing_settings(&self, map: RowMap, selected: usize, typed: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        // The name: the playlist's, typed here (empty for the player's own).
+        let name_ix = map.name();
+        let editing = selected == name_ix && typed.is_some();
+        let shown = if editing { typed.unwrap_or("").to_string() } else { self.playlist.name.clone().unwrap_or_default() };
+        let name_row = div()
+            .id("sharing-name-row")
+            .h(px(32.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(px(4.))
+            .text_sm()
+            .when(selected == name_ix, |el| el.bg(Theme::selected()))
+            .child(div().w(px(120.)).flex_none().text_color(Theme::text()).child("Name"))
+            .child(
+                div()
+                    .id("sharing-name")
+                    .debug_selector(|| "sharing-name".into())
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if editing { Theme::accent() } else { Theme::border_variant() })
+                    .cursor_text()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !matches!(this.settings.as_ref(), Some(s) if s.selected == name_ix && s.typed.is_some()) {
+                            this.settings_select(name_ix);
+                            this.settings_toggle(name_ix, window, cx);
+                        }
+                    }))
+                    .map(|el| {
+                        if shown.is_empty() && !editing {
+                            el.child(one_line(div().text_color(Theme::text_placeholder())).child(crate::output::NAME))
+                        } else {
+                            el.child(div().flex().items_center().min_w_0().overflow_hidden().whitespace_nowrap().text_color(Theme::text()).child(shown.clone()).when(editing, |el| el.child(caret())))
+                        }
+                    }),
+            );
         let size_ix = map.sharing();
         let size_row = div()
             .id("sharing-size")
@@ -88,7 +131,8 @@ impl MediaPlayer {
             .flex_col()
             .gap(px(4.))
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Sharing"))
-            .child(div().pb(px(6.)).text_xs().text_color(Theme::text_muted()).child("Send video and sound to other apps and the network."))
+            .child(div().pb(px(6.)).text_xs().text_color(Theme::text_muted()).child(format!("Shared as {}", self.sharing.name.name)))
+            .child(name_row)
             .child(size_row)
             .children(rows)
             .into_any_element()

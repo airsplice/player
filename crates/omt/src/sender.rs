@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 
-use crate::wire::{self, METADATA, PREVIEW_FLAG};
+use crate::wire::{self, ALPHA_FLAG, METADATA, PREVIEW_FLAG};
 use crate::{SERVICE, vmx};
 
 /// What a connection asked for.
@@ -36,6 +36,24 @@ struct Connection {
     wants: Arc<Wants>,
     tx: SyncSender<Arc<Vec<u8>>>,
     closed: Arc<AtomicBool>,
+}
+
+/// A picture to send: BGRA, rows `stride` bytes apart, with its alpha when
+/// `alpha`.
+#[derive(Clone, Copy)]
+pub struct Image<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub bgra: &'a [u8],
+    pub alpha: bool,
+}
+
+impl<'a> Image<'a> {
+    /// Opaque, rows packed.
+    pub fn opaque(width: usize, height: usize, bgra: &'a [u8]) -> Image<'a> {
+        Image { width, height, stride: width * 4, bgra, alpha: false }
+    }
 }
 
 pub struct Sender {
@@ -112,9 +130,9 @@ impl Sender {
         self.connections.lock().unwrap().iter().any(|c| !c.closed.load(Ordering::Relaxed) && wants(&c.wants))
     }
 
-    /// Send a `width` by `height` BGRA picture (rows `stride` bytes apart)
-    /// shown at `at`. An odd width loses its last column.
-    pub fn picture(&mut self, width: usize, height: usize, stride: usize, bgra: &[u8], fps: f64, at: Instant) {
+    /// Send `image`, shown at `at`. An odd width loses its last column.
+    pub fn picture(&mut self, image: Image, fps: f64, at: Instant) {
+        let Image { width, height, stride, bgra, alpha } = image;
         if !self.wanted(|w| w.video.load(Ordering::Relaxed)) {
             return;
         }
@@ -132,17 +150,18 @@ impl Sender {
         if self.encoder.as_ref().is_none_or(|e| e.size() != (w, height)) {
             self.encoder = Some(vmx::Encoder::new(w, height));
         }
-        let planes = vmx::planes_from_bgra(bgra, w, height);
+        let planes = vmx::planes_from_bgra_alpha(bgra, w, height, alpha);
         let frame = self.encoder.as_mut().unwrap().encode(&planes);
         if frame.bytes.len() > vmx::MAX_FRAME {
             log::debug!("OMT: a {} byte frame is too large to send", frame.bytes.len());
             return;
         }
         let ticks = self.ticks(at);
-        let full = Arc::new(wire::video_frame(ticks, (w, height), fps, 0, &frame.bytes));
+        let flags = if alpha { ALPHA_FLAG } else { 0 };
+        let full = Arc::new(wire::video_frame(ticks, (w, height), fps, flags, &frame.bytes));
         self.send(full, |c| c.video.load(Ordering::Relaxed) && !c.preview.load(Ordering::Relaxed));
         if self.wanted(|c| c.video.load(Ordering::Relaxed) && c.preview.load(Ordering::Relaxed)) {
-            let preview = Arc::new(wire::video_frame(ticks, (w, height), fps, PREVIEW_FLAG, &frame.bytes[..frame.preview]));
+            let preview = Arc::new(wire::video_frame(ticks, (w, height), fps, flags | PREVIEW_FLAG, &frame.bytes[..frame.preview]));
             self.send(preview, |c| c.video.load(Ordering::Relaxed) && c.preview.load(Ordering::Relaxed));
         }
     }
@@ -243,7 +262,7 @@ mod tests {
         rx.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            sender.picture(64, 32, 256, bgra, 29.97, Instant::now());
+            sender.picture(Image::opaque(64, 32, bgra), 29.97, Instant::now());
             let mut first = [0u8; 1];
             if rx.peek(&mut first).is_ok_and(|n| n > 0) {
                 rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -260,7 +279,7 @@ mod tests {
         let mut audio = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
         let bgra = [10u8, 80, 160, 255].repeat(64 * 32);
         // Nothing until asked.
-        sender.picture(64, 32, 256, &bgra, 30.0, Instant::now());
+        sender.picture(Image::opaque(64, 32, &bgra), 30.0, Instant::now());
         video.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         assert!(video.read(&mut [0u8; 1]).is_err(), "nothing sent before a subscribe");
 

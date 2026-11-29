@@ -167,6 +167,7 @@ impl MediaPlayer {
             picker_focus: cx.focus_handle(),
             playlist: Playlist {
                 file: session.playlist_file.clone(),
+                name: session.playlist_name.clone(),
                 collapsed: session.collapsed_folders.iter().cloned().collect(),
                 ..Default::default()
             },
@@ -338,6 +339,7 @@ impl MediaPlayer {
             playlist: self.playlist.entries.clone(),
             entry_dissolve: self.playlist.entry_dissolve.clone(),
             playlist_file: self.playlist.file.clone(),
+            playlist_name: self.playlist.name.clone(),
             current: self.tabs.current,
             position,
             volume: self.volume,
@@ -793,6 +795,7 @@ impl MediaPlayer {
         let first_new = self.playlist.entries.len();
         // A playlist file adds its entries, each with its dissolve length.
         let problems = self.playlist.add(paths);
+        self.sync_share_name();
         self.probe_new(cx);
         if self.shown.player.is_none() && self.playlist.entries.len() > first_new {
             self.play_index(first_new, window, cx);

@@ -291,6 +291,7 @@ impl MediaPlayer {
     pub(super) fn clear_playlist(&mut self, _: &ClearPlaylist, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_tabs(window);
         self.playlist.clear();
+        self.sync_share_name();
         cx.notify();
     }
 

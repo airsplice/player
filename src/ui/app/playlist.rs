@@ -21,6 +21,9 @@ pub(super) struct Playlist {
     pub(super) entry_dissolve: Vec<Option<f32>>,
     /// The playlist file last opened or saved, offered when saving again.
     pub(super) file: Option<PathBuf>,
+    /// What a player with this playlist shares its outputs as; `None` for
+    /// the player's own name. Saved in the playlist file.
+    pub(super) name: Option<String>,
     /// Tags and durations for entries, filled in the background.
     pub(super) summaries: HashMap<PathBuf, Summary>,
     /// Folders added to the playlist, watched for files added later.
@@ -48,9 +51,13 @@ impl Playlist {
     /// files (their entries, each with its dissolve length). What went
     /// wrong reading playlist files, for the status bar.
     pub(super) fn add(&mut self, paths: &[PathBuf]) -> Vec<String> {
-        let (items, problems) = playlist_file::expand(paths);
+        let playlist_file::Expanded { items, problems, name } = playlist_file::expand(paths);
         if let Some(file) = paths.iter().rev().find(|p| airsplice_file::is_airsplice_file(p) && p.is_file()) {
             self.file = std::fs::canonicalize(file).ok();
+        }
+        // Opening a playlist file brings its name.
+        if let Some(name) = name {
+            self.name = name;
         }
         // Absolute paths, so the saved session works from any directory.
         let absolute: Vec<(PathBuf, Option<f32>)> = items
@@ -119,6 +126,7 @@ impl Playlist {
         self.entries.clear();
         self.entry_dissolve.clear();
         self.file = None;
+        self.name = None;
         self.folders.clear();
         self.removed_from_folders.clear();
         self.stamps.clear();

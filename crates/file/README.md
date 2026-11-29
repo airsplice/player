@@ -9,6 +9,7 @@ version: 1
 player:
   version: 1
   playlist:
+    name: Stage Left
     dissolve: 1
     entries:
     - intro.mp4
@@ -17,6 +18,9 @@ player:
     - path: /media/talk.mp4
       dissolve: 0
 ```
+
+`name` is what a player with the playlist open shares its outputs as
+(Syphon, Spout, OMT, NDI). It is optional.
 
 ## Versions
 

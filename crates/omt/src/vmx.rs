@@ -18,7 +18,9 @@
 //!   the run length less one, spanning blocks; the DC position counts as
 //!   a zero.
 //!
-//! Y is level-shifted by -128 before the transform; Cb and Cr are not.
+//! Y is level-shifted by -128 before the transform; Cb and Cr are not. An
+//! alpha plane, when there is one, follows Cr: full width, coded like Y
+//! (the frame header does not say; OMT's video header flags it).
 
 use rayon::prelude::*;
 
@@ -57,11 +59,18 @@ pub struct Planes {
     pub y: Vec<u8>,
     pub cb: Vec<u8>,
     pub cr: Vec<u8>,
+    /// Alpha at full width, when the picture has it.
+    pub a: Option<Vec<u8>>,
 }
 
 /// BGRA to BT.709 limited-range 4:2:2 (chroma averaged over each pair of
 /// pixels). `width` must be even.
 pub fn planes_from_bgra(bgra: &[u8], width: usize, height: usize) -> Planes {
+    planes_from_bgra_alpha(bgra, width, height, false)
+}
+
+/// As [`planes_from_bgra`], with an alpha plane when `alpha`.
+pub fn planes_from_bgra_alpha(bgra: &[u8], width: usize, height: usize, alpha: bool) -> Planes {
     let cw = width / 2;
     let mut y = vec![0u8; width * height];
     let mut cb = vec![0u8; cw * height];
@@ -95,7 +104,8 @@ pub fn planes_from_bgra(bgra: &[u8], width: usize, height: usize) -> Planes {
                 crr[x] = (128 + ((RR * r + RG * g + RB * b + 256) >> 9)).clamp(0, 255) as u8;
             }
         });
-    Planes { width, height, y, cb, cr }
+    let a = alpha.then(|| bgra.par_chunks(4).map(|p| p[3]).collect());
+    Planes { width, height, y, cb, cr, a }
 }
 
 /// An encoded frame and the length of its preview prefix.
@@ -242,6 +252,9 @@ fn encode(p: &Planes, factor: u32, dc_shift: u32, cos: &[[f32; 8]; 8]) -> Frame 
             for (plane, width, shift) in [(&p.y, p.width, -128), (&p.cb, cw, 0), (&p.cr, cw, 0)] {
                 encode_plane(plane, width, p.height, s, shift, &divisors, dc_shift, cos, &mut dc, &mut ac);
             }
+            if let Some(a) = &p.a {
+                encode_plane(a, p.width, p.height, s, -128, &divisors, dc_shift, cos, &mut dc, &mut ac);
+            }
             (dc.into_bytes(), ac.into_bytes())
         })
         .collect();
@@ -378,6 +391,11 @@ fn signed(m: u32) -> i32 {
 /// into planes. `None` for a frame that is cut short or not as described;
 /// it never panics on what arrives.
 pub fn decode(bytes: &[u8], width: usize, height: usize) -> Option<Planes> {
+    decode_alpha(bytes, width, height, false)
+}
+
+/// As [`decode`], reading an alpha plane after Cr when `alpha`.
+pub fn decode_alpha(bytes: &[u8], width: usize, height: usize, alpha: bool) -> Option<Planes> {
     if width < 2 || !width.is_multiple_of(2) || height == 0 {
         return None;
     }
@@ -407,19 +425,24 @@ pub fn decode(bytes: &[u8], width: usize, height: usize) -> Option<Planes> {
             *v = 0.5 * c * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos();
         }
     }
+    // Without alpha, a placeholder of one byte per slice, so the slices
+    // still line up.
+    let (mut a, a_chunk) = if alpha { (vec![0u8; width * height], width * 16) } else { (vec![0u8; slices], 1) };
     let ok = y
         .par_chunks_mut(width * 16)
         .zip(cb.par_chunks_mut(cw * 16))
         .zip(cr.par_chunks_mut(cw * 16))
+        .zip(a.par_chunks_mut(a_chunk))
         .enumerate()
-        .all(|(s, ((y, cb), cr))| {
+        .all(|(s, (((y, cb), cr), a))| {
             let mut dc = Reader { bytes: sections[s], pos: 0 };
             let mut ac = Reader { bytes: sections[slices + s], pos: 0 };
             [(y, width, 128.0), (cb, cw, 0.0), (cr, cw, 0.0)]
                 .into_iter()
                 .all(|(out, w, shift)| decode_plane(&mut dc, &mut ac, out, w, shift, dc_shift, factor, &cos).is_some())
+                && (!alpha || decode_plane(&mut dc, &mut ac, a, width, 128.0, dc_shift, factor, &cos).is_some())
         });
-    ok.then_some(Planes { width, height, y, cb, cr })
+    ok.then_some(Planes { width, height, y, cb, cr, a: alpha.then_some(a) })
 }
 
 /// One plane's part of a slice into `out` (its rows of the plane).
@@ -484,7 +507,8 @@ fn decode_plane(dc: &mut Reader, ac: &mut Reader, out: &mut [u8], width: usize, 
     Some(())
 }
 
-/// Planes (BT.709 limited range, 4:2:2) back to BGRA, opaque.
+/// Planes (BT.709 limited range, 4:2:2) back to BGRA, with the alpha plane
+/// if there is one, else opaque.
 pub fn bgra_from_planes(p: &Planes) -> Vec<u8> {
     let (w, cw) = (p.width, p.width / 2);
     let mut out = vec![0u8; w * p.height * 4];
@@ -498,7 +522,8 @@ pub fn bgra_from_planes(p: &Planes) -> Vec<u8> {
             let g = (yv - 55 * u - 136 * v + 128) >> 8;
             let b = (yv + 541 * u + 128) >> 8;
             let px = &mut o[x * 4..x * 4 + 4];
-            px.copy_from_slice(&[b.clamp(0, 255) as u8, g.clamp(0, 255) as u8, r.clamp(0, 255) as u8, 255]);
+            let alpha = p.a.as_ref().map_or(255, |a| a[row * w + x]);
+            px.copy_from_slice(&[b.clamp(0, 255) as u8, g.clamp(0, 255) as u8, r.clamp(0, 255) as u8, alpha]);
         }
     });
     out
@@ -612,5 +637,18 @@ mod tests {
             let noise: Vec<u8> = (0..200).map(|k| (seed.wrapping_mul(k + 1) >> 7) as u8).collect();
             let _ = decode(&noise, w, h);
         }
+    }
+
+    #[test]
+    fn alpha_goes_in_a_fourth_plane_and_comes_back() {
+        let (w, h) = (64, 32);
+        // A gradient whose alpha ramps across.
+        let src: Vec<u8> = (0..h).flat_map(|_| (0..w).flat_map(|x| [40, 120, 200, (x * 255 / (w - 1)) as u8])).collect();
+        let mut enc = Encoder::new(w, h);
+        let frame = enc.encode(&planes_from_bgra_alpha(&src, w, h, true));
+        let back = bgra_from_planes(&decode_alpha(&frame.bytes, w, h, true).expect("decodes"));
+        let alphas: Vec<u8> = back.chunks(4).map(|p| p[3]).collect();
+        let want: Vec<u8> = src.chunks(4).map(|p| p[3]).collect();
+        assert!(psnr(&want, &alphas) > 35.0, "{}", psnr(&want, &alphas));
     }
 }

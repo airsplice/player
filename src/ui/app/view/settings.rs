@@ -300,7 +300,7 @@ impl MediaPlayer {
             });
         let sections: Vec<AnyElement> = match tab {
             SettingsTab::Playback => vec![upscale_section.into_any_element(), still_section.into_any_element(), dissolve_section.into_any_element()],
-            SettingsTab::Outputs => vec![outputs_section.into_any_element(), audio_section.into_any_element(), self.render_sharing_settings(map, selected, cx)],
+            SettingsTab::Outputs => vec![outputs_section.into_any_element(), audio_section.into_any_element(), self.render_sharing_settings(map, selected, settings.typed.as_deref(), cx)],
             SettingsTab::Remote => vec![osc_section, dmx_section, msc_section],
         };
         let tabs = SettingsTab::ALL.map(|t| {

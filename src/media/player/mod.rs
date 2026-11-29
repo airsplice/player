@@ -368,6 +368,12 @@ impl Player {
     /// How long a still image shows (`None`: until the user moves on). A
     /// still with a duration has a timeline like a clip of that length.
     /// No effect on anything but stills.
+    /// An image or animation (PNG, JPEG, GIF, WebP), which may be
+    /// transparent; video never is.
+    pub fn is_picture(&self) -> bool {
+        self.picture.is_some()
+    }
+
     /// A still image (as opposed to an animation or a video).
     pub fn is_still(&self) -> bool {
         self.picture.as_ref().is_some_and(Outline::is_still)

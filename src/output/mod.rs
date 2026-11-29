@@ -16,6 +16,7 @@
 //! This layer depends on `media` for the bus only, and never on `ui`.
 
 pub mod compose;
+pub mod name;
 pub mod omt;
 #[cfg(target_os = "macos")]
 pub mod syphon;
@@ -47,6 +48,9 @@ pub trait Pixels: Send + Sync {
 pub struct Layer {
     pub image: Arc<dyn Pixels>,
     pub opacity: f32,
+    /// It is an image or animation, which may be transparent (video never
+    /// is, so its alpha is not even looked at).
+    pub may_have_alpha: bool,
 }
 
 /// What is on screen: its layers (bottom first), the remote's intensity
@@ -63,6 +67,8 @@ pub struct Scene {
 #[derive(Clone)]
 pub struct Picture {
     pub image: Arc<dyn Pixels>,
+    /// It has transparency, to send where the output carries it.
+    pub alpha: bool,
     pub fps: f64,
     pub at: Instant,
 }
@@ -109,18 +115,19 @@ impl Kind {
     }
 }
 
-/// The name outputs are listed under in other apps.
+/// The name outputs are listed under in other apps (with a number when
+/// several players share; see `name`).
 pub const NAME: &str = "AirSplice Player";
 
 /// Start the `kind` output. The error says why it could not start, for
 /// the settings to show.
-pub fn open(kind: Kind) -> anyhow::Result<Box<dyn Sink>> {
+pub fn open(kind: Kind, name: &str) -> anyhow::Result<Box<dyn Sink>> {
     match kind {
         #[cfg(target_os = "macos")]
-        Kind::Syphon => Ok(Box::new(syphon::Syphon::start()?)),
-        Kind::Omt => Ok(Box::new(omt::Omt::start()?)),
+        Kind::Syphon => Ok(Box::new(syphon::Syphon::start(name)?)),
+        Kind::Omt => Ok(Box::new(omt::Omt::start(name)?)),
         #[cfg(windows)]
-        Kind::Spout => Ok(Box::new(spout::SpoutSink(airsplice_spout::Spout::start(NAME)?))),
+        Kind::Spout => Ok(Box::new(spout::SpoutSink(airsplice_spout::Spout::start(name)?))),
         _ => anyhow::bail!("Not available yet"),
     }
 }
@@ -316,8 +323,8 @@ fn mix(shared: &Shared) {
         // A new canvas size composes the last scene again.
         let scene = scene.or_else(|| last_scene.clone().filter(|_| canvas != last_canvas));
         if let Some(scene) = scene {
-            let image = compose::compose(&scene.layers, scene.intensity, canvas);
-            held.push_back(Picture { image, fps: scene.fps, at: scene.at });
+            let composed = compose::compose(&scene.layers, scene.intensity, canvas);
+            held.push_back(Picture { image: composed.image, alpha: composed.alpha, fps: scene.fps, at: scene.at });
             last_canvas = canvas;
             last_scene = Some(scene);
         }

@@ -52,8 +52,8 @@ pub(super) const DISSOLVE_ROW: usize = 2;
 pub(super) const FIRST_SCREEN_ROW: usize = 3;
 
 /// Where each run of settings rows starts, with `screens` displays
-/// connected: the displays, the audio output, sharing (its size, then one
-/// row per output), then remote control's.
+/// connected: the displays, the audio output, sharing (the name, the size,
+/// then one row per output), then remote control's.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RowMap {
     pub(super) screens: usize,
@@ -63,9 +63,13 @@ impl RowMap {
     pub(super) fn audio(self) -> usize {
         FIRST_SCREEN_ROW + self.screens
     }
+    /// The sharing name row (the playlist's name).
+    pub(super) fn name(self) -> usize {
+        self.audio() + 1
+    }
     /// The canvas size row; the outputs follow it.
     pub(super) fn sharing(self) -> usize {
-        self.audio() + 1
+        self.audio() + 2
     }
     /// Output `kind`'s row.
     pub(super) fn output(self, kind: crate::output::Kind) -> usize {
@@ -181,7 +185,7 @@ impl SettingsScreen {
         match self.selected {
             ix if ix < FIRST_SCREEN_ROW => ix,
             ix if ix < map.audio() => 0,
-            ix if ix < map.sharing() => 1,
+            ix if ix < map.name() => 1,
             ix if ix < first_remote => 2,
             ix if ix - first_remote == remote::OSC_ROW => 0,
             ix if ix - first_remote >= remote::MSC_ROW => 2,
@@ -288,6 +292,18 @@ impl MediaPlayer {
                 } else if ix == map.sharing() {
                     // The size is stepped, not switched.
                     cx.notify();
+                } else if ix == map.name() {
+                    // Enter starts typing the name, or ends it.
+                    match was_typing {
+                        Some(text) => self.set_playlist_name(&text, cx),
+                        None => {
+                            let now = self.playlist.name.clone().unwrap_or_default();
+                            if let Some(s) = self.settings.as_mut() {
+                                s.typed = Some(now);
+                            }
+                            cx.notify();
+                        }
+                    }
                 } else if ix == first_audio {
                     self.toggle_audio_menu(cx);
                 } else if let Some(screen) = screens.into_iter().nth(ix - FIRST_SCREEN_ROW) {
@@ -327,7 +343,25 @@ impl MediaPlayer {
         if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
             return;
         }
-        let first_remote = RowMap { screens: self.screens(window, cx).len() }.remote();
+        let map = RowMap { screens: self.screens(window, cx).len() };
+        let first_remote = map.remote();
+        // Typing the sharing name: any text.
+        if let Some(s) = self.settings.as_mut().filter(|s| s.selected == map.name())
+            && let Some(typed) = s.typed.as_mut()
+        {
+            if ks.key == "backspace" {
+                typed.pop();
+            } else if let Some(c) = ks.key_char.as_deref().filter(|c| !c.chars().any(char::is_control))
+                && typed.chars().count() < 60
+            {
+                typed.push_str(c);
+            } else {
+                return;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if let Some(row) = self.settings.as_ref().and_then(|s| s.selected.checked_sub(first_remote))
             && remote::typed_row(row)
         {
@@ -374,8 +408,8 @@ mod tests {
         assert_eq!((s.selected, s.typed.as_deref()), (FIRST_SCREEN_ROW, None), "the first display, typing ended");
         let outputs = crate::output::Kind::available().len();
         assert_eq!(s.step_row(-1, 2), 2, "back round to the last output, in the sharing section");
-        assert_eq!(s.selected, FIRST_SCREEN_ROW + 2 + 1 + outputs);
-        assert_eq!(s.step_row(-(outputs as isize) - 1, 2), 1, "the audio output, in the second section");
+        assert_eq!(s.selected, FIRST_SCREEN_ROW + 2 + 2 + outputs);
+        assert_eq!(s.step_row(-(outputs as isize) - 2, 2), 1, "the audio output, in the second section");
         assert_eq!(s.selected, FIRST_SCREEN_ROW + 2);
         s.show_tab(SettingsTab::Remote, 2);
         assert_eq!(s.step_row(-1, 2), 2, "the last remote row is MIDI Show Control's");

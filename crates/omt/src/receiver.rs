@@ -95,7 +95,7 @@ fn read(stream: &mut TcpStream, stop: &AtomicBool, on: &(dyn Fn(Received) + Send
                 if v.flags & wire::PREVIEW_FLAG != 0 {
                     continue;
                 }
-                match vmx::decode(v.vmx, v.width, v.height) {
+                match vmx::decode_alpha(v.vmx, v.width, v.height, v.flags & wire::ALPHA_FLAG != 0) {
                     Some(planes) => on(Received::Picture { width: v.width, height: v.height, bgra: vmx::bgra_from_planes(&planes), rate: v.rate, ticks: frame.ticks }),
                     None => log::debug!("OMT: a {}x{} frame did not decode", v.width, v.height),
                 }
@@ -142,7 +142,7 @@ mod tests {
         let (mut picture, mut sound) = (None, None);
         let deadline = Instant::now() + Duration::from_secs(5);
         while (picture.is_none() || sound.is_none()) && Instant::now() < deadline {
-            sender.picture(w, h, w * 4, &bgra, 30.0, Instant::now());
+            sender.picture(crate::sender::Image::opaque(w, h, &bgra), 30.0, Instant::now());
             sender.sound(48000, &[0.25, -0.5, 0.25, -0.5], Instant::now());
             while let Ok(r) = rx.recv_timeout(Duration::from_millis(20)) {
                 match r {
@@ -156,5 +156,24 @@ mod tests {
         assert_eq!((width, height, rate), (64, 32, (30, 1)));
         assert!(px[2] > 240 && px[0] < 20 && px[1] < 20, "red, as sent: {px:?}");
         assert_eq!(sound.expect("sound"), (48000, vec![0.25, -0.5, 0.25, -0.5]));
+    }
+
+    #[test]
+    fn transparency_arrives() {
+        let mut sender = Sender::start("Test", 46640..=46699, false).unwrap();
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let _receiver = Receiver::connect(vec![SocketAddr::from(([127, 0, 0, 1], sender.port()))], false, move |r| drop(tx.lock().unwrap().send(r)));
+        // Half see-through.
+        let bgra = [0u8, 0, 255, 128].repeat(64 * 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            sender.picture(crate::sender::Image { alpha: true, ..crate::sender::Image::opaque(64, 32, &bgra) }, 30.0, Instant::now());
+            if let Ok(Received::Picture { bgra, .. }) = rx.recv_timeout(Duration::from_millis(20)) {
+                assert!(bgra[3].abs_diff(128) <= 3, "alpha as sent: {}", bgra[3]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "no picture");
+        }
     }
 }

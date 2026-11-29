@@ -1,13 +1,14 @@
 //! Syphon: the picture shared with other apps on this Mac (see
 //! `crates/syphon`).
 
-use super::{NAME, Picture, Sink};
+use super::{Picture, Sink};
 
 pub struct Syphon(airsplice_syphon::Server);
 
 impl Syphon {
-    pub fn start() -> anyhow::Result<Syphon> {
-        Ok(Syphon(airsplice_syphon::Server::start(NAME)?))
+    /// Listed as `name` in Syphon clients.
+    pub fn start(name: &str) -> anyhow::Result<Syphon> {
+        Ok(Syphon(airsplice_syphon::Server::start(name)?))
     }
 }
 
