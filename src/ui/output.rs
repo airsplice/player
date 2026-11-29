@@ -23,7 +23,13 @@ pub struct OutputView {
 /// Open the output fullscreen on `display`, showing what `player` shows.
 pub fn open(display: DisplayId, player: &Entity<MediaPlayer>, main: AnyWindowHandle, cx: &mut App) -> anyhow::Result<WindowHandle<OutputView>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Fullscreen(Bounds::maximized(Some(display), cx))),
+        // macOS: a plain window on the display, then `cover_screen`.
+        // Elsewhere the system's full screen.
+        window_bounds: Some(if cfg!(target_os = "macos") {
+            WindowBounds::Windowed(cx.find_display(display).map_or_else(|| Bounds::maximized(Some(display), cx), |d| d.bounds()))
+        } else {
+            WindowBounds::Fullscreen(Bounds::maximized(Some(display), cx))
+        }),
         display_id: Some(display),
         titlebar: None,
         // The main window keeps the keyboard.
@@ -35,9 +41,54 @@ pub fn open(display: DisplayId, player: &Entity<MediaPlayer>, main: AnyWindowHan
         app_id: Some("airsplice-player".into()),
         ..Default::default()
     };
-    cx.open_window(options, |_, cx| {
+    cx.open_window(options, |window, cx| {
+        // Not in tests: GPUI's test windows have no native window and
+        // panic when asked for one.
+        #[cfg(all(target_os = "macos", not(test)))]
+        cover_screen(window);
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        let _ = window;
         cx.new(|cx| OutputView { player: player.downgrade(), main, shown: Vec::new(), _observe: cx.observe(player, |_, _, cx| cx.notify()) })
     })
+}
+
+/// macOS: over the whole screen, menu bar included, as show software does.
+/// GPUI makes even a window without a title bar "titled" (it draws its own),
+/// and macOS keeps a titled window's frame below the menu bar whatever its
+/// level, so the window is made borderless (keeping the full-size content
+/// GPUI expects), put above the menu bar's level and on every Space, and
+/// given the screen's whole frame. A borderless window cannot take the
+/// keyboard, which the controls keep anyway.
+#[cfg(all(target_os = "macos", not(test)))]
+fn cover_screen(window: &Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_core_foundation::CGRect;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    // NSMainMenuWindowLevel, and the Space behaviours: on every Space,
+    // staying put, out of Cmd-` cycling, beside full-screen apps.
+    const ABOVE_MENU_BAR: isize = 24 + 1;
+    const BEHAVIOUR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+    // NSWindowStyleMaskBorderless (0) with NSWindowStyleMaskFullSizeContentView.
+    const BORDERLESS: usize = 1 << 15;
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    unsafe {
+        let view = h.ns_view.as_ptr() as *mut AnyObject;
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let screen: *mut AnyObject = msg_send![ns_window, screen];
+        if screen.is_null() {
+            return;
+        }
+        let frame: CGRect = msg_send![screen, frame];
+        let _: () = msg_send![ns_window, setStyleMask: BORDERLESS];
+        let _: () = msg_send![ns_window, setLevel: ABOVE_MENU_BAR];
+        let _: () = msg_send![ns_window, setCollectionBehavior: BEHAVIOUR];
+        let _: () = msg_send![ns_window, setFrame: frame, display: true];
+    }
 }
 
 impl OutputView {

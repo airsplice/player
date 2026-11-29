@@ -6,10 +6,10 @@ description = "A cross-platform media player with a Zed-style UI, built on GPUI 
 license = "Apache-2.0"
 
 [workspace]
-members = [".", "crates/vp8", "crates/file", "crates/spout", "xtask"]
+members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crates/syphon", "xtask"]
 # Plain `cargo test` (local, Docker, the Pi test bundle) also checks the
 # decoders. xtask is the build tool, run with `cargo xtask`.
-default-members = [".", "crates/vp8", "crates/file", "crates/spout"]
+default-members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crates/syphon"]
 
 [dependencies]
 # UI: Zed's own GPU-accelerated UI framework.
@@ -62,15 +62,8 @@ rosc = "0.11.4"
 socket2 = { version = "0.6.5", features = ["all"] }
 if-addrs = "0.15.0"
 async-channel = "2.5.0"
-# Announces the OMT output on the network (DNS-SD), pure Rust. A release
-# behind the newest, which was under two weeks old.
-mdns-sd = { version = "=0.21.7", default-features = false, features = ["logging"] }
-
-[[test]]
-# A Syphon client checking the server against the protocol. Its own main:
-# distributed notifications arrive only on the main thread's run loop.
-name = "syphon"
-harness = false
+# OMT output (crates/omt).
+airsplice-omt = { path = "crates/omt" }
 
 [profile.dev]
 # This crate too: per-pixel work and the image crate's generic code (built
@@ -125,6 +118,10 @@ objc2-video-toolbox = "0.3.2"
 objc2-core-media = "0.3.2"
 objc2-core-video = "0.3.2"
 objc2-core-foundation = "0.3.2"
+# The output windows' native window, to place them over the menu bar.
+raw-window-handle = "0.6"
+# Syphon output (crates/syphon).
+airsplice-syphon = { path = "crates/syphon" }
 # Real-time upscaling with MetalFX, the system's GPU upscaler.
 objc2 = "0.6"
 objc2-metal = "0.3.2"

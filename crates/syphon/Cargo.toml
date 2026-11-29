@@ -1,0 +1,18 @@
+[package]
+name = "airsplice-syphon"
+version = "0.1.0"
+edition = "2024"
+description = "Syphon on macOS without the Syphon framework: a server and a client"
+license = "Apache-2.0"
+publish = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anyhow = "1"
+log = "0.4"
+objc2 = "0.6"
+
+[[test]]
+# A Syphon client checking the server against the protocol. Its own main:
+# distributed notifications arrive only on the main thread's run loop.
+name = "protocol"
+harness = false

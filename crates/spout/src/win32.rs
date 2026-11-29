@@ -1,4 +1,4 @@
-//! The sender itself: Direct3D 11 and the named Win32 objects.
+//! The sender and receiver: Direct3D 11 and the named Win32 objects.
 
 use std::collections::BTreeSet;
 use std::ffi::{CString, c_void};
@@ -6,6 +6,7 @@ use std::ffi::{CString, c_void};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_FLAG, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -69,6 +70,13 @@ impl Shared {
     fn create(name: &str, size: usize) -> windows::core::Result<Shared> {
         let n = cstr(name);
         let map = Handle(unsafe { CreateFileMappingA(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, size as u32, pcstr(&n))? });
+        Self::mapped(name, map)
+    }
+
+    /// Open `name`, which another app made; fails if there is none.
+    fn open(name: &str) -> windows::core::Result<Shared> {
+        let n = cstr(name);
+        let map = Handle(unsafe { OpenFileMappingA(FILE_MAP_ALL_ACCESS.0, false, pcstr(&n))? });
         Self::mapped(name, map)
     }
 
@@ -268,4 +276,129 @@ fn exe_path() -> String {
     let mut buf = [0u8; 260];
     let n = unsafe { GetModuleFileNameA(None, &mut buf) } as usize;
     String::from_utf8_lossy(&buf[..n.min(buf.len())]).into_owned()
+}
+
+/// The senders there are: the names in the sender list whose info block
+/// still opens.
+pub fn senders() -> Vec<String> {
+    let Ok(mut list) = Shared::open("SpoutSenderNames") else { return Vec::new() };
+    if !lock(&list.mutex) {
+        return Vec::new();
+    }
+    let slots = (list.len / NAME_LEN).min(MAX_SENDERS);
+    let names = list_names(&list.bytes()[..slots * NAME_LEN]);
+    unlock(&list.mutex);
+    names.into_iter().filter(|n| exists(n)).collect()
+}
+
+/// The shared texture as opened here, and a copy the CPU can read.
+struct Opened {
+    handle: u32,
+    /// The size the info block gave when it was opened.
+    announced: (u32, u32),
+    shared: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+}
+
+/// Receiving one sender's frames.
+pub struct Receiver {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    info: Shared,
+    access: Handle,
+    count: Handle,
+    opened: Option<Opened>,
+    last_count: i32,
+}
+
+impl Receiver {
+    /// Connect to the sender called `name`.
+    pub fn connect(name: &str) -> windows::core::Result<Receiver> {
+        let (device, context) = device()?;
+        let info = Shared::open(name)?;
+        let a = cstr(&format!("{name}_SpoutAccessMutex"));
+        let access = Handle(unsafe { CreateMutexA(None, false, pcstr(&a))? });
+        let c = cstr(&format!("{name}_Count_Semaphore"));
+        let count = Handle(unsafe { CreateSemaphoreA(None, 1, i32::MAX, pcstr(&c))? });
+        Ok(Receiver { device, context, info, access, count, opened: None, last_count: -1 })
+    }
+
+    /// The sender's newest frame (BGRA, rows packed), if there is one it has
+    /// not given yet.
+    pub fn receive(&mut self) -> windows::core::Result<Option<(u32, u32, Vec<u8>)>> {
+        // What the sender says it shares now.
+        if !lock(&self.info.mutex) {
+            return Ok(None);
+        }
+        let b = self.info.bytes();
+        let field = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let (handle, width, height) = (field(0), field(4), field(8));
+        unlock(&self.info.mutex);
+        if handle == 0 || width == 0 || height == 0 {
+            return Ok(None);
+        }
+        // A new handle or size means a new texture.
+        if self.opened.as_ref().is_none_or(|o| o.handle != handle || o.announced != (width, height)) {
+            self.open(handle, (width, height))?;
+        }
+        // A frame counter that has not moved means nothing new (0: the
+        // sender does not count, so every frame is new).
+        let mut previous = 0i32;
+        unsafe {
+            WaitForSingleObject(self.count.0, 0);
+            let _ = ReleaseSemaphore(self.count.0, 1, Some(&mut previous));
+        }
+        if previous != 0 && previous == self.last_count {
+            return Ok(None);
+        }
+        self.last_count = previous;
+        let Some(o) = &self.opened else { return Ok(None) };
+        if !lock(&self.access) {
+            return Ok(None);
+        }
+        unsafe { self.context.CopyResource(&o.staging, &o.shared) };
+        unlock(&self.access);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { self.context.Map(&o.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        let row = o.width as usize * 4;
+        let mut out = vec![0u8; row * o.height as usize];
+        for y in 0..o.height as usize {
+            let from = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row) };
+            out[y * row..(y + 1) * row].copy_from_slice(from);
+        }
+        unsafe { self.context.Unmap(&o.staging, 0) };
+        Ok(Some((o.width, o.height, out)))
+    }
+
+    fn open(&mut self, handle: u32, announced: (u32, u32)) -> windows::core::Result<()> {
+        self.opened = None;
+        // Legacy shared handles are 32 bits, widened as Spout does.
+        let h = HANDLE(handle as i32 as isize as *mut c_void);
+        let mut shared: Option<ID3D11Texture2D> = None;
+        unsafe { self.device.OpenSharedResource(h, &mut shared)? };
+        let shared = shared.ok_or_else(windows::core::Error::from_thread)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { shared.GetDesc(&mut desc) };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: desc.Width,
+            Height: desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe { self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
+        let staging = staging.ok_or_else(windows::core::Error::from_thread)?;
+        // The texture's own size counts, if the info block differs.
+        self.opened = Some(Opened { handle, announced, shared, staging, width: desc.Width, height: desc.Height });
+        self.last_count = -1;
+        Ok(())
+    }
 }

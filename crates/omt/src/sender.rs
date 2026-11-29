@@ -1,0 +1,294 @@
+//! Sending: listens for receivers, announces itself by DNS-SD, and sends
+//! each picture (encoded once, to every receiver that asked for video) and
+//! sound to the receivers that asked for it.
+//!
+//! A receiver opens two connections, one for video and one for sound, and
+//! says what each wants with exact XML strings: video, audio, metadata, or
+//! a preview (just the DC part of each VMX frame, flagged). Nothing is sent
+//! on a connection until it asks. Each connection writes from its own
+//! thread behind a short queue; one that falls behind loses pictures and
+//! holds up nothing else.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+
+use crate::wire::{self, METADATA, PREVIEW_FLAG};
+use crate::{SERVICE, vmx};
+
+/// What a connection asked for.
+#[derive(Default)]
+struct Wants {
+    video: AtomicBool,
+    audio: AtomicBool,
+    metadata: AtomicBool,
+    preview: AtomicBool,
+}
+
+struct Connection {
+    wants: Arc<Wants>,
+    tx: SyncSender<Arc<Vec<u8>>>,
+    closed: Arc<AtomicBool>,
+}
+
+pub struct Sender {
+    connections: Arc<Mutex<Vec<Connection>>>,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+    mdns: Option<(mdns_sd::ServiceDaemon, String)>,
+    encoder: Option<vmx::Encoder>,
+    epoch: Instant,
+}
+
+impl Sender {
+    /// Listen on the first free port in `ports` as `name` (receivers list
+    /// `HOSTNAME (name)`); announce it by DNS-SD when `announce`.
+    pub fn start(name: &str, ports: std::ops::RangeInclusive<u16>, announce: bool) -> Result<Sender> {
+        let listener = ports
+            .clone()
+            .find_map(|p| TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, p))).or_else(|_| TcpListener::bind(("0.0.0.0", p))).ok())
+            .with_context(|| format!("No free port from {} to {}", ports.start(), ports.end()))?;
+        let port = listener.local_addr()?.port();
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (conns, stopping) = (connections.clone(), stop.clone());
+        let accept = std::thread::Builder::new().name("omt-accept".into()).spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(stream) = stream else { continue };
+                if let Some(c) = connect(stream) {
+                    let mut list = conns.lock().unwrap();
+                    list.retain(|c: &Connection| !c.closed.load(Ordering::Relaxed));
+                    list.push(c);
+                }
+            }
+        })?;
+        let mdns = if announce {
+            match register(name, port) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    // Receivers can still connect by address.
+                    log::warn!("OMT: not announced on the network ({e:#})");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        log::info!("OMT: sending on port {port}");
+        Ok(Sender { connections, port, stop, accept: Some(accept), mdns, encoder: None, epoch: Instant::now() })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// 100 ns ticks since the sender started.
+    fn ticks(&self, at: Instant) -> i64 {
+        (at.saturating_duration_since(self.epoch).as_nanos() / 100) as i64
+    }
+
+    fn send(&self, frame: Arc<Vec<u8>>, wants: impl Fn(&Wants) -> bool) {
+        let mut conns = self.connections.lock().unwrap();
+        conns.retain(|c| !c.closed.load(Ordering::Relaxed));
+        for c in conns.iter().filter(|c| wants(&c.wants)) {
+            if let Err(TrySendError::Full(_)) = c.tx.try_send(frame.clone()) {
+                log::debug!("OMT: a receiver is behind; dropped a frame");
+            }
+        }
+    }
+
+    fn wanted(&self, wants: impl Fn(&Wants) -> bool) -> bool {
+        self.connections.lock().unwrap().iter().any(|c| !c.closed.load(Ordering::Relaxed) && wants(&c.wants))
+    }
+
+    /// Send a `width` by `height` BGRA picture (rows `stride` bytes apart)
+    /// shown at `at`. An odd width loses its last column.
+    pub fn picture(&mut self, width: usize, height: usize, stride: usize, bgra: &[u8], fps: f64, at: Instant) {
+        if !self.wanted(|w| w.video.load(Ordering::Relaxed)) {
+            return;
+        }
+        let w = width & !1;
+        if w < 16 || height < 16 || bgra.len() < stride * (height - 1) + width * 4 {
+            return;
+        }
+        let packed;
+        let bgra = if stride == w * 4 {
+            &bgra[..w * 4 * height]
+        } else {
+            packed = (0..height).flat_map(|y| bgra[y * stride..y * stride + w * 4].iter().copied()).collect::<Vec<u8>>();
+            &packed
+        };
+        if self.encoder.as_ref().is_none_or(|e| e.size() != (w, height)) {
+            self.encoder = Some(vmx::Encoder::new(w, height));
+        }
+        let planes = vmx::planes_from_bgra(bgra, w, height);
+        let frame = self.encoder.as_mut().unwrap().encode(&planes);
+        if frame.bytes.len() > vmx::MAX_FRAME {
+            log::debug!("OMT: a {} byte frame is too large to send", frame.bytes.len());
+            return;
+        }
+        let ticks = self.ticks(at);
+        let full = Arc::new(wire::video_frame(ticks, (w, height), fps, 0, &frame.bytes));
+        self.send(full, |c| c.video.load(Ordering::Relaxed) && !c.preview.load(Ordering::Relaxed));
+        if self.wanted(|c| c.video.load(Ordering::Relaxed) && c.preview.load(Ordering::Relaxed)) {
+            let preview = Arc::new(wire::video_frame(ticks, (w, height), fps, PREVIEW_FLAG, &frame.bytes[..frame.preview]));
+            self.send(preview, |c| c.video.load(Ordering::Relaxed) && c.preview.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Send interleaved stereo at `rate`, its first sample heard at `at`.
+    pub fn sound(&mut self, rate: u32, stereo: &[f32], at: Instant) {
+        if stereo.len() < 2 || !self.wanted(|w| w.audio.load(Ordering::Relaxed)) {
+            return;
+        }
+        let ticks = self.ticks(at);
+        self.send(Arc::new(wire::audio_frame(ticks, rate, stereo)), |c| c.audio.load(Ordering::Relaxed));
+    }
+}
+
+fn register(name: &str, port: u16) -> Result<(mdns_sd::ServiceDaemon, String)> {
+    let daemon = mdns_sd::ServiceDaemon::new()?;
+    let host = format!("{}.local.", crate::host().to_lowercase());
+    let info = mdns_sd::ServiceInfo::new(SERVICE, &crate::source_name(name), &host, "", port, None::<HashMap<String, String>>)?.enable_addr_auto();
+    let full = info.get_fullname().to_string();
+    daemon.register(info)?;
+    Ok((daemon, full))
+}
+
+/// Start a connection's reader and writer.
+fn connect(stream: TcpStream) -> Option<Connection> {
+    let _ = stream.set_nodelay(true);
+    let wants = Arc::new(Wants::default());
+    let closed = Arc::new(AtomicBool::new(false));
+    // A few frames: a receiver that falls further behind loses pictures.
+    let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(4);
+    let mut writer = stream.try_clone().ok()?;
+    let done = closed.clone();
+    std::thread::Builder::new()
+        .name("omt-send".into())
+        .spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                if writer.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        })
+        .ok()?;
+    let (w, done) = (wants.clone(), closed.clone());
+    std::thread::Builder::new()
+        .name("omt-receive".into())
+        .spawn(move || {
+            let mut reader = stream;
+            while let Some(f) = wire::read_frame(&mut reader) {
+                if f.kind == METADATA {
+                    command(&w, &f.data);
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        })
+        .ok()?;
+    Some(Connection { wants, tx, closed })
+}
+
+/// Act on a receiver's command (exact strings; any trailing NUL dropped).
+fn command(wants: &Wants, data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    match text.trim_end_matches('\0') {
+        wire::SUBSCRIBE_VIDEO => wants.video.store(true, Ordering::Relaxed),
+        wire::SUBSCRIBE_AUDIO => wants.audio.store(true, Ordering::Relaxed),
+        wire::SUBSCRIBE_METADATA => wants.metadata.store(true, Ordering::Relaxed),
+        wire::PREVIEW_ON => wants.preview.store(true, Ordering::Relaxed),
+        wire::PREVIEW_OFF => wants.preview.store(false, Ordering::Relaxed),
+        // Tally and quality suggestions are not acted on.
+        _ => {}
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        if let Some((daemon, name)) = self.mdns.take() {
+            let _ = daemon.unregister(&name).map(|rx| rx.recv_timeout(Duration::from_secs(1)));
+            let _ = daemon.shutdown();
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        // Wake the accept thread so it sees the stop.
+        let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(200));
+        if let Some(t) = self.accept.take() {
+            let _ = t.join();
+        }
+        // Closing the queues ends each connection's writer.
+        self.connections.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn next_frame(sender: &mut Sender, rx: &mut TcpStream, bgra: &[u8]) -> wire::Frame {
+        rx.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            sender.picture(64, 32, 256, bgra, 29.97, Instant::now());
+            let mut first = [0u8; 1];
+            if rx.peek(&mut first).is_ok_and(|n| n > 0) {
+                rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                return wire::read_frame(rx).unwrap();
+            }
+            assert!(Instant::now() < deadline, "no frame arrived");
+        }
+    }
+
+    #[test]
+    fn a_receiver_gets_what_it_subscribes_to() {
+        let mut sender = Sender::start("Test", 46530..=46630, false).unwrap();
+        let mut video = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        let mut audio = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        let bgra = [10u8, 80, 160, 255].repeat(64 * 32);
+        // Nothing until asked.
+        sender.picture(64, 32, 256, &bgra, 30.0, Instant::now());
+        video.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        assert!(video.read(&mut [0u8; 1]).is_err(), "nothing sent before a subscribe");
+
+        video.write_all(&wire::command(wire::SUBSCRIBE_METADATA)).unwrap();
+        video.write_all(&wire::command(wire::SUBSCRIBE_VIDEO)).unwrap();
+        audio.write_all(&wire::command(&format!("{}\0", wire::SUBSCRIBE_AUDIO))).unwrap();
+        let f = next_frame(&mut sender, &mut video, &bgra);
+        let v = wire::parse_video(&f).unwrap();
+        assert_eq!((v.width, v.height, v.rate, v.flags, v.color_space), (64, 32, (30000, 1001), 0, 709));
+        assert!(vmx::decode(v.vmx, 64, 32).is_some());
+
+        // Sound on the audio connection only.
+        sender.sound(48000, &[0.25, -0.5], Instant::now());
+        audio.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (rate, stereo) = wire::parse_audio(&wire::read_frame(&mut audio).unwrap()).unwrap();
+        assert_eq!((rate, stereo), (48000, vec![0.25, -0.5]));
+
+        // A preview receiver gets the DC part, flagged.
+        video.write_all(&wire::command(wire::PREVIEW_ON)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let f = next_frame(&mut sender, &mut video, &bgra);
+            let v = wire::parse_video(&f).unwrap();
+            if v.flags & PREVIEW_FLAG != 0 {
+                assert!(v.vmx.len() < 300, "just the DC streams");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! A Spout 2 sender: a picture shared with other apps on this PC through a
+//! Spout 2: pictures shared between apps on this PC through a
 //! Direct3D 11 texture, with only the system's Direct3D and Win32 calls (no
 //! Spout SDK). The protocol is named Win32 objects (the Spout SDK by Lynn
 //! Jarvis, BSD 2-Clause, is the reference):
@@ -20,9 +20,9 @@
 //! by a receiver that crashed counts as taken (it is ours), never as busy.
 
 #[cfg(windows)]
-mod windows_sender;
+mod win32;
 #[cfg(windows)]
-pub use windows_sender::Spout;
+pub use win32::{Receiver, Spout, senders};
 
 /// Slot size in the sender list, and the most slots it has.
 pub const NAME_LEN: usize = 256;

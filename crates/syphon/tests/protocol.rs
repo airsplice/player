@@ -1,5 +1,5 @@
-//! A Syphon client, written against the protocol, checking the player's
-//! Syphon server: it is announced, and announced again when asked; a
+//! A Syphon client, written against the protocol, checking the Syphon
+//! server: it is announced, and announced again when asked; a
 //! client that joins gets the surface and then each frame; the surface is
 //! global, BGRA, with the bottom row first; a new size is a new surface;
 //! and stopping tells clients.
@@ -20,13 +20,12 @@ fn main() {
 mod macos {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::{Duration, Instant};
 
-    use airsplice_player::output::compose::Canvas;
-    use airsplice_player::output::syphon::*;
-    use airsplice_player::output::{Picture, Sink};
+    use airsplice_syphon::ffi::*;
+    use airsplice_syphon::{Client, Directory, Server};
 
     #[derive(Debug, PartialEq)]
     enum Heard {
@@ -66,9 +65,9 @@ mod macos {
         }
     }
 
-    fn red_over_blue(w: u32, h: u32) -> Picture {
-        let bgra = (0..h).flat_map(|y| (0..w).flat_map(move |_| if y < h / 2 { [0, 0, 255, 255] } else { [255, 0, 0, 255] })).collect();
-        Picture { image: Arc::new(Canvas { width: w, height: h, bgra }), fps: 30.0, at: Instant::now() }
+    /// Red over blue, top half and bottom half.
+    fn red_over_blue(w: u32, h: u32) -> Vec<u8> {
+        (0..h).flat_map(|y| (0..w).flat_map(move |_| if y < h / 2 { [0, 0, 255, 255] } else { [255, 0, 0, 255] })).collect()
     }
 
     pub fn run() {
@@ -90,7 +89,7 @@ mod macos {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
         }
 
-        let mut server = Syphon::start().expect("server");
+        let mut server = Server::start("Test").expect("server");
         let uuid = server.uuid().to_string();
         until(&rx, "the announce", |h| *h == Heard::Announce(uuid.clone()));
         // Announced again whenever anyone asks: clients that hear nothing
@@ -102,7 +101,7 @@ mod macos {
         // Join as clients do, then a frame.
         assert!(send(&uuid, ADD_FOR_INFO, archive_string(name).as_deref()));
         assert!(send(&uuid, ADD_FOR_FRAMES, archive_string(name).as_deref()));
-        server.picture(&red_over_blue(8, 4));
+        server.publish(8, 4, &red_over_blue(8, 4));
         let Heard::Message(_, Some(id)) = until(&rx, "the surface", |h| matches!(h, Heard::Message(SURFACE_ID, _))) else { unreachable!() };
         until(&rx, "a new frame", |h| *h == Heard::Message(NEW_FRAME, None));
         let surface = Owned(unsafe { IOSurfaceLookup(id.parse().unwrap()) });
@@ -120,15 +119,45 @@ mod macos {
         }
         // The same size reuses the surface; another size makes a new one,
         // announced before its frame.
-        server.picture(&red_over_blue(8, 4));
+        server.publish(8, 4, &red_over_blue(8, 4));
         until(&rx, "another frame", |h| *h == Heard::Message(NEW_FRAME, None));
-        server.picture(&red_over_blue(16, 8));
+        server.publish(16, 8, &red_over_blue(16, 8));
         let Heard::Message(_, Some(id2)) = until(&rx, "the new surface", |h| matches!(h, Heard::Message(SURFACE_ID, _))) else { unreachable!() };
         assert_ne!(id, id2);
+
+        // The directory lists it, and a client gets its frames the right
+        // way up.
+        let directory = Directory::start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !directory.servers().iter().any(|d| d.uuid == uuid && d.label() == "Test") {
+            assert!(Instant::now() < deadline, "the directory never listed the server");
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0) };
+        }
+        let got = Arc::new(Mutex::new(None::<(u32, u32, Vec<u8>)>));
+        let g = got.clone();
+        let client = Client::connect(&uuid, move |w, h, bgra| *g.lock().unwrap() = Some((w, h, bgra.to_vec()))).expect("client");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            server.publish(16, 8, &red_over_blue(16, 8));
+            if let Some((w, h, bgra)) = got.lock().unwrap().clone() {
+                assert_eq!((w, h), (16, 8));
+                assert_eq!(&bgra[..4], &[0, 0, 255, 255], "top row red");
+                assert_eq!(&bgra[bgra.len() - 4..], &[255, 0, 0, 255], "bottom row blue");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the client got no frame");
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0) };
+        }
+        drop(client);
 
         // Stopping tells clients.
         drop(server);
         until(&rx, "retire to the client", |h| *h == Heard::Message(RETIRE_SERVER, None));
         until(&rx, "the retire notification", |h| *h == Heard::Retire(uuid.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while directory.servers().iter().any(|d| d.uuid == uuid) {
+            assert!(Instant::now() < deadline, "the directory kept a retired server");
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0) };
+        }
     }
 }

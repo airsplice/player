@@ -12,7 +12,9 @@ and the OS or a bundled C library where it does not.
 | media | `src/media/` | The playback engine: demuxing, decoding, audio output and the clock, A/V sync, stills, upscaling. Knows nothing of windows. |
 | remote | `src/remote/` | Remote control: OSC, Art-Net and sACN (DMX), and MIDI Show Control listeners that turn packets into commands. |
 | output | `src/output/` | Sharing: the mixer that composes what is on screen at a fixed size, and the Syphon, Spout and OMT outputs it feeds. |
-| spout | `crates/spout/` | The Spout sender (Windows), on Direct3D 11 and Win32 alone. |
+| omt | `crates/omt/` | OMT: sending, receiving, DNS-SD discovery, and the VMX encoder and decoder. Shared with airsplice-display. |
+| syphon | `crates/syphon/` | Syphon (macOS): a server, a client and the directory of servers, on CoreFoundation and IOSurface alone. Shared with airsplice-display. |
+| spout | `crates/spout/` | Spout (Windows): a sender and a receiver, on Direct3D 11 and Win32 alone. Shared with airsplice-display. |
 | ui | `src/ui/` | The window: views, models, key bindings, the session file, OS media controls, output windows. |
 | file | `crates/file/` | `.airsplice` files, the YAML documents AirSplice tools share. |
 | vp8 | `crates/vp8/` | A pure-Rust VP8 decoder, bit-exact with libvpx. |
@@ -30,8 +32,9 @@ and the OS or a bundled C library where it does not.
 - `media` and `remote` do not depend on each other.
 - `output` depends on `media` for the sound bus (`media::bus`) only, and
   never on `ui`. The UI hands it pictures as `output::Pixels`.
-- `crates/file` and `crates/vp8` stand alone: they depend on nothing in
-  this repository, so other AirSplice tools can use them.
+- `crates/file`, `crates/vp8`, `crates/omt`, `crates/syphon` and
+  `crates/spout` stand alone: they depend on nothing in this repository,
+  so other AirSplice tools can use them.
 - `xtask` is not a default workspace member; plain `cargo test` does not
   build it. Its tests that read remote packets back use the player's own
   parsers from `airsplice_player::remote`.
@@ -161,10 +164,9 @@ shared helpers in `tests/mod.rs`.
 | `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
 | `src/output/mod.rs` | the mixer, the `Sink` trait, and starting each output |
 | `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
-| `src/output/syphon.rs` | the Syphon server |
-| `src/output/omt/` | the OMT sender, and the VMX encoder (`vmx.rs`) |
+| `src/output/syphon.rs`, `omt.rs` | the Syphon and OMT outputs, on the shared crates |
 | `src/media/bus.rs` | the sound bus the device streams add to |
-| `crates/spout/` | the Spout sender |
+| `crates/omt/`, `crates/syphon/`, `crates/spout/` | the protocols, sending and receiving |
 | `src/ui/app/sharing.rs` | the sharing settings and handing the mixer what is on screen |
 | `src/media/player/mod.rs` | the `Player` API and the state its threads share |
 | `src/media/player/demux.rs` | the demux thread |

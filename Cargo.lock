@@ -60,11 +60,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "airsplice-omt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "log",
+ "mdns-sd",
+ "rayon",
+]
+
+[[package]]
 name = "airsplice-player"
 version = "0.5.0"
 dependencies = [
  "airsplice-file",
+ "airsplice-omt",
  "airsplice-spout",
+ "airsplice-syphon",
  "airsplice-vp8",
  "alsa",
  "anyhow",
@@ -81,7 +94,6 @@ dependencies = [
  "image",
  "libc",
  "log",
- "mdns-sd",
  "nix 0.28.0",
  "notify",
  "objc2",
@@ -116,6 +128,15 @@ name = "airsplice-spout"
 version = "0.1.0"
 dependencies = [
  "windows 0.62.2",
+]
+
+[[package]]
+name = "airsplice-syphon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "objc2",
 ]
 
 [[package]]

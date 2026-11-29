@@ -1,0 +1,16 @@
+[package]
+name = "airsplice-omt"
+version = "0.1.0"
+edition = "2024"
+description = "OMT (Open Media Transport) in Rust: sending, receiving, discovery and the VMX codec"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+libc = "0.2"
+rayon = "1.10"
+# DNS-SD, pure Rust. A release behind the newest, which was under two
+# weeks old.
+mdns-sd = { version = "=0.21.7", default-features = false, features = ["logging"] }

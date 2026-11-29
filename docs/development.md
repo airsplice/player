@@ -46,8 +46,8 @@ Model tests sit beside each model in `src/ui/app/` and need no window.
 
 Outputs to other apps:
 
-- **Syphon** (`tests/syphon.rs`) is a Syphon client written against the
-  protocol. It has its own `main` (`harness = false`) because distributed
+- **Syphon** (`crates/syphon/tests/protocol.rs`) is a Syphon client
+  written against the protocol. It has its own `main` (`harness = false`) because distributed
   notifications arrive only on the main thread's run loop, which libtest
   does not run tests on. It checks the announce and re-announce, joining,
   the surface (global, BGRA, bottom row first), resizing and retiring.
@@ -56,8 +56,10 @@ Outputs to other apps:
   encoder was checked once against the reference decoder, libvmx, built
   from source: every pattern decoded, with sizes and PSNR within a
   percent of libvmx's own encoder at the same quality. Do that again after
-  changing `src/output/omt/vmx.rs`: build libvmx, decode the encoder's
+  changing `crates/omt/src/vmx.rs`: build libvmx, decode the encoder's
   frames with `VMX_LoadFrom` and `VMX_DecodeUYVY`, and compare. The
+  decoder was checked the other way, on frames libvmx encoded, with the
+  same PSNR libvmx's own decoder gets. The
   official receiver (`Examples/C++/omtrecvtest` in the OMT repos, against
   the release's libomt) shows the whole stream decoding, sound included.
 - **The mixer and audio bus** have unit tests beside them, and

@@ -335,104 +335,178 @@ fn fdct(block: &[f32; 64], out: &mut [f32; 64], cos: &[[f32; 8]; 8]) {
     }
 }
 
-#[cfg(test)]
-pub mod tests {
-    use super::*;
+/// Reads bits MSB first; past the end it fails rather than panicking.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
 
-    /// A plain VMX decoder for the tests, from the same rules: it reads what
-    /// the encoder writes back into planes. (The reference decoder is
-    /// libvmx; see `docs/development.md`.)
-    pub fn decode(bytes: &[u8], width: usize, height: usize) -> Planes {
-        struct Reader<'a> {
-            b: &'a [u8],
-            pos: usize,
-        }
-        impl Reader<'_> {
-            fn bit(&mut self) -> u32 {
-                let v = (self.b[self.pos / 8] >> (7 - self.pos % 8)) & 1;
-                self.pos += 1;
-                v as u32
-            }
-            fn ue(&mut self) -> u32 {
-                let mut zeros = 0;
-                while self.bit() == 0 {
-                    zeros += 1;
-                }
-                let mut v = 1u32;
-                for _ in 0..zeros {
-                    v = (v << 1) | self.bit();
-                }
-                v - 1
-            }
-            fn align(&mut self) {
-                self.pos = self.pos.div_ceil(8) * 8;
-            }
-        }
-        let se = |m: u32| if m.is_multiple_of(2) { (m / 2) as i32 } else { -(m.div_ceil(2) as i32) };
-        let (dc_shift, factor, slices, mut at) = if bytes[0] == 3 { (bytes[1] as u32, 100 - bytes[3] as u32, bytes[4] as usize, 5) } else { (0, 100 - bytes[1] as u32, bytes[2] as usize, 3) };
-        let mut sections = Vec::new();
-        for _ in 0..slices * 2 {
-            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-            sections.push(&bytes[at + 4..at + 4 + len]);
-            at += 4 + len;
-        }
-        let cw = width / 2;
-        let mut planes = [vec![0u8; width * height], vec![0u8; cw * height], vec![0u8; cw * height]];
-        for s in 0..slices {
-            let mut dc = Reader { b: sections[s], pos: 0 };
-            let mut ac = Reader { b: sections[slices + s], pos: 0 };
-            for (pi, (pw, shift)) in [(width, 128.0), (cw, 0.0), (cw, 0.0)].into_iter().enumerate() {
-                let stride = pw.div_ceil(8) * 8;
-                let blocks = stride / 8 * 2;
-                let mut pred = 0i32;
-                let mut coefs = vec![[0f32; 64]; blocks];
-                for c in coefs.iter_mut() {
-                    if dc.bit() == 1 {
-                        dc.bit();
-                    } else {
-                        dc.pos -= 1;
-                        pred += se(dc.ue());
-                    }
-                    c[0] = (pred << dc_shift) as f32;
-                }
-                let mut n = 0;
-                while n < blocks * 64 {
-                    if ac.bit() == 1 {
-                        n += ac.ue() as usize + 1;
-                    } else {
-                        ac.pos -= 1;
-                        let v = se(ac.ue());
-                        let z = ZIGZAG[n % 64];
-                        coefs[n / 64][z] = ((v * (MATRIX[z] * factor) as i32) >> 4) as f32;
-                        n += 1;
-                    }
-                }
-                dc.align();
-                ac.align();
-                for (i, c) in coefs.iter().enumerate() {
-                    let (bx, by) = ((i % (stride / 8)) * 8, (i / (stride / 8)) * 8);
-                    for y in 0..8 {
-                        for x in 0..8 {
-                            let mut v = 0.0;
-                            for vv in 0..8 {
-                                for u in 0..8 {
-                                    let cu = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-                                    let cv = if vv == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-                                    v += cu * cv * c[vv * 8 + u] * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos() * (((2 * y + 1) as f32 * vv as f32 * std::f32::consts::PI) / 16.0).cos();
-                                }
-                            }
-                            let (px, py) = (bx + x, s * 16 + by + y);
-                            if px < pw && py < height {
-                                planes[pi][py * pw + px] = (v / 4.0 + shift).round().clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let [y, cb, cr] = planes;
-        Planes { width, height, y, cb, cr }
+impl Reader<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.bytes.get(self.pos / 8)?;
+        let v = (byte >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(v as u32)
     }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let mut v = 1u64;
+        for _ in 0..zeros {
+            v = (v << 1) | self.bit()? as u64;
+        }
+        u32::try_from(v - 1).ok()
+    }
+
+    fn align(&mut self) {
+        self.pos = self.pos.div_ceil(8) * 8;
+    }
+}
+
+/// The inverse of `mag_sign`.
+fn signed(m: u32) -> i32 {
+    if m.is_multiple_of(2) { (m / 2) as i32 } else { -(m.div_ceil(2) as i32) }
+}
+
+/// Decode a `width` by `height` VMX frame (progressive, 8-bit, no alpha)
+/// into planes. `None` for a frame that is cut short or not as described;
+/// it never panics on what arrives.
+pub fn decode(bytes: &[u8], width: usize, height: usize) -> Option<Planes> {
+    if width < 2 || !width.is_multiple_of(2) || height == 0 {
+        return None;
+    }
+    let (dc_shift, quality, slices, mut at) = match *bytes.first()? {
+        3 => (*bytes.get(1)? as u32, *bytes.get(3)? as u32, *bytes.get(4)? as usize, 5),
+        1 => (0, *bytes.get(1)? as u32, *bytes.get(2)? as usize, 3),
+        _ => return None,
+    };
+    let expected = height.div_ceil(16);
+    if dc_shift > 3 || quality > 100 || slices != expected % 256 || (bytes[0] == 3 && *bytes.get(2)? != 1) {
+        return None;
+    }
+    let slices = expected;
+    let factor = QUALITY.iter().copied().find(|&f| f >= 100 - quality).unwrap_or(QUALITY[QUALITY.len() - 1]);
+    let mut sections = Vec::with_capacity(slices * 2);
+    for _ in 0..slices * 2 {
+        let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+        sections.push(bytes.get(at + 4..at + 4 + len)?);
+        at += 4 + len;
+    }
+    let cw = width / 2;
+    let (mut y, mut cb, mut cr) = (vec![0u8; width * height], vec![0u8; cw * height], vec![0u8; cw * height]);
+    let mut cos = [[0f32; 8]; 8];
+    for (u, row) in cos.iter_mut().enumerate() {
+        let c = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+        for (x, v) in row.iter_mut().enumerate() {
+            *v = 0.5 * c * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos();
+        }
+    }
+    let ok = y
+        .par_chunks_mut(width * 16)
+        .zip(cb.par_chunks_mut(cw * 16))
+        .zip(cr.par_chunks_mut(cw * 16))
+        .enumerate()
+        .all(|(s, ((y, cb), cr))| {
+            let mut dc = Reader { bytes: sections[s], pos: 0 };
+            let mut ac = Reader { bytes: sections[slices + s], pos: 0 };
+            [(y, width, 128.0), (cb, cw, 0.0), (cr, cw, 0.0)]
+                .into_iter()
+                .all(|(out, w, shift)| decode_plane(&mut dc, &mut ac, out, w, shift, dc_shift, factor, &cos).is_some())
+        });
+    ok.then_some(Planes { width, height, y, cb, cr })
+}
+
+/// One plane's part of a slice into `out` (its rows of the plane).
+#[allow(clippy::too_many_arguments)]
+fn decode_plane(dc: &mut Reader, ac: &mut Reader, out: &mut [u8], width: usize, shift: f32, dc_shift: u32, factor: u32, cos: &[[f32; 8]; 8]) -> Option<()> {
+    let per_row = width.div_ceil(8);
+    let blocks = per_row * 2;
+    let rows = out.len() / width;
+    let mut coefs = vec![[0f32; 64]; blocks];
+    let mut pred = 0i32;
+    for c in coefs.iter_mut() {
+        if dc.bit()? == 1 {
+            // `11`: no change.
+            dc.bit()?;
+        } else {
+            dc.pos -= 1;
+            pred = pred.checked_add(signed(dc.ue()?))?;
+        }
+        c[0] = (pred << dc_shift).clamp(-4096, 4096) as f32;
+    }
+    let mut n = 0usize;
+    while n < blocks * 64 {
+        if ac.bit()? == 1 {
+            n = n.checked_add(ac.ue()? as usize + 1)?;
+        } else {
+            ac.pos -= 1;
+            let v = signed(ac.ue()?);
+            let z = ZIGZAG[n % 64];
+            if z != 0 {
+                let d = (MATRIX[z] * factor) as i32;
+                coefs[n / 64][z] = ((v.saturating_mul(d)) >> 4).clamp(i16::MIN as i32, i16::MAX as i32) as f32;
+            }
+            n += 1;
+        }
+    }
+    if n != blocks * 64 {
+        return None;
+    }
+    dc.align();
+    ac.align();
+    let mut tmp = [0f32; 64];
+    for (i, c) in coefs.iter().enumerate() {
+        let (bx, by) = ((i % per_row) * 8, (i / per_row) * 8);
+        // Columns, then rows: the transpose of the forward transform.
+        for u in 0..8 {
+            for yy in 0..8 {
+                tmp[yy * 8 + u] = (0..8).map(|v| c[v * 8 + u] * cos[v][yy]).sum();
+            }
+        }
+        for yy in 0..8 {
+            let py = by + yy;
+            if py >= rows {
+                break;
+            }
+            let line = &tmp[yy * 8..yy * 8 + 8];
+            for (x, px) in (bx..(bx + 8).min(width)).enumerate() {
+                let v: f32 = line.iter().zip(cos.iter()).map(|(t, c)| t * c[x]).sum();
+                out[py * width + px] = (v + shift).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Planes (BT.709 limited range, 4:2:2) back to BGRA, opaque.
+pub fn bgra_from_planes(p: &Planes) -> Vec<u8> {
+    let (w, cw) = (p.width, p.width / 2);
+    let mut out = vec![0u8; w * p.height * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(row, o)| {
+        for x in 0..w {
+            let yv = (p.y[row * w + x] as i32 - 16) * 298;
+            let u = p.cb[row * cw + x / 2] as i32 - 128;
+            let v = p.cr[row * cw + x / 2] as i32 - 128;
+            // 8.8 fixed point, BT.709 studio swing.
+            let r = (yv + 459 * v + 128) >> 8;
+            let g = (yv - 55 * u - 136 * v + 128) >> 8;
+            let b = (yv + 541 * u + 128) >> 8;
+            let px = &mut o[x * 4..x * 4 + 4];
+            px.copy_from_slice(&[b.clamp(0, 255) as u8, g.clamp(0, 255) as u8, r.clamp(0, 255) as u8, 255]);
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     fn gradient(w: usize, h: usize) -> Vec<u8> {
         (0..h).flat_map(|y| (0..w).flat_map(move |x| [(x * 255 / w) as u8, (y * 255 / h) as u8, ((x + y) % 256) as u8, 255])).collect()
@@ -472,7 +546,7 @@ pub mod tests {
             let frame = enc.encode(&planes);
             assert_eq!(frame.bytes[0], 3, "small pictures use the extended header (DC shift 3)");
             assert_eq!(frame.bytes[4] as usize, h.div_ceil(16), "slices");
-            let back = decode(&frame.bytes, w, h);
+            let back = decode(&frame.bytes, w, h).expect("decodes");
             assert!(psnr(&planes.y, &back.y) > 38.0, "luma {w}x{h}: {}", psnr(&planes.y, &back.y));
             assert!(psnr(&planes.cb, &back.cb) > 38.0, "chroma {w}x{h}");
             // The preview: the header and every DC stream, nothing else.
@@ -499,5 +573,44 @@ pub mod tests {
         // A smooth gradient is cheap: quality climbs to the top.
         assert!(enc.quality > start);
         assert!(enc.quality <= MAX_QUALITY);
+    }
+
+    #[test]
+    fn a_picture_comes_back_as_bgra() {
+        let (w, h) = (96, 48);
+        let src = gradient(w, h);
+        let mut enc = Encoder::new(w, h);
+        let back = bgra_from_planes(&decode(&enc.encode(&planes_from_bgra(&src, w, h)).bytes, w, h).unwrap());
+        assert_eq!(back.len(), src.len());
+        assert!(psnr(&src, &back) > 30.0, "{}", psnr(&src, &back));
+        assert_eq!(back[3], 255, "opaque");
+        let white = bgra_from_planes(&planes_from_bgra(&[255; 8], 2, 1));
+        assert!(white.iter().all(|&c| c >= 253), "{white:?}");
+    }
+
+    #[test]
+    fn broken_frames_are_refused_without_panicking() {
+        let (w, h) = (64, 32);
+        let frame = Encoder::new(w, h).encode(&planes_from_bgra(&gradient(w, h), w, h)).bytes;
+        // Cut short anywhere.
+        for len in [0, 1, 3, 5, 9, frame.len() / 2, frame.len() - 1] {
+            assert!(decode(&frame[..len], w, h).is_none(), "cut at {len}");
+        }
+        // The wrong size for its slices, or an odd width.
+        assert!(decode(&frame, w, h * 4).is_none());
+        assert!(decode(&frame, w + 1, h).is_none());
+        // Flipped bits and random bytes: refused or decoded, never a panic.
+        let mut seed = 99u32;
+        for i in 0..400 {
+            let mut broken = frame.clone();
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let at = 5 + seed as usize % (broken.len() - 5);
+            broken[at] ^= 1 << (i % 8);
+            let _ = decode(&broken, w, h);
+            let noise: Vec<u8> = (0..200).map(|k| (seed.wrapping_mul(k + 1) >> 7) as u8).collect();
+            let _ = decode(&noise, w, h);
+        }
     }
 }
