@@ -342,7 +342,7 @@ mute, kept in step with the picture.
 
 A picture with transparency (PNG, WebP, GIF) is sent with it, around it
 too: the bars are clear rather than black, and a remote's intensity fades
-it out. Syphon, Spout and NDI carry it as BGRA, OMT as VMX's alpha plane.
+it out. Syphon and Spout carry it as BGRA, OMT as VMX's alpha plane.
 Video is always opaque.
 
 Each output is listed under the playlist's name, typed in the Sharing
@@ -415,8 +415,8 @@ crates are young. The workarounds are listed under
   between processes needs Windows and a GPU.
 - Syphon has been checked against the protocol and a framework-free
   client, not yet by eye in OBS, Resolume or MadMapper.
-- OMT sends 8-bit video without alpha, and does not act on a receiver's
-  tally or quality requests.
+- OMT sends 8-bit video, and does not act on a receiver's tally or
+  quality requests.
 
 ## Development
 
