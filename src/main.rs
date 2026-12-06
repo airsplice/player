@@ -68,7 +68,7 @@ fn main() {
                     titlebar: Some(TitlebarOptions {
                         title: Some(TITLE.into()),
                         // macOS draws the traffic lights over our own title bar,
-                        // like Zed. Elsewhere the system title bar is kept.
+                        // Elsewhere the system title bar is kept.
                         appears_transparent: cfg!(target_os = "macos"),
                         traffic_light_position: Some(point(px(12.), px(11.))),
                     }),

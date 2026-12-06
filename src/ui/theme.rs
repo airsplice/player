@@ -1,4 +1,4 @@
-//! Zed's default "One Dark" palette.
+//! The dark palette the Airsplice apps share.
 
 use gpui::{Hsla, rgb, rgba};
 

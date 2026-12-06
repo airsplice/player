@@ -82,11 +82,11 @@ mod tests {
 
     #[test]
     fn the_sender_list_is_sorted_slots_ended_by_an_empty_one() {
-        let names: BTreeSet<String> = ["Resolume", "Airsplice Player", "OBS"].map(String::from).into();
+        let names: BTreeSet<String> = ["Visuals", "Airsplice Player", "Mixer"].map(String::from).into();
         let bytes = list_bytes(&names, 4);
         assert_eq!(bytes.len(), 4 * 256);
         assert_eq!(&bytes[..16], b"Airsplice Player");
-        assert_eq!(&bytes[256..259], b"OBS");
+        assert_eq!(&bytes[256..261], b"Mixer");
         assert_eq!(bytes[3 * 256], 0, "an empty slot ends it");
         assert_eq!(list_names(&bytes), names);
         // A full list has no empty slot; reading stops at the end.

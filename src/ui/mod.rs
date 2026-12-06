@@ -1,4 +1,4 @@
-//! The Zed-style user interface.
+//! The user interface.
 
 pub mod app;
 pub mod folders;

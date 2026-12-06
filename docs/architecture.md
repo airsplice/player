@@ -1,8 +1,8 @@
 # Architecture
 
 airsplice-player is one Rust crate (the app and its library) and two
-standalone crates, built as one Cargo workspace. The UI is GPUI, Zed's UI
-framework; decoding is pure Rust where a production-quality decoder exists,
+standalone crates, built as one Cargo workspace. The UI is GPUI, a
+GPU-rendered UI framework; decoding is pure Rust where a production-quality decoder exists,
 and the OS or a bundled C library where it does not.
 
 ## Layers

@@ -40,7 +40,7 @@ pub(super) fn icon_button(
         .child(icon(glyph, px(14.), if toggled { Theme::accent() } else { Theme::text_muted() }))
 }
 
-/// A Zed-styled horizontal slider. Its track bounds are recorded during
+/// A horizontal slider. Its track bounds are recorded during
 /// layout so mouse positions can be mapped to a fraction.
 pub(super) fn slider(
     id: &'static str,

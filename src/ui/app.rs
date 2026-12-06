@@ -1,4 +1,4 @@
-//! The main window: a Zed-style workspace with a playlist dock, a "buffer"
+//! The main window: a workspace with a playlist dock, a "buffer"
 //! area for the video or now-playing view, an info dock, a status bar, and a
 //! command palette and file finder.
 //!

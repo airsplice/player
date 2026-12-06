@@ -1,8 +1,8 @@
 # airsplice-player
 
 A video and music player for macOS, Linux and the Raspberry Pi 5, written in
-Rust. The interface uses [GPUI](https://crates.io/crates/gpui), the
-GPU-rendered toolkit behind the Zed editor, with Zed's One Dark look.
+Rust. The interface uses [GPUI](https://crates.io/crates/gpui), a
+GPU-rendered Rust toolkit, with a dark look.
 Decoding is done by Rust libraries and the operating system's hardware
 decoders, with no FFmpeg, GStreamer or libVLC underneath.
 
@@ -237,6 +237,7 @@ Dissolve with its length, or Use setting), or in the file.
 ```yaml
 version: 1
 player:
+  version: 1
   playlist:
     dissolve: 1        # seconds, for entries without their own
     entries:
@@ -250,8 +251,17 @@ player:
 Relative paths are from the file's folder. Entries whose files are missing
 are skipped (the status bar says how many), and saving leaves them out.
 Saving rewrites the file without its comments but keeps what other
-Airsplice tools wrote in it. The format is described in
-[`crates/file`](crates/file/README.md).
+Airsplice tools wrote in it.
+
+**One file for the whole show.** Every Airsplice tool reads and writes
+`.airsplice` files: this playlist under `player`, the graphics project
+under `graphics`, the lighting show under `lighting` and the monitors
+under `display`. Each tool opens its own section and keeps the others
+(and any key it does not know) when it saves, so one file carries the
+whole show and can be opened in every tool. The file and each section
+have a `version`; a section from a newer version is refused rather than
+misread, and a file without a playlist in it is not opened. The format is
+described in [`crates/file`](crates/file/README.md).
 
 ### Remote control
 
@@ -336,7 +346,7 @@ Settings > Outputs > Sharing sends what is on screen to other apps:
 
 | Output | Reaches | Carries |
 |---|---|---|
-| Syphon (macOS) | apps on this Mac, such as OBS, Resolume and MadMapper | picture |
+| Syphon (macOS) | apps on this Mac | picture |
 | Spout (Windows) | apps on this PC | picture |
 | OMT | receivers on the network ([Open Media Transport](https://openmediatransport.org)), listed as `HOSTNAME (Airsplice Player)` | picture and sound |
 
@@ -421,7 +431,7 @@ crates are young. The workarounds are listed under
 - Spout has been type-checked for Windows but not run: sharing a texture
   between processes needs Windows and a GPU.
 - Syphon has been checked against the protocol and a framework-free
-  client, not yet by eye in OBS, Resolume or MadMapper.
+  client, not yet by eye in other apps.
 - OMT sends 8-bit video, and does not act on a receiver's tally or
   quality requests.
 

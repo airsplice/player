@@ -1,8 +1,11 @@
 # airsplice-file
 
-Reads and writes `.airsplice` files: YAML documents that Airsplice tools
-share. airsplice-player saves its playlists in them, and
-airsplice-lighting its shows.
+Reads and writes `.airsplice` files: the YAML documents the Airsplice
+tools share. One file holds a whole show, each tool's part under its own
+key: the player's playlist under `player`, the graphics project under
+`graphics`, the lighting show under `lighting` and the monitors under
+`display`. The same file can be opened in every tool: each opens its own
+section, and keeps the others when it saves.
 
 ```yaml
 version: 1
@@ -17,6 +20,25 @@ player:
       dissolve: 2.5
     - path: /media/talk.mp4
       dissolve: 0
+graphics:
+  version: 1
+  width: 1920
+  height: 1080
+lighting:
+  version: 1
+  output:
+    protocol: artnet
+  cues:
+  - number: 1
+    label: Preset
+    fade: 3
+display:
+  version: 1
+  outputs_on: true
+  monitors:
+  - display: Display 2
+    id: 37D8832A-2D66-02CA-B9F7-8F30A301B230
+    source: syphon:Airsplice Graphics
 ```
 
 `name` is what a player with the playlist open shares its outputs as
@@ -40,12 +62,19 @@ sections had versions, is version 1. `take_section_version` and
 
 ## Sections
 
-Each tool keeps its data under one top-level key named after the tool:
-`player` for airsplice-player. A file can hold several. A tool that
-rewrites a file keeps every key it does not know, at the top level and
-inside sections and entries, so tools can add their own data without
-breaking each other. To add data to another tool's section or entries,
-use a key named after your tool.
+Each tool keeps its data under one top-level key named after the tool. A
+file can hold any of them. A tool opening a file without its own section
+says so and does not open it. A tool that rewrites a file keeps every key
+it does not know, at the top level and inside sections and entries, so
+tools can add their own data without breaking each other. To add data to
+another tool's section or entries, use a key named after your tool.
+
+| Section | Tool | Version | Described in |
+|---|---|---|---|
+| `player` | airsplice-player | 1 | below |
+| `graphics` | airsplice-graphics | 1 | its `docs/file-format.md` |
+| `lighting` | airsplice-lighting | 1 | its `docs/file-format.md` |
+| `display` | airsplice-display | 1 | its `docs/file-format.md` |
 
 ## `player`
 
@@ -73,12 +102,6 @@ setting applies. Seconds are numbers, 0 or more.
 
 Paths are relative to the file's folder, or absolute. Relative paths use
 `/` on every system.
-
-## `lighting`
-
-airsplice-lighting's show, with its own `version` (1): `output` (where DMX, OSC and MSC go), `patch`
-(the fixtures, by channel) and `cues` (in order, each holding only the
-levels it changes). Its own README describes the keys.
 
 ## Use
 

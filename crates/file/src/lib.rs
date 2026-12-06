@@ -1,7 +1,9 @@
 //! `.airsplice` files: the YAML documents Airsplice tools share.
 //!
-//! A file names its format version and holds one section per tool, the
-//! player's under `player`. Each section names its own version too:
+//! A file names its format version and holds a whole show, one section per
+//! tool: the player's under `player`, and `graphics`, `lighting` and
+//! `display` for the other Airsplice tools (README.md has the whole
+//! example). Each section names its own version too:
 //!
 //! ```yaml
 //! version: 1
@@ -45,7 +47,7 @@ pub const PLAYER_VERSION: u64 = 1;
 /// `newest`, before anything else in the section is read. A section
 /// without one is version 1. Every tool's section is read this way.
 pub fn take_section_version(section: &str, map: &mut Mapping, newest: u64) -> Result<u64, Error> {
-    let version = match map.remove(VERSION_KEY) {
+    let version = match map.shift_remove(VERSION_KEY) {
         None => 1,
         Some(Value::Number(n)) => n.as_u64().filter(|v| *v >= 1).ok_or_else(|| invalid(format!("{section}.version: a whole number from 1")))?,
         Some(_) => return Err(invalid(format!("{section}.version: a whole number from 1"))),
@@ -221,7 +223,7 @@ impl Document {
         let Value::Mapping(mut top) = serde_norway::from_str::<Value>(text)? else { return Err(Error::NotAirsplice) };
         // The version first: a newer file is reported as newer, not as
         // whatever its new shape fails on.
-        let version = match top.remove(VERSION_KEY) {
+        let version = match top.shift_remove(VERSION_KEY) {
             Some(Value::Number(n)) => n.as_u64().filter(|v| *v >= 1).ok_or_else(|| invalid("version: a whole number from 1"))?,
             Some(_) => return Err(invalid("version: a whole number from 1")),
             None => return Err(Error::NotAirsplice),
@@ -229,7 +231,7 @@ impl Document {
         if version > VERSION {
             return Err(Error::Newer(version));
         }
-        let player = top.remove(PLAYER_KEY).map(parse_player).transpose()?;
+        let player = top.shift_remove(PLAYER_KEY).map(parse_player).transpose()?;
         Ok(Self { player, other: top })
     }
 
@@ -263,19 +265,19 @@ fn parse_player(value: Value) -> Result<Player, Error> {
         _ => return Err(invalid("player: expected a mapping")),
     };
     take_section_version(PLAYER_KEY, &mut map, PLAYER_VERSION)?;
-    let playlist = map.remove(PLAYLIST_KEY).map(parse_playlist).transpose()?;
+    let playlist = map.shift_remove(PLAYLIST_KEY).map(parse_playlist).transpose()?;
     Ok(Player { playlist, other: map })
 }
 
 fn parse_playlist(value: Value) -> Result<Playlist, Error> {
     let Value::Mapping(mut map) = value else { return Err(invalid("player.playlist: expected a mapping with entries")) };
-    let name = match map.remove("name") {
+    let name = match map.shift_remove("name") {
         None | Some(Value::Null) => None,
         Some(Value::String(n)) => Some(n.trim().to_string()).filter(|n| !n.is_empty()),
         Some(_) => return Err(invalid("player.playlist: name is text")),
     };
-    let dissolve = map.remove("dissolve").map(|v| seconds(v, "player.playlist")).transpose()?;
-    let entries = match map.remove("entries") {
+    let dissolve = map.shift_remove("dissolve").map(|v| seconds(v, "player.playlist")).transpose()?;
+    let entries = match map.shift_remove("entries") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Sequence(items)) => {
             items.into_iter().enumerate().map(|(i, v)| parse_entry(v, &format!("player.playlist entry {}", i + 1))).collect::<Result<_, _>>()?
@@ -289,11 +291,11 @@ fn parse_entry(value: Value, at: &str) -> Result<Entry, Error> {
     match value {
         Value::String(path) if !path.is_empty() => Ok(Entry::new(path)),
         Value::Mapping(mut map) => {
-            let path = match map.remove("path") {
+            let path = match map.shift_remove("path") {
                 Some(Value::String(p)) if !p.is_empty() => PathBuf::from(p),
                 _ => return Err(invalid(format!("{at}: no path"))),
             };
-            let dissolve = map.remove("dissolve").map(|v| seconds(v, at)).transpose()?;
+            let dissolve = map.shift_remove("dissolve").map(|v| seconds(v, at)).transpose()?;
             Ok(Entry { path, dissolve, other: map })
         }
         _ => Err(invalid(format!("{at}: expected a path, or a mapping with a path"))),
@@ -376,6 +378,18 @@ player:
     - path: /media/talk.mp4
       dissolve: 0
 ";
+
+    #[test]
+    fn the_whole_show_in_the_readme_reads_and_writes_back_as_it_was() {
+        let readme = include_str!("../README.md");
+        let start = readme.find("```yaml\n").unwrap() + 8;
+        let text = &readme[start..start + readme[start..].find("```").unwrap()];
+        let doc = Document::from_yaml(text).unwrap();
+        assert_eq!(doc.player.as_ref().and_then(|p| p.playlist.as_ref()).map(|p| p.entries.len()), Some(3));
+        let others: Vec<&str> = doc.other.keys().filter_map(|k| k.as_str()).collect();
+        assert_eq!(others, ["graphics", "lighting", "display"], "every tool's section");
+        assert_eq!(doc.to_yaml().unwrap(), text, "kept exactly, by a tool that reads only its own");
+    }
 
     #[test]
     fn reads_entries_and_their_dissolves() {

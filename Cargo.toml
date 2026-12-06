@@ -2,7 +2,7 @@
 name = "airsplice-player"
 version = "0.6.0"
 edition = "2024"
-description = "A cross-platform media player with a Zed-style UI, built on GPUI and pure-Rust decoders"
+description = "A cross-platform media player built on GPUI and pure-Rust decoders"
 license = "Apache-2.0"
 
 [workspace]
@@ -12,7 +12,7 @@ members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crat
 default-members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crates/syphon"]
 
 [dependencies]
-# UI: Zed's own GPU-accelerated UI framework.
+# UI: GPUI, a GPU-accelerated UI framework.
 gpui = "0.2.2"
 # Demuxing (MP4, MKV/WebM, OGG, WAV, AIFF, CAF) and audio decoding (MP3, AAC,
 # FLAC, Vorbis, ALAC, PCM, ADPCM), all pure Rust.
