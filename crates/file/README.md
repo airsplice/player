@@ -1,6 +1,6 @@
 # airsplice-file
 
-Reads and writes `.airsplice` files: YAML documents that AirSplice tools
+Reads and writes `.airsplice` files: YAML documents that Airsplice tools
 share. airsplice-player saves its playlists in them, and
 airsplice-lighting its shows.
 

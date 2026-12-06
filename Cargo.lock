@@ -121,6 +121,7 @@ dependencies = [
  "v4l2r",
  "wgpu",
  "windows-sys 0.61.2",
+ "winresource",
 ]
 
 [[package]]
@@ -8589,6 +8590,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml 1.2.1+spec-1.1.0",
+ "version_check",
+]
+
+[[package]]
 name = "winsafe"
 version = "0.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8728,6 +8739,7 @@ version = "0.0.0"
 dependencies = [
  "airsplice-player",
  "coremidi",
+ "resvg",
  "serde_json",
 ]
 

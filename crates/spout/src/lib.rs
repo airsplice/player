@@ -82,10 +82,10 @@ mod tests {
 
     #[test]
     fn the_sender_list_is_sorted_slots_ended_by_an_empty_one() {
-        let names: BTreeSet<String> = ["Resolume", "AirSplice Player", "OBS"].map(String::from).into();
+        let names: BTreeSet<String> = ["Resolume", "Airsplice Player", "OBS"].map(String::from).into();
         let bytes = list_bytes(&names, 4);
         assert_eq!(bytes.len(), 4 * 256);
-        assert_eq!(&bytes[..16], b"AirSplice Player");
+        assert_eq!(&bytes[..16], b"Airsplice Player");
         assert_eq!(&bytes[256..259], b"OBS");
         assert_eq!(bytes[3 * 256], 0, "an empty slot ends it");
         assert_eq!(list_names(&bytes), names);
@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn the_info_block_is_as_receivers_read_it() {
-        let b = info_bytes(0x1234, 1920, 1080, r"C:\Program Files\AirSplice\airsplice-player.exe");
+        let b = info_bytes(0x1234, 1920, 1080, r"C:\Program Files\Airsplice\airsplice-player.exe");
         assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), 0x1234);
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 1920);
         assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 87, "BGRA");
@@ -106,8 +106,8 @@ mod tests {
 
     #[test]
     fn a_name_in_use_gets_a_number() {
-        assert_eq!(free_name("AirSplice Player", |_| false), "AirSplice Player");
-        let taken = ["AirSplice Player", "AirSplice Player_1"];
-        assert_eq!(free_name("AirSplice Player", |n| taken.contains(&n)), "AirSplice Player_2");
+        assert_eq!(free_name("Airsplice Player", |_| false), "Airsplice Player");
+        let taken = ["Airsplice Player", "Airsplice Player_1"];
+        assert_eq!(free_name("Airsplice Player", |n| taken.contains(&n)), "Airsplice Player_2");
     }
 }

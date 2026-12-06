@@ -167,6 +167,13 @@ cargo xtask pi   # the app, in target/pi/airsplice-player
 scp target/pi/airsplice-player pi@raspberrypi:
 ```
 
+To have it in the desktop's menu with its icon, copy the package instead,
+which installs into `~/.local`:
+
+```sh
+scp -r target/pi/package/* pi@raspberrypi:.local/
+```
+
 `cargo xtask pi-tests` packs the test suite and its fixtures into
 `target/pi/airsplice-player-tests.tar.gz`, and prints how to unpack and run
 it on the Pi. The tests find their fixtures by absolute path, so it must be
@@ -243,7 +250,7 @@ player:
 Relative paths are from the file's folder. Entries whose files are missing
 are skipped (the status bar says how many), and saving leaves them out.
 Saving rewrites the file without its comments but keeps what other
-AirSplice tools wrote in it. The format is described in
+Airsplice tools wrote in it. The format is described in
 [`crates/file`](crates/file/README.md).
 
 ### Remote control
@@ -331,7 +338,7 @@ Settings > Outputs > Sharing sends what is on screen to other apps:
 |---|---|---|
 | Syphon (macOS) | apps on this Mac, such as OBS, Resolume and MadMapper | picture |
 | Spout (Windows) | apps on this PC | picture |
-| OMT | receivers on the network ([Open Media Transport](https://openmediatransport.org)), listed as `HOSTNAME (AirSplice Player)` | picture and sound |
+| OMT | receivers on the network ([Open Media Transport](https://openmediatransport.org)), listed as `HOSTNAME (Airsplice Player)` | picture and sound |
 
 The picture is composed at the size chosen there (1280×720, 1920×1080 or
 3840×2160): the playlist entry fitted inside it, black around a picture of
@@ -346,7 +353,7 @@ it out. Syphon and Spout carry it as BGRA, OMT as VMX's alpha plane.
 Video is always opaque.
 
 Each output is listed under the playlist's name, typed in the Sharing
-section and saved in the playlist file, or "AirSplice Player" when it has
+section and saved in the playlist file, or "Airsplice Player" when it has
 none. When several players on one computer share under the same name, the
 later ones are numbered ("Stage Left 2") so receivers can tell them apart;
 the Sharing section says which name this one uses.

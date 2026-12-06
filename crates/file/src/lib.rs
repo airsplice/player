@@ -1,4 +1,4 @@
-//! `.airsplice` files: the YAML documents AirSplice tools share.
+//! `.airsplice` files: the YAML documents Airsplice tools share.
 //!
 //! A file names its format version and holds one section per tool, the
 //! player's under `player`. Each section names its own version too:

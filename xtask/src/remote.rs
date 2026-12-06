@@ -241,7 +241,7 @@ fn sacn_packet(universe: u16, sequence: u8, slots: &[u8; 512]) -> Vec<u8> {
     p.extend([0, 0]);
     p.extend(2u32.to_be_bytes());
     let mut name = [0u8; 64];
-    name[..21].copy_from_slice(b"AirSplice test sender");
+    name[..21].copy_from_slice(b"Airsplice test sender");
     p.extend(name);
     p.push(100); // priority
     p.extend([0, 0]); // synchronization address: none
@@ -351,10 +351,10 @@ struct Midi {
 #[cfg(target_os = "macos")]
 impl Midi {
     fn new() -> Result<Self> {
-        let client = coremidi::Client::new("AirSplice test sender").map_err(|s| format!("CoreMIDI error {s}"))?;
-        let source = client.virtual_source("AirSplice test sender").map_err(|s| format!("CoreMIDI error {s}"))?;
+        let client = coremidi::Client::new("Airsplice test sender").map_err(|s| format!("CoreMIDI error {s}"))?;
+        let source = client.virtual_source("Airsplice test sender").map_err(|s| format!("CoreMIDI error {s}"))?;
         // The player looks for new MIDI inputs every second.
-        println!("MIDI input \"AirSplice test sender\" is up; giving the player 2.5 s to find it");
+        println!("MIDI input \"Airsplice test sender\" is up; giving the player 2.5 s to find it");
         std::thread::sleep(Duration::from_millis(2500));
         Ok(Self { _client: client, source })
     }

@@ -16,7 +16,7 @@ and the OS or a bundled C library where it does not.
 | syphon | `crates/syphon/` | Syphon (macOS): a server, a client and the directory of servers, on CoreFoundation and IOSurface alone. Shared with airsplice-display. |
 | spout | `crates/spout/` | Spout (Windows): a sender and a receiver, on Direct3D 11 and Win32 alone. Shared with airsplice-display. |
 | ui | `src/ui/` | The window: views, models, key bindings, the session file, OS media controls, output windows. |
-| file | `crates/file/` | `.airsplice` files, the YAML documents AirSplice tools share. |
+| file | `crates/file/` | `.airsplice` files, the YAML documents Airsplice tools share. |
 | vp8 | `crates/vp8/` | A pure-Rust VP8 decoder, bit-exact with libvpx. |
 | vendor | `vendor/` | Patched copies of upstream crates, wired in with `[patch.crates-io]`; each has a `PATCHED.md` saying what changed and why. |
 | xtask | `xtask/` | `cargo xtask`: the Docker builds and tests for Linux and the Raspberry Pi, and a tool that sends remote control to a running player. |
@@ -34,7 +34,7 @@ and the OS or a bundled C library where it does not.
   never on `ui`. The UI hands it pictures as `output::Pixels`.
 - `crates/file`, `crates/vp8`, `crates/omt`, `crates/syphon` and
   `crates/spout` stand alone: they depend on nothing in this repository,
-  so other AirSplice tools can use them.
+  so other Airsplice tools can use them.
 - `xtask` is not a default workspace member; plain `cargo test` does not
   build it. Its tests that read remote packets back use the player's own
   parsers from `airsplice_player::remote`.
@@ -181,7 +181,7 @@ shared helpers in `tests/mod.rs`.
 | `src/media/mp4_timing.rs` | MP4 composition offsets and edit lists |
 | `src/media/picture.rs` | stills and animations: outlines, frame timing, decoding |
 | `src/media/upscale/` | MetalFX, and the FSR 1 compute shaders (`fsr1.wgsl`) |
-| `crates/file/` | `.airsplice` files, shared with other AirSplice tools |
+| `crates/file/` | `.airsplice` files, shared with other Airsplice tools |
 | `crates/vp8/` | the VP8 decoder |
 | `vendor/` | patched upstream crates, each with a `PATCHED.md` |
 | `xtask/` | `cargo xtask`: the Docker builds for Linux and the Pi, and remote control for testing |

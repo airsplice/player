@@ -6,6 +6,7 @@
 //! is native ARM64, so the Pi builds are not emulated. Build output is kept
 //! in Docker volumes between runs.
 
+mod package;
 mod remote;
 
 use std::fs;
@@ -15,9 +16,16 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 usage: cargo xtask <task>
 
+  icons                   draw assets/icon.png and assets/icon.ico from
+                          assets/icon.svg
+  bundle                  a release packaged for this OS in target/bundle:
+                          Airsplice Player.app on macOS, a bin and share
+                          tree on Linux
   linux                   clippy and the test suite on Linux, with a
                           PulseAudio null sink as the audio device
-  pi                      the Raspberry Pi app: target/pi/airsplice-player
+  pi                      the Raspberry Pi app: target/pi/airsplice-player,
+                          and in target/pi/package with its desktop entry
+                          and icons
   pi-tests [--dir PATH]   the test suite and its fixtures for the Pi:
                           target/pi/airsplice-player-tests.tar.gz. The tests
                           find fixtures by paths compiled into them, so the
@@ -28,6 +36,17 @@ usage: cargo xtask <task>
 
 Nothing is sent to the Pi; copy the result over yourself, e.g. with scp.";
 
+/// How the packages name the app.
+const APP: package::App = package::App {
+    binary: "airsplice-player",
+    title: "Airsplice Player",
+    id: "com.airsplice.player",
+    network: "Shares video over OMT and takes remote control over OSC and DMX.",
+    bonjour: &["_omt._tcp"],
+    categories: "AudioVideo;Video;Player;",
+    opens_files: true,
+};
+
 const IMAGE: &str = "airsplice-player-linux";
 const REGISTRY: &str = "airsplice-player-linux-cargo:/usr/local/cargo/registry";
 
@@ -37,6 +56,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
+        ["icons"] => package::icons(&root()),
+        ["bundle"] => package::bundle(&root(), &APP),
         ["linux"] => linux(),
         ["pi"] => pi(),
         ["pi-tests"] => pi_tests("/home/pi/airsplice-player"),
@@ -108,8 +129,13 @@ fn pi() -> Result {
     let c = pi_container("/home/pi/airsplice-player")?;
     c.exec(&["cargo", "build", "--locked", "--release"])?;
     c.exec(&["cp", "/target/release/airsplice-player", "/out/airsplice-player"])?;
+    let root = root();
+    let package = root.join("target/pi/package");
+    package::linux(&root, &APP, &root.join("target/pi/airsplice-player"), &package)?;
     println!("built target/pi/airsplice-player. Copy it over, e.g.:");
     println!("  scp target/pi/airsplice-player pi@raspberrypi:");
+    println!("or with its launcher entry and icons, to install into ~/.local:");
+    println!("  scp -r target/pi/package/* pi@raspberrypi:.local/");
     Ok(())
 }
 

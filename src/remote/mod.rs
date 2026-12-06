@@ -537,7 +537,7 @@ mod tests {
             .unwrap();
         let found = loop {
             match next(&rx) {
-                Event::MidiInputs(names) if names.iter().any(|n| n.contains("AirSplice test desk")) => break true,
+                Event::MidiInputs(names) if names.iter().any(|n| n.contains("Airsplice test desk")) => break true,
                 Event::MidiInputs(_) => {}
                 e => break { eprintln!("{e:?}"); false },
             }
@@ -558,7 +558,7 @@ mod tests {
             return;
         }
         let client = coremidi::Client::new("airsplice-test").unwrap();
-        let desk = client.virtual_source("AirSplice test desk").unwrap();
+        let desk = client.virtual_source("Airsplice test desk").unwrap();
         // The player looks for new inputs every second.
         std::thread::sleep(Duration::from_millis(2500));
         let send = |m: &[u8]| desk.received(&coremidi::PacketBuffer::new(0, m)).unwrap();

@@ -109,6 +109,10 @@ windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_Media_Audio"
 # Spout output (crates/spout).
 airsplice-spout = { path = "crates/spout" }
 
+# The Windows exe's icon and title: see build.rs.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Compile GPUI's Metal shaders at launch so building needs no separate Metal
 # Toolchain download (Xcode 26 no longer bundles it).

@@ -664,8 +664,8 @@ impl MediaPlayer {
 
     fn update_title(&self, window: &mut Window) {
         match &self.shown.player {
-            Some(p) => window.set_window_title(&format!("{} - airsplice-player", p.info.title)),
-            None => window.set_window_title("airsplice-player"),
+            Some(p) => window.set_window_title(&format!("{} - Airsplice Player", p.info.title)),
+            None => window.set_window_title("Airsplice Player"),
         }
     }
 

@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn names_are_taken_from_the_service_name() {
-        assert_eq!(instance("MAC (AirSplice Player)._omt._tcp.local."), "MAC (AirSplice Player)");
+        assert_eq!(instance("MAC (Airsplice Player)._omt._tcp.local."), "MAC (Airsplice Player)");
         assert_eq!(instance("MAC (v1\\.2)._omt._tcp.local."), "MAC (v1.2)");
     }
 }

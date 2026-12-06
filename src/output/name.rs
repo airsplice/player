@@ -1,5 +1,5 @@
 //! The name this player shares under: its playlist's name, else
-//! "AirSplice Player", numbered ("Stage Left 2") when another player on this
+//! "Airsplice Player", numbered ("Stage Left 2") when another player on this
 //! computer already shares under it (Syphon, Spout, OMT and NDI all need
 //! names that differ, or receivers merge or mix up the players).
 //!
@@ -58,12 +58,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let first = claim(&dir, NAME);
         let second = claim(&dir, NAME);
-        assert_eq!((first.name.as_str(), second.name.as_str()), ("AirSplice Player", "AirSplice Player 2"));
+        assert_eq!((first.name.as_str(), second.name.as_str()), ("Airsplice Player", "Airsplice Player 2"));
         let left = claim(&dir, "Stage Left");
         let left_too = claim(&dir, "Stage Left");
         assert_eq!((left.name.as_str(), left_too.name.as_str()), ("Stage Left", "Stage Left 2"), "each name is numbered on its own");
         drop(first);
-        assert_eq!(claim(&dir, NAME).name, "AirSplice Player", "free again once that player has gone");
+        assert_eq!(claim(&dir, NAME).name, "Airsplice Player", "free again once that player has gone");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

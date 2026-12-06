@@ -13,7 +13,7 @@ use super::msc::Assembler;
 pub type Handler = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// The name the player shows other MIDI software.
-const CLIENT_NAME: &str = "AirSplice Player";
+const CLIENT_NAME: &str = "Airsplice Player";
 
 /// Listening on every MIDI input.
 pub struct Inputs(imp::Inputs);

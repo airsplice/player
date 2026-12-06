@@ -105,7 +105,7 @@ impl MediaPlayer {
             .flex_col()
             .gap(px(6.))
             .w(px(340.))
-            .child(div().text_2xl().text_color(Theme::text()).mb(px(2.)).child("airsplice-player"))
+            .child(div().text_2xl().text_color(Theme::text()).mb(px(2.)).child("Airsplice Player"))
             .child(div().text_sm().text_color(Theme::text_placeholder()).mb(px(16.)).child("Drop audio, video or image files anywhere in the window."))
             .child(row("Open Files", format!("{cmd}O")))
             .child(row("Command Palette", format!("{shift}{cmd}P")))

@@ -48,8 +48,8 @@ mod tests {
 
     #[test]
     fn source_names_are_as_receivers_expect() {
-        let n = source_name("AirSplice Player");
-        assert!(n.ends_with(" (AirSplice Player)") && n.len() <= 63);
-        assert_eq!(n, n.to_uppercase().replace("(AIRSPLICE PLAYER)", "(AirSplice Player)"));
+        let n = source_name("Airsplice Player");
+        assert!(n.ends_with(" (Airsplice Player)") && n.len() <= 63);
+        assert_eq!(n, n.to_uppercase().replace("(AIRSPLICE PLAYER)", "(Airsplice Player)"));
     }
 }

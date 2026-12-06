@@ -31,7 +31,7 @@ impl MediaPlayer {
                     .gap(px(6.))
                     .text_sm()
                     .min_w_0()
-                    .child(div().text_color(Theme::text()).font_weight(FontWeight::MEDIUM).child("airsplice-player"))
+                    .child(div().text_color(Theme::text()).font_weight(FontWeight::MEDIUM).child("Airsplice Player"))
                     .when_some(title, |el, title| {
                         el.child(icon(Icon::ChevronRight, px(12.), Theme::text_placeholder()))
                             .child(div().text_color(Theme::text_muted()).overflow_hidden().whitespace_nowrap().child(title))

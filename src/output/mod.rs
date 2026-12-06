@@ -117,7 +117,7 @@ impl Kind {
 
 /// The name outputs are listed under in other apps (with a number when
 /// several players share; see `name`).
-pub const NAME: &str = "AirSplice Player";
+pub const NAME: &str = "Airsplice Player";
 
 /// Start the `kind` output. The error says why it could not start, for
 /// the settings to show.

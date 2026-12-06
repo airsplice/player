@@ -10,10 +10,28 @@ cargo clippy --all-targets  # lints
 cargo xtask linux           # clippy and tests on Linux, in Docker
 cargo xtask pi-tests        # test bundle for a Raspberry Pi
 cargo xtask remote          # send OSC, DMX or MSC to a running player
+cargo xtask bundle          # a release packaged for this OS
+cargo xtask icons           # redraw the icons from assets/icon.svg
 ```
 
 `cargo xtask pi` builds the Raspberry Pi app in Docker. Nothing is sent to
 the Pi; copy the result over yourself.
+
+## Icons and packages
+
+The icon is `assets/icon.svg`. `cargo xtask icons` draws the two icons the
+build uses from it, committed beside it: `icon.png`, the Dock icon when
+run with `cargo run` on macOS, and `icon.ico`, which `build.rs` embeds in
+the Windows exe with the title. Rerun it after changing the SVG.
+
+On macOS `cargo run` goes through `xtask/macos-run.sh` (the runner in
+`.cargo/config.toml`), which starts the app from a bare bundle beside the
+binary so the menu bar and Dock say "Airsplice Player".
+`cargo xtask bundle` builds a release and packages it in `target/bundle`:
+`Airsplice Player.app` on macOS (signed for this Mac only), and on Linux
+a `bin` and `share` tree with the desktop entry and icons, to copy into
+`~/.local` or `/usr/local`. `cargo xtask pi` makes the same tree for the
+Pi in `target/pi/package`.
 
 ## Gates before a push
 
