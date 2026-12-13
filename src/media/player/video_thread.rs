@@ -11,7 +11,7 @@ use symphonia::core::units::{TimeBase, Timestamp};
 use super::{SAME_TIME, Shared, VideoFrame, VideoMsg};
 use crate::media::audio::Clock;
 use crate::media::upscale::{self, Stage};
-use crate::media::video::{DecodedFrame, VideoDecoder};
+use crate::media::video::{DecodedFrame, Picture, VideoDecoder};
 
 /// How far video may fall behind the clock before it skips ahead to a
 /// keyframe. Audio is read from the same file as video, so video that
@@ -81,19 +81,26 @@ pub(super) fn queue_frame(
     stage: &mut Stage,
     generation: u64,
     pts: f64,
-    (width, height, bgra): (u32, u32, Vec<u8>),
+    (width, height, picture): (u32, u32, Picture),
     now: &dyn Fn() -> Option<f64>,
 ) -> bool {
-    // Upscaled here, off the UI thread, to the size it is shown at.
-    let (width, height, bgra) = if shared.upscale.load(Ordering::Relaxed) {
+    // YUV pictures are upscaled where they are drawn, which knows the size
+    // they are drawn at; BGRA ones here, off the UI thread, to the size
+    // they are shown at.
+    let drawn = !matches!(picture, Picture::Bgra(_));
+    shared.drawn_upscaling.store(drawn, Ordering::Relaxed);
+    let (width, height, picture) = if drawn {
+        shared.draw_upscale.note_frame(pts);
+        (width, height, picture)
+    } else if shared.upscale.load(Ordering::Relaxed) {
         let packed = shared.output_limit.load(Ordering::Relaxed);
         let limit = (packed != 0).then_some(((packed >> 32) as u32, packed as u32));
-        let (frame, status) = stage.process(pts, width, height, bgra, limit);
+        let ((w, h, bgra), status) = stage.process(pts, width, height, picture.into_bgra(width, height), limit);
         *shared.upscale_status.lock().unwrap() = status;
-        frame
+        (w, h, Picture::Bgra(bgra))
     } else {
         *shared.upscale_status.lock().unwrap() = upscale::Status::Off;
-        (width, height, bgra)
+        (width, height, picture)
     };
     let target = *shared.seek_target.lock().unwrap();
     let mut q = shared.frames.lock().unwrap();
@@ -126,8 +133,13 @@ pub(super) fn queue_frame(
     }
     // Decoders may emit in decode order; keep the queue in PTS order.
     let at = q.iter().position(|e| e.pts > pts).unwrap_or(q.len());
-    q.insert(at, VideoFrame { pts, generation, width, height, bgra });
+    q.insert(at, VideoFrame { pts, generation, width, height, picture });
     true
+}
+
+/// Whether a frame queued now would have to wait for room.
+fn queue_is_full(shared: &Shared) -> bool {
+    shared.frames.lock().unwrap().len() >= shared.max_frames.load(Ordering::Relaxed)
 }
 
 /// What the video thread does with a packet when video may be behind.
@@ -184,7 +196,7 @@ pub(super) fn video_thread(mut decoder: Box<dyn VideoDecoder>, rx: Receiver<Vide
     let secs = |pts: i64| time_base.calc_time(Timestamp::new(pts)).map_or(0.0, |t| t.as_secs_f64());
     let mut push = |frames: Vec<DecodedFrame>, generation: u64| {
         for f in frames {
-            if !queue_frame(&shared, &mut stage, generation, secs(f.pts), (f.width, f.height, f.bgra), &now) {
+            if !queue_frame(&shared, &mut stage, generation, secs(f.pts), (f.width, f.height, f.picture), &now) {
                 return;
             }
         }
@@ -193,7 +205,13 @@ pub(super) fn video_thread(mut decoder: Box<dyn VideoDecoder>, rx: Receiver<Vide
     let mut failures = Failures::default();
     let mut last_report = std::time::Instant::now();
     let mut applied_limit = 0u64;
-    while let Ok(msg) = rx.recv() {
+    // A decoder that works ahead is given packets as they arrive, not one
+    // for each frame it returns.
+    let ahead = decoder.read_ahead().is_some();
+    // A message taken while giving packets ahead that was not one to give.
+    let mut waiting: Option<VideoMsg> = None;
+    loop {
+        let Some(msg) = waiting.take().or_else(|| rx.recv().ok()) else { return };
         if shared.stopped() {
             return;
         }
@@ -227,7 +245,10 @@ pub(super) fn video_thread(mut decoder: Box<dyn VideoDecoder>, rx: Receiver<Vide
                     applied_limit = packed;
                     decoder.set_output_limit((packed != 0).then_some(((packed >> 32) as u32, packed as u32)));
                 }
-                let decoded = decoder.decode(&data, pts);
+                let decoded = {
+                    let _t = crate::media::timing::DECODE.time();
+                    decoder.decode(&data, pts)
+                };
                 match failures.record(decoded.as_ref().map(Vec::len).map_err(|e| format!("{e:#}"))) {
                     Some(Report::Failing(why)) => {
                         *shared.error.lock().unwrap() = Some(format!("{DECODE_FAILED}{why}"));
@@ -243,6 +264,27 @@ pub(super) fn video_thread(mut decoder: Box<dyn VideoDecoder>, rx: Receiver<Vide
                     None => {}
                 }
                 if let Ok(frames) = decoded {
+                    let earliest = frames.iter().map(|f| secs(f.pts)).reduce(f64::min);
+                    if let (Some(earliest), Some(now)) = (earliest, now()) {
+                        decoder.set_lag(now - earliest);
+                    }
+                    let dropped = decoder.take_dropped();
+                    if dropped > 0 {
+                        shared.lose(dropped);
+                        catch_up.dropped += dropped;
+                    }
+                    // Before waiting for the frame queue to take these,
+                    // give the decoder the packets that have arrived, as
+                    // far as it has room: ones on time, which need no
+                    // catching up.
+                    while ahead && waiting.is_none() && !frames.is_empty() && queue_is_full(&shared) {
+                        match rx.try_recv() {
+                            Ok(VideoMsg::Packet { generation: g, pts, data })
+                                if g == generation && !catch_up.skipping && now().is_none_or(|now| secs(pts) >= now) && decoder.feed(&data, pts) => {}
+                            Ok(msg) => waiting = Some(msg),
+                            Err(_) => break,
+                        }
+                    }
                     push(frames, generation);
                 }
             }
@@ -253,7 +295,16 @@ pub(super) fn video_thread(mut decoder: Box<dyn VideoDecoder>, rx: Receiver<Vide
                 }
             }
             VideoMsg::EndOfStream { generation } => {
-                if let Ok(frames) = decoder.flush() {
+                // A decoder holding many frames gives them a few at a time,
+                // as the queue takes them. After a seek the rest are moot.
+                while generation == shared.current()
+                    && let Ok(Some(frames)) = decoder.flush_some()
+                {
+                    push(frames, generation);
+                }
+                if generation == shared.current()
+                    && let Ok(frames) = decoder.flush()
+                {
                     push(frames, generation);
                 }
                 shared.video_done.store(generation, Ordering::Release);
@@ -396,7 +447,7 @@ mod tests {
         shared.settled.store(true, Ordering::Relaxed);
         shared.max_frames.store(1, Ordering::Relaxed);
         let mut stage = Stage::default();
-        let frame = || (2, 2, vec![0u8; 16]);
+        let frame = || (2, 2, Picture::Bgra(vec![0u8; 16]));
         assert!(queue_frame(&shared, &mut stage, 0, 1.0, frame(), &|| Some(1.0)));
         // The queue is full and nothing takes frames (a stalled UI). The
         // queued frame is now too late to show, so it is dropped rather than
@@ -414,7 +465,7 @@ mod tests {
         let shared = Shared::new();
         shared.max_frames.store(1, Ordering::Relaxed);
         let mut stage = Stage::default();
-        let frame = || (2, 2, vec![0u8; 16]);
+        let frame = || (2, 2, Picture::Bgra(vec![0u8; 16]));
         assert!(queue_frame(&shared, &mut stage, 0, 1.0, frame(), &|| Some(1.0)));
         assert!(queue_frame(&shared, &mut stage, 0, 3.0, frame(), &|| Some(3.0)));
         shared.lose(4);

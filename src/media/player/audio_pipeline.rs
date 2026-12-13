@@ -1,15 +1,12 @@
 //! Audio decoding on the demux thread, into the output device's queue.
 
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration as StdDuration;
 
 use anyhow::{Result, anyhow};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::units::TimeBase;
 
-use super::Shared;
 use crate::media::audio::Converter;
 use crate::media::opus::{OPUS_RATE, Opus};
 
@@ -97,11 +94,14 @@ impl AudioPipeline {
     pub(super) fn reset(&mut self) {
         self.decoder.reset();
         self.converter.reset();
+        self.out.clear();
     }
 
-    /// Decode one packet and queue it for the device, blocking while the
-    /// queue is full. `skip_until` drops audio before a seek target.
-    pub(super) fn handle(&mut self, packet: &symphonia::core::packet::Packet, generation: u64, skip_until: &mut Option<f64>, shared: &Shared) {
+    /// Decode one packet, ready for `offer` to queue. `skip_until` drops
+    /// audio before a seek target. Everything from the packet before must
+    /// have been queued.
+    pub(super) fn decode(&mut self, packet: &symphonia::core::packet::Packet, skip_until: &mut Option<f64>) {
+        debug_assert!(self.out.is_empty(), "the last packet's audio is still waiting");
         let frames = match self.decoder.decode(packet, &mut self.scratch) {
             Ok(n) => n,
             Err(e) => {
@@ -136,26 +136,23 @@ impl AudioPipeline {
 
         self.out.clear();
         self.converter.push(&self.scratch[start * ch..end * ch], &mut self.out);
+    }
+
+    /// Queue the decoded audio for the device. False while its queue is
+    /// full (it drains about 10 ms per callback): offer again later.
+    pub(super) fn offer(&mut self, generation: u64) -> bool {
         if self.out.is_empty() {
-            return;
+            return true;
         }
-        loop {
-            {
-                let mut st = self.state.lock().unwrap();
-                if st.generation != generation {
-                    return;
-                }
-                if st.buf.is_empty() || st.buf.len() + self.out.len() <= self.capacity {
-                    st.buf.extend(self.out.iter().copied());
-                    return;
-                }
+        let mut st = self.state.lock().unwrap();
+        if st.generation == generation {
+            if !st.buf.is_empty() && st.buf.len() + self.out.len() > self.capacity {
+                return false;
             }
-            if shared.stopped() || shared.current() != generation {
-                return;
-            }
-            // Back-pressure: the device drains ~10 ms per callback.
-            thread::sleep(StdDuration::from_millis(5));
+            st.buf.extend(self.out.iter().copied());
         }
+        self.out.clear();
+        true
     }
 }
 

@@ -3,6 +3,7 @@
 pub mod app;
 pub mod folders;
 mod format;
+pub mod frame;
 pub mod fuzzy;
 pub mod icons;
 pub mod letterbox;

@@ -185,7 +185,7 @@ fn convert(pic: &Dav1dPicture, limit: Option<(u32, u32)>) -> Result<DecodedFrame
     let (u_ptr, v_ptr) = if mono { (y_ptr, y_ptr) } else { (plane(1)?, plane(2)?) };
     let (uv_len, uv_stride_bytes) = if mono { (ys * h, ys) } else { (cs * ch, cs) };
     let scale = yuv::scale_for(w as u32, h as u32, limit);
-    let (bgra, ow, oh) = if pic.p.bpc > 8 {
+    let (picture, ow, oh) = if pic.p.bpc > 8 {
         // SAFETY: dav1d planes are valid for stride*rows bytes while `pic`
         // is referenced, and 16-bit planes are 2-byte aligned.
         let (y, u, v) = unsafe {
@@ -195,7 +195,7 @@ fn convert(pic: &Dav1dPicture, limit: Option<(u32, u32)>) -> Result<DecodedFrame
                 std::slice::from_raw_parts(v_ptr as *const u16, uv_len / 2),
             )
         };
-        yuv::to_bgra_scaled(&Planes {
+        yuv::picture(&Planes {
             y,
             u,
             v,
@@ -215,7 +215,7 @@ fn convert(pic: &Dav1dPicture, limit: Option<(u32, u32)>) -> Result<DecodedFrame
                 std::slice::from_raw_parts(v_ptr, uv_len),
             )
         };
-        yuv::to_bgra_scaled(&Planes {
+        yuv::picture(&Planes {
             y,
             u,
             v,
@@ -227,7 +227,7 @@ fn convert(pic: &Dav1dPicture, limit: Option<(u32, u32)>) -> Result<DecodedFrame
             bit_depth: 8,
         }, scale)
     };
-    Ok(DecodedFrame { pts: pic.m.timestamp, width: ow as u32, height: oh as u32, bgra })
+    Ok(DecodedFrame { pts: pic.m.timestamp, width: ow as u32, height: oh as u32, picture })
 }
 
 impl VideoDecoder for Av1Decoder {

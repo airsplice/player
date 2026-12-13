@@ -99,7 +99,7 @@ fn an_animated_gif_scrubs_in_the_player(cx: &mut gpui::TestAppContext) {
     });
     let shows = |i: usize| {
         let [r, g, b, a] = colour(i);
-        move |v: &MediaPlayer| v.shown.frame.as_ref().and_then(|f| f.as_bytes(0)).is_some_and(|px| px[..4] == [b, g, r, a])
+        move |v: &MediaPlayer| v.shown.frame.as_ref().and_then(|f| f.as_bytes()).is_some_and(|px| px[..4] == [b, g, r, a])
     };
     tick_until(&view, vcx, "the first frame", shows(0));
     assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info.duration), Some(1.0), "a timeline, like a video");
@@ -268,7 +268,7 @@ fn a_big_still_is_decoded_at_the_size_it_is_shown(cx: &mut gpui::TestAppContext)
         let big = big.clone();
         |window, cx| MediaPlayer::new(vec![big], None, window, cx)
     });
-    let frame_size = |v: &MediaPlayer| v.shown.frame.as_ref().map(|f| f.size(0)).map(|s| (s.width.0 as u32, s.height.0 as u32));
+    let frame_size = |v: &MediaPlayer| v.shown.frame.as_ref().map(|f| f.size()).map(|s| (s.width.0 as u32, s.height.0 as u32));
     let fits = |v: &MediaPlayer| {
         let (w, h) = frame_size(v).unwrap_or((0, 0));
         w > 0 && w <= v.limit.0 && h <= v.limit.1 && (w == v.limit.0 || h == v.limit.1)

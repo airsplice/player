@@ -8,6 +8,7 @@
 pub mod av1;
 pub mod bitstream;
 pub mod h264;
+mod sections;
 pub mod hevc;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
@@ -27,7 +28,51 @@ pub struct DecodedFrame {
     pub pts: i64,
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub picture: Picture,
+}
+
+/// A decoded picture's pixels.
+pub enum Picture {
+    /// BGRA, rows packed.
+    Bgra(Vec<u8>),
+    /// 8-bit 4:2:0 in two planes, rows packed: luma, then a Cb, Cr pair
+    /// for each 2x2 block. Only where the GPU draws it (`yuv::GPU_YUV`),
+    /// converting it as it draws.
+    Nv12 { y: yuv::Plane, cb_cr: yuv::Plane },
+    /// The Raspberry Pi HEVC decoder's own buffer, lent until dropped: the
+    /// GPU reads it in place.
+    #[cfg(target_os = "linux")]
+    Tiled(hevc::v4l2::Tiled),
+}
+
+impl Picture {
+    /// The pixels, if BGRA.
+    pub fn as_bgra(&self) -> Option<&[u8]> {
+        match self {
+            Picture::Bgra(bgra) => Some(bgra),
+            _ => None,
+        }
+    }
+
+    /// BGRA, converted on the CPU if need be.
+    pub fn bgra(&self, width: u32, height: u32) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Picture::Bgra(bgra) => bgra.into(),
+            Picture::Nv12 { y, cb_cr } => yuv::nv12_to_bgra(y, cb_cr, width as usize, height as usize).into(),
+            #[cfg(target_os = "linux")]
+            Picture::Tiled(t) => t.to_bgra().into(),
+        }
+    }
+
+    /// BGRA, converting on the CPU if need be.
+    pub fn into_bgra(self, width: u32, height: u32) -> Vec<u8> {
+        match self {
+            Picture::Bgra(bgra) => bgra,
+            Picture::Nv12 { y, cb_cr } => yuv::nv12_to_bgra(&y, &cb_cr, width as usize, height as usize),
+            #[cfg(target_os = "linux")]
+            Picture::Tiled(t) => t.to_bgra(),
+        }
+    }
 }
 
 pub trait VideoDecoder: Send {
@@ -35,6 +80,13 @@ pub trait VideoDecoder: Send {
     fn name(&self) -> &'static str;
     /// Decode one access unit. May return zero or more frames, in any order.
     fn decode(&mut self, data: &[u8], pts: i64) -> Result<Vec<DecodedFrame>>;
+    /// Take one access unit to decode ahead of its turn, if this decoder
+    /// works ahead and has room for it: its frames come out of later
+    /// `decode` calls, in order. False when not taken; the caller then
+    /// gives it to `decode` as usual.
+    fn feed(&mut self, _data: &[u8], _pts: i64) -> bool {
+        false
+    }
     /// Whether decoding can start at this access unit.
     fn is_keyframe(&self, data: &[u8]) -> bool;
     /// Whether no other frame refers to this access unit, so video that is
@@ -44,6 +96,12 @@ pub trait VideoDecoder: Send {
     }
     /// Return frames still buffered inside the decoder (end of stream).
     fn flush(&mut self) -> Result<Vec<DecodedFrame>>;
+    /// The same a part at a time, for decoders that hold more frames than
+    /// should be in memory outside them at once: `None` when there are no
+    /// more, and from decoders that hold few, which only `flush`.
+    fn flush_some(&mut self) -> Result<Option<Vec<DecodedFrame>>> {
+        Ok(None)
+    }
     /// Discard all state after a seek. Frames until the next keyframe are
     /// dropped, and frames before `discard_before` are decoded (they are
     /// references) but not colour-converted or returned.
@@ -52,7 +110,23 @@ pub trait VideoDecoder: Send {
     /// that convert colour on the CPU may return smaller frames down to this
     /// size; others ignore it.
     fn set_output_limit(&mut self, _limit: Option<(u32, u32)>) {}
+    /// Told how late (positive, in seconds) or early the frames just
+    /// returned were for the clock, for decoders that hold work ahead: the
+    /// caller cannot leave out access units they have already taken.
+    fn set_lag(&mut self, _secs: f64) {}
+    /// How many frames the decoder left out to catch up since last asked.
+    fn take_dropped(&mut self) -> usize {
+        0
+    }
+    /// A switch for decoding ahead of what is asked for, which costs
+    /// memory. Off to begin with; `None` from decoders that never do.
+    fn read_ahead(&self) -> Option<ReadAhead> {
+        None
+    }
 }
+
+/// Switches a decoder's reading ahead on or off, from any thread.
+pub type ReadAhead = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Puts frames from a decoder that emits decode order into display order.
 /// `depth` is the most frames that can follow a frame in decode order but
@@ -145,7 +219,17 @@ pub fn make_software_decoder(params: &VideoCodecParameters) -> Result<Box<dyn Vi
         CODEC_ID_H264 => {
             let avcc = extra(VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG)
                 .ok_or_else(|| anyhow!("H.264 track has no avcC decoder configuration"))?;
-            Ok(Box::new(h264::H264Decoder::new(avcc)?))
+            let workers = sections::workers();
+            if workers < 2 {
+                return Ok(Box::new(h264::H264Decoder::new(avcc)?));
+            }
+            // OpenH264 decodes on one thread, too slowly for 1080p on small
+            // machines: each section between IDR pictures gets its own.
+            let avcc: Box<[u8]> = avcc.into();
+            let nal_length_size = h264::parse_avcc(&avcc)?.nal_length_size;
+            let make = move || Ok(Box::new(h264::H264Decoder::new(&avcc)?) as Box<dyn VideoDecoder>);
+            let starts = move |data: &[u8]| h264::is_idr(data, nal_length_size);
+            Ok(Box::new(sections::Sections::new(Box::new(make), Box::new(starts), workers, sections::frame_budget())?))
         }
         CODEC_ID_AV1 => Ok(Box::new(av1::Av1Decoder::new(extra(VIDEO_EXTRA_DATA_ID_AV1_DECODER_CONFIG))?)),
         CODEC_ID_VP8 => Ok(Box::new(vp8::Vp8Decoder::new())),
@@ -184,7 +268,7 @@ mod tests {
     use super::*;
 
     fn frame(pts: i64) -> DecodedFrame {
-        DecodedFrame { pts, width: 1, height: 1, bgra: Vec::new() }
+        DecodedFrame { pts, width: 1, height: 1, picture: Picture::Bgra(Vec::new()) }
     }
 
     #[test]

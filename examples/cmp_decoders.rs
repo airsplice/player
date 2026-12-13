@@ -20,9 +20,9 @@ fn decode(path: &str, hw: bool) -> (Vec<i64>, BTreeMap<i64, Vec<u8>>) {
         if pk.track_id != t.id { continue; }
         let pts = timing.pts(pk.pts.get());
         fed.push(pts);
-        for fr in d.decode(&pk.data, pts).unwrap() { order.push(fr.pts); map.insert(fr.pts, fr.bgra); }
+        for fr in d.decode(&pk.data, pts).unwrap() { order.push(fr.pts); map.insert(fr.pts, fr.picture.into_bgra(fr.width, fr.height)); }
     }
-    for fr in d.flush().unwrap() { order.push(fr.pts); map.insert(fr.pts, fr.bgra); }
+    for fr in d.flush().unwrap() { order.push(fr.pts); map.insert(fr.pts, fr.picture.into_bgra(fr.width, fr.height)); }
     if !hw { println!("fed (decode order): {:?}", &fed[..12]); }
     (order, map)
 }

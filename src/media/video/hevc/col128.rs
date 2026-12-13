@@ -10,7 +10,7 @@
 
 use rayon::prelude::*;
 
-use super::super::yuv;
+use super::super::{Picture, yuv};
 
 pub struct Col128<'a> {
     /// Plane data in ordinary (cached) memory: copy it out of the device
@@ -26,10 +26,70 @@ pub struct Col128<'a> {
 }
 
 impl Col128<'_> {
+    /// The picture to show at `scale`: NV12 for the GPU to convert and
+    /// scale when it can (always full size), else BGRA from
+    /// `to_bgra_scaled`. Returns (picture, width, height).
+    pub fn picture(&self, scale: usize) -> (Picture, usize, usize) {
+        if yuv::GPU_YUV && self.width > 0 && self.height > 0 {
+            return (self.to_nv12(), self.width, self.height);
+        }
+        let (bgra, w, h) = self.to_bgra_scaled(scale);
+        (Picture::Bgra(bgra), w, h)
+    }
+
+    /// De-tile into NV12, rows packed; 10-bit samples shifted to 8.
+    pub fn to_nv12(&self) -> Picture {
+        let _t = crate::media::timing::CONVERT.time();
+        let (w, h) = (self.width, self.height);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let luma_col = self.column_height * 128;
+        let chroma_col = luma_col / 2;
+        let col_px = if self.ten_bit { 96 } else { 128 };
+        let ten = self.ten_bit;
+        // One row of a plane: `bytes` of output from each column's 128-byte
+        // row starting at `src` (the column's first row plus the row).
+        let detile = |plane: &[u8], col_len: usize, row: usize, out: &mut [u8]| {
+            let mut samples = [0u16; 128];
+            for col in 0..out.len().div_ceil(col_px) {
+                let src = &plane[col * col_len + row * 128..][..128];
+                let x0 = col * col_px;
+                let n = col_px.min(out.len() - x0);
+                if ten {
+                    unpack10(src, &mut samples);
+                    for (d, s) in out[x0..x0 + n].iter_mut().zip(&samples) {
+                        *d = (s >> 2) as u8;
+                    }
+                } else {
+                    out[x0..x0 + n].copy_from_slice(&src[..n]);
+                }
+            }
+        };
+        let mut y = yuv::Plane::new(w * h);
+        let mut cb_cr = yuv::Plane::new(cw * ch * 2);
+        rayon::join(
+            || {
+                y.par_chunks_mut(w * yuv::BAND).enumerate().for_each(|(b, band)| {
+                    for (i, out) in band.chunks_mut(w).enumerate() {
+                        detile(self.luma, luma_col, b * yuv::BAND + i, out);
+                    }
+                })
+            },
+            || {
+                cb_cr.par_chunks_mut(cw * 2 * yuv::BAND).enumerate().for_each(|(b, band)| {
+                    for (i, out) in band.chunks_mut(cw * 2).enumerate() {
+                        detile(self.chroma, chroma_col, b * yuv::BAND + i, out);
+                    }
+                })
+            },
+        );
+        Picture::Nv12 { y, cb_cr }
+    }
+
     /// Convert with an integer box-filter downscale (`scale` 1, 2 or 4):
     /// each output pixel averages `scale`x`scale` luma samples and the
     /// chroma samples covering them. Returns (bgra, width, height).
     pub fn to_bgra_scaled(&self, scale: usize) -> (Vec<u8>, usize, usize) {
+        let _t = crate::media::timing::CONVERT.time();
         match scale {
             0 | 1 => (self.to_bgra(), self.width, self.height),
             2 => self.half_size(),
@@ -157,12 +217,24 @@ impl Col128<'_> {
         let luma_col = self.column_height * 128;
         let chroma_col = luma_col / 2;
         let col_px = if self.ten_bit { 96 } else { 128 };
-        out.par_chunks_mut(w * 4).enumerate().for_each(|(row, line)| {
+        let convert = |row: usize, line: &mut [u8]| {
             let mut ys = [0u16; 128];
             let mut cs = [0u16; 128];
             for col in 0..w.div_ceil(col_px) {
                 let luma_row = &self.luma[col * luma_col + row * 128..][..128];
                 let chroma_row = &self.chroma[col * chroma_col + (row / 2) * 128..][..128];
+                let x0 = col * col_px;
+                let n = col_px.min(w - x0);
+                // 8-bit: whole runs of 16 through the vector path, the rest
+                // below.
+                let done = if self.ten_bit {
+                    0
+                } else {
+                    yuv::rows::interleaved(&m, &luma_row[..n], &chroma_row[..n], &mut line[x0 * 4..(x0 + n) * 4])
+                };
+                if done == n {
+                    continue;
+                }
                 if self.ten_bit {
                     unpack10(luma_row, &mut ys);
                     unpack10(chroma_row, &mut cs);
@@ -173,17 +245,15 @@ impl Col128<'_> {
                     }
                 }
                 let shift = if self.ten_bit { 2 } else { 0 };
-                let x0 = col * col_px;
-                let n = col_px.min(w - x0);
-                // Two blocks of 64 through the shared SIMD-friendly packer:
-                // the arithmetic is exactly `yuv::pixel`'s.
-                for half in 0..2 {
-                    let (h0, hn) = (half * yuv::BLOCK, n.saturating_sub(half * yuv::BLOCK).min(yuv::BLOCK));
+                // Blocks of 64 through the shared SIMD-friendly packer: the
+                // arithmetic is exactly `yuv::pixel`'s.
+                for h0 in (done..n).step_by(yuv::BLOCK) {
+                    let hn = (n - h0).min(yuv::BLOCK);
                     if hn == 0 {
                         break;
                     }
                     let (mut yy, mut uu, mut vv) = ([0i32; yuv::BLOCK], [0i32; yuv::BLOCK], [0i32; yuv::BLOCK]);
-                    for i in 0..yuv::BLOCK {
+                    for i in 0..yuv::BLOCK.min(128 - h0) {
                         let (k, c) = (h0 + i, ((h0 + i) / 2) * 2);
                         yy[i] = (ys[k] >> shift) as i32;
                         uu[i] = (cs[c] >> shift) as i32;
@@ -192,7 +262,14 @@ impl Col128<'_> {
                     yuv::pack(&m, &yy, &uu, &vv, &mut line[(x0 + h0) * 4..(x0 + h0 + hn) * 4]);
                 }
             }
-        });
+        };
+        if w > 0 {
+            out.par_chunks_mut(w * 4 * yuv::BAND).enumerate().for_each(|(b, rows)| {
+                for (i, line) in rows.chunks_mut(w * 4).enumerate() {
+                    convert(b * yuv::BAND + i, line);
+                }
+            });
+        }
         out
     }
 }
@@ -257,6 +334,45 @@ mod tests {
             bit_depth: 8,
         });
         assert_eq!(got, want);
+    }
+
+    /// De-tiled to NV12: the planes that were tiled, across column
+    /// boundaries, and converted on the CPU exactly as `to_bgra` converts.
+    #[test]
+    fn eight_bit_nv12_round_trip() {
+        for (w, h, col_h) in [(300, 10, 16), (130, 1080, 1088)] {
+            let y: Vec<u8> = (0..w * h).map(|i| ((i * 7) % 220 + 16) as u8).collect();
+            let cw = w / 2;
+            let u: Vec<u8> = (0..cw * h / 2).map(|i| ((i * 3) % 200 + 20) as u8).collect();
+            let v: Vec<u8> = (0..cw * h / 2).map(|i| (255 - (i * 5) % 200) as u8).collect();
+            let (luma, chroma) = tile8(&y, &u, &v, w, h, col_h);
+            let c = Col128 { luma: &luma, chroma: &chroma, width: w, height: h, column_height: col_h, ten_bit: false };
+            let Picture::Nv12 { y: gy, cb_cr } = c.to_nv12() else { panic!("not NV12") };
+            assert!(*gy == *y, "{w}x{h}: luma");
+            let interleaved: Vec<u8> = u.iter().zip(&v).flat_map(|(u, v)| [*u, *v]).collect();
+            assert!(*cb_cr == *interleaved, "{w}x{h}: chroma");
+            assert!(yuv::nv12_to_bgra(&gy, &cb_cr, w, h) == c.to_bgra(), "{w}x{h}: conversion");
+        }
+    }
+
+    /// 10-bit, on noise: shifted to 8 bits exactly as `to_bgra` shifts.
+    #[test]
+    fn ten_bit_nv12_converts_like_to_bgra() {
+        let mut seed = 0x0bad_cafeu32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for (w, h, col_h) in [(200usize, 6, 8), (96, 3, 4), (97, 2, 2)] {
+            let cols = w.div_ceil(96);
+            let luma: Vec<u8> = (0..cols * col_h * 128).map(|_| noise() as u8).collect();
+            let chroma: Vec<u8> = (0..cols * col_h / 2 * 128).map(|_| noise() as u8).collect();
+            let c = Col128 { luma: &luma, chroma: &chroma, width: w, height: h, column_height: col_h, ten_bit: true };
+            let Picture::Nv12 { y, cb_cr } = c.to_nv12() else { panic!("not NV12") };
+            assert!(yuv::nv12_to_bgra(&y, &cb_cr, w, h) == c.to_bgra(), "{w}x{h}");
+        }
     }
 
     /// Also at 1080 rows, halved to 540: still HD video, so still BT.709.

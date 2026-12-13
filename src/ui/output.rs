@@ -1,22 +1,21 @@
 //! The external output: a fullscreen window on another display showing only
 //! the picture, while the controls stay in the main window.
 
-use std::sync::Arc;
-
 use gpui::prelude::*;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, MouseButton, ObjectFit, RenderImage, Subscription, WeakEntity,
-    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, img, rgb,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, MouseButton, Subscription, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, rgb,
 };
 
 use super::app::MediaPlayer;
+use super::frame::Frame;
 
 pub struct OutputView {
     player: WeakEntity<MediaPlayer>,
     main: AnyWindowHandle,
     /// The images last drawn here. Each window uploads images to its own
     /// atlas, so this window frees its copies when the picture changes.
-    shown: Vec<Arc<RenderImage>>,
+    shown: Vec<Frame>,
     _observe: Subscription,
 }
 
@@ -93,7 +92,7 @@ fn cover_screen(window: &Window) {
 
 impl OutputView {
     /// The picture on top: the one being shown, or faded in.
-    pub fn shown(&self) -> Option<&Arc<RenderImage>> {
+    pub fn shown(&self) -> Option<&Frame> {
         self.shown.last()
     }
 }
@@ -103,8 +102,8 @@ impl Render for OutputView {
         // The picture, or during a dissolve the old one under the new.
         let (layers, intensity) = self.player.upgrade().map(|p| (p.read(cx).layers(true), p.read(cx).intensity())).unwrap_or((Vec::new(), 1.0));
         for old in std::mem::take(&mut self.shown) {
-            if !layers.iter().any(|(l, _)| Arc::ptr_eq(l, &old)) {
-                let _ = window.drop_image(old);
+            if !layers.iter().any(|(l, _)| l.ptr_eq(&old)) {
+                old.release(window);
             }
         }
         self.shown = layers.iter().map(|(l, _)| l.clone()).collect();
@@ -127,7 +126,7 @@ impl Render for OutputView {
                     .size_full()
                     .when(opacity < 1.0, |el| el.opacity(opacity))
                     .child(super::letterbox::bars(&p))
-                    .child(img(p).absolute().inset_0().size_full().object_fit(ObjectFit::Contain))
+                    .child(p.element())
             }))
             // Dimmed by a remote: black over the picture.
             .when(intensity < 1.0, |el| el.child(div().absolute().inset_0().bg(rgb(0x000000)).opacity(1.0 - intensity)))

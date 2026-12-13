@@ -28,7 +28,8 @@ fn open(name: &str) -> Option<Player> {
 
 fn colour(f: &VideoFrame) -> &'static str {
     let i = ((f.height / 2 * f.width + f.width / 2) * 4) as usize;
-    match (f.bgra[i + 2] > 128, f.bgra[i + 1] > 128, f.bgra[i] > 128) {
+    let bgra = f.picture.bgra(f.width, f.height);
+    match (bgra[i + 2] > 128, bgra[i + 1] > 128, bgra[i] > 128) {
         (true, false, false) => "red",
         (false, true, false) => "green",
         (false, false, true) => "blue",
@@ -194,6 +195,17 @@ fn unsupported_video_falls_back_to_audio() {
     assert_eq!(why, "VP9 video needs a hardware decoder, and none is available here");
     assert!(player.info.audio.is_some());
     play_to_end(&player, Duration::from_secs(8));
+}
+
+#[test]
+fn unsupported_audio_falls_back_to_silent_video() {
+    // No AC-3 decoder: the picture still plays, on the wall clock.
+    let player = Player::open(&fixture("h264_ac3.mkv"), 0.0, true).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(player.info.audio.is_none());
+    assert_eq!(player.info.audio_unavailable.as_deref(), Some("unsupported audio"));
+    assert_eq!(player.info.video.as_ref().unwrap().codec, "H.264");
+    let last = wait_for_frame(&player, Duration::from_secs(5), |f| f.pts >= 2.0);
+    assert!(last.pts >= 2.0, "reached {:.2} s", last.pts);
 }
 
 /// VP8 decodes in software on every platform: plain, with hidden alternate

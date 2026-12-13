@@ -22,6 +22,9 @@ ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=44100:d=3" -filter_complex "$V" -map 
 ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=44100:d=3" -filter_complex "$V" -map "[v]" -map 0:a \
   -c:v libx265 -x265-params log-level=error -tag:v hvc1 -c:a aac -b:a 64k hevc_aac.mp4  # keeps x265's SEI: hvcC > 1 KiB
 ffmpeg "${q[@]}" -filter_complex "$V" -map "[v]" -c:v libx264 -bf 2 -g 25 video_only.mp4
+# Audio the player has no decoder for (AC-3): the video plays without sound.
+ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=48000:d=3" -filter_complex "$V" -map "[v]" -map 0:a \
+  -c:v libx264 -bf 2 -g 25 -c:a ac3 -b:a 96k h264_ac3.mkv
 
 ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=96000:d=2" -ac 1 -c:a flac mono_96k.flac
 ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=44100:d=2" -ac 2 -c:a libmp3lame -b:a 96k \

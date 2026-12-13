@@ -230,7 +230,7 @@ unsafe extern "C-unwind" fn on_frame(
         if base.is_null() {
             return;
         }
-        DecodedFrame { pts, width: w as u32, height: h as u32, bgra }
+        DecodedFrame { pts, width: w as u32, height: h as u32, picture: super::Picture::Bgra(bgra) }
     };
     output.frames.lock().unwrap().push(frame);
 }

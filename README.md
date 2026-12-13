@@ -94,11 +94,17 @@ display:
 | HEVC 8/10-bit (hardware) | 30 | 60 | 30 |
 | VP8 | 30 | 60 | about 20 |
 | AV1 | 30 | about 57 | about 13 |
-| H.264 | 30 | about 30 | about 13 |
+| H.264 | 30 | about 60 | about 13 |
 
-Software-decoded video, and HEVC on the Pi, is converted at half or
-quarter size when every window showing it is that much smaller, so 4K in a
-1080p window costs a quarter of the conversion work. When
+On Linux the GPU converts 4:2:0 video to RGB as it draws it, and reads the
+Pi's HEVC pictures from the decoder's own buffers. Elsewhere
+software-decoded video is converted on the CPU, at half or quarter size
+when every window showing it is that much smaller, so 4K in a 1080p window
+costs a quarter of the conversion work.
+
+Software H.264 decodes two sections of the stream at once (a section runs
+from one IDR picture to the next) where there are cores to spare, holding
+the frames decoded early in memory. When
 the CPU cannot keep up, the player skips frames nothing else depends on,
 then jumps to the next keyframe; audio never waits for video.
 
@@ -417,10 +423,14 @@ crates are young. The workarounds are listed under
   there.
 - 4K HEVC full screen on a 4K display ran at about 18 fps on the Pi 5 when
   last measured.
-- Upscaled frames make a round trip through the GPU, because GPUI draws
-  video from main memory: upload, upscale, read back, upload again. That is
-  cheap with unified memory (Apple silicon, the Pi) and costs bus bandwidth
-  on discrete GPUs.
+- 1080p60 H.264 on the Pi 5 uses about 800 MB of memory, most of it frames
+  decoded ahead, and still skips a few frames in its heaviest passages and
+  in the first seconds of a file.
+- On macOS and Windows, upscaled frames make a round trip through the GPU,
+  because GPUI draws video from main memory there: upload, upscale, read
+  back, upload again. That is cheap with unified memory (Apple silicon) and
+  costs bus bandwidth on discrete GPUs. On Linux 4:2:0 video is upscaled
+  where it is drawn.
 - Through PulseAudio's ALSA plugin, used only when the app cannot reach the
   sound server directly, sound can start about 2 s late (video waits, so
   sync is kept).

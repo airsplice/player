@@ -35,6 +35,7 @@ mod transport;
 
 impl Render for MediaPlayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _t = crate::media::timing::VIEW.time();
         self.stats.rendered(self.shown.player.as_ref().map(Player::position));
         let immersive = window.is_fullscreen() && self.shown.frame.is_some();
         let picker = self.render_picker(window, cx);

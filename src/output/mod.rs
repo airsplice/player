@@ -74,8 +74,17 @@ pub struct Picture {
 }
 
 /// An output. Its methods run on its own thread.
+/// Asked by the mixer, from its thread, whether an output wants pictures
+/// now; when none does, nothing is composed.
+pub type Demand = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub trait Sink: Send {
     fn picture(&mut self, picture: &Picture);
+    /// Whether it wants pictures now. Always, unless it can tell no one
+    /// is taking them (OMT with no receiver asking for video).
+    fn picture_demand(&self) -> Demand {
+        Arc::new(|| true)
+    }
     /// Sound to go with the pictures; outputs that carry none ignore it.
     fn sound(&mut self, _sound: &Sound) {}
     /// Whether it carries sound (so the bus is switched on for it).
@@ -142,12 +151,14 @@ struct Feed {
     kind: Kind,
     tx: Option<SyncSender<Item>>,
     sound: bool,
+    demand: Demand,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Feed {
     fn start(kind: Kind, mut sink: Box<dyn Sink>) -> Feed {
         let sound = sink.wants_sound();
+        let demand = sink.picture_demand();
         // A few pictures' worth: enough to ride out a hiccup, little
         // enough that a slow output falls behind by no more than that.
         let (tx, rx) = sync_channel::<Item>(8);
@@ -162,7 +173,7 @@ impl Feed {
                 }
             })
             .expect("starting an output thread");
-        Feed { kind, tx: Some(tx), sound, thread: Some(thread) }
+        Feed { kind, tx: Some(tx), sound, demand, thread: Some(thread) }
     }
 
     /// Pass an item on, dropping it when the output is behind.
@@ -311,6 +322,7 @@ fn mix(shared: &Shared) {
     let mut held: VecDeque<Picture> = VecDeque::new();
     let mut last_canvas = (0, 0);
     let mut last_scene: Option<Scene> = None;
+    let mut was_wanted = false;
     loop {
         let (scene, canvas) = {
             let st = shared.state.lock().unwrap();
@@ -320,13 +332,22 @@ fn mix(shared: &Shared) {
             }
             (st.scene.take(), st.canvas)
         };
-        // A new canvas size composes the last scene again.
-        let scene = scene.or_else(|| last_scene.clone().filter(|_| canvas != last_canvas));
-        if let Some(scene) = scene {
-            let composed = compose::compose(&scene.layers, scene.intensity, canvas);
-            held.push_back(Picture { image: composed.image, alpha: composed.alpha, fps: scene.fps, at: scene.at });
-            last_canvas = canvas;
-            last_scene = Some(scene);
+        // A new canvas size composes the last scene again, as does an
+        // output starting to want pictures after none did.
+        let wanted = shared.state.lock().unwrap().feeds.iter().any(|f| (f.demand)());
+        let refresh = canvas != last_canvas || (wanted && !was_wanted);
+        was_wanted = wanted;
+        let scene = scene.or_else(|| last_scene.clone().filter(|_| refresh));
+        match scene {
+            Some(scene) if wanted => {
+                let composed = compose::compose(&scene.layers, scene.intensity, canvas);
+                held.push_back(Picture { image: composed.image, alpha: composed.alpha, fps: scene.fps, at: scene.at });
+                last_canvas = canvas;
+                last_scene = Some(scene);
+            }
+            // Kept, unconverted, for when an output wants it.
+            Some(scene) => last_scene = Some(scene),
+            None => {}
         }
         let now = Instant::now();
         let st = shared.state.lock().unwrap();
@@ -378,5 +399,41 @@ mod tests {
         assert_eq!(outputs.running(), vec![Kind::Omt]);
         outputs.stop(Kind::Omt);
         assert!(!outputs.any());
+    }
+
+    /// Records pictures, and wants them only while `wanted` is set.
+    struct Choosy(Arc<Mutex<Vec<(u32, u32)>>>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl Sink for Choosy {
+        fn picture(&mut self, p: &Picture) {
+            self.0.lock().unwrap().push(p.image.size());
+        }
+        fn picture_demand(&self) -> Demand {
+            let wanted = self.1.clone();
+            Arc::new(move || wanted.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn nothing_is_composed_until_an_output_wants_pictures() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut outputs = Mixer::new();
+        outputs.start(Kind::Omt, Box::new(Choosy(got.clone(), wanted.clone())));
+        outputs.set_canvas((64, 36));
+        outputs.show(Scene { layers: Vec::new(), intensity: 1.0, fps: 30.0, at: Instant::now() });
+        // Past the hold-back, nothing has come: no one wanted it.
+        let quiet = Instant::now() + DELAY * 3;
+        while Instant::now() < quiet {
+            assert!(got.lock().unwrap().is_empty(), "composed with no one wanting pictures");
+            std::thread::yield_now();
+        }
+        // Once wanted, the scene on screen is composed and sent.
+        wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(got.lock().unwrap().first(), Some(&(64, 36)), "the last scene, once wanted");
     }
 }

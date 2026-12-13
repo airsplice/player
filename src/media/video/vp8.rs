@@ -43,7 +43,7 @@ fn convert(frame: &Frame<'_>, pts: i64, limit: Option<(u32, u32)>) -> Result<Dec
     {
         bail!("VP8 decoder returned an incomplete {w}x{h} picture");
     }
-    let (bgra, ow, oh) = yuv::to_bgra_scaled(&Planes {
+    let (picture, ow, oh) = yuv::picture(&Planes {
         y: frame.y,
         u: frame.u,
         v: frame.v,
@@ -54,7 +54,7 @@ fn convert(frame: &Frame<'_>, pts: i64, limit: Option<(u32, u32)>) -> Result<Dec
         subsampling: Subsampling::S420,
         bit_depth: 8,
     }, yuv::scale_for(frame.width, frame.height, limit));
-    Ok(DecodedFrame { pts, width: ow as u32, height: oh as u32, bgra })
+    Ok(DecodedFrame { pts, width: ow as u32, height: oh as u32, picture })
 }
 
 impl VideoDecoder for Vp8Decoder {
@@ -146,7 +146,7 @@ mod tests {
     fn incomplete_pictures_are_refused() {
         let (y, c) = ([0u8; 12], [0u8; 2]);
         let frame = |width, height| Frame { width, height, y: &y, u: &c, v: &c, y_stride: 4, uv_stride: 2 };
-        assert_eq!(convert(&frame(3, 2), 7, None).map(|f| (f.pts, f.bgra.len())).unwrap(), (7, 24));
+        assert_eq!(convert(&frame(3, 2), 7, None).map(|f| (f.pts, f.picture.into_bgra(f.width, f.height).len())).unwrap(), (7, 24));
         assert!(convert(&frame(0, 2), 0, None).is_err(), "no picture");
         assert!(convert(&frame(4, 4), 0, None).is_err(), "more rows than the planes hold");
     }

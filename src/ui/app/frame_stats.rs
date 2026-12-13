@@ -21,6 +21,8 @@ pub(super) struct FrameStats {
     pub(super) frame_pending: Option<u64>,
     /// The player's seek count when the window opened.
     pub(super) window_seeks: u64,
+    /// The player's count of frames passed over when the window opened.
+    window_lost: u64,
     /// The playback position the last render showed; negative before one.
     pub(super) drawn_position: f64,
     /// Whether the status bar warns that playback is not keeping up, judged
@@ -39,6 +41,7 @@ impl Default for FrameStats {
             last_draw: Instant::now(),
             frame_pending: None,
             window_seeks: 0,
+            window_lost: 0,
             drawn_position: -1.0,
             watch: PerfWatch::default(),
         }
@@ -81,7 +84,7 @@ impl FrameStats {
     /// Once a window has passed: log its rates, judge the warning from it
     /// and `player`'s counts, and start the next. Whether the warning came
     /// or went.
-    pub(super) fn close_window_if_due(&mut self, player: &Player) -> bool {
+    pub(super) fn close_window_if_due(&mut self, player: &Player, pacing: &mut super::pacing::Pacing) -> bool {
         let elapsed = self.fps_since.elapsed();
         if elapsed < perf::WINDOW {
             return false;
@@ -89,11 +92,14 @@ impl FrameStats {
         if self.fps_count > 0 {
             let secs = elapsed.as_secs_f64();
             log::debug!(
-                "presented {:.1} frames/s, rendered {:.1}/s, {} never rendered, longest gap {} ms",
+                "presented {:.1} frames/s, rendered {:.1}/s, {} never rendered, {} passed over, {} refreshes skipped, longest gap {} ms; {}",
                 self.fps_count as f64 / secs,
                 self.draw_count as f64 / secs,
                 self.never_drawn,
-                self.longest_gap.as_millis()
+                player.lost_frames().saturating_sub(self.window_lost),
+                pacing.take_skipped(),
+                self.longest_gap.as_millis(),
+                crate::media::timing::summary()
             );
         }
         // A few reads and uncontended locks every two seconds;
@@ -105,6 +111,8 @@ impl FrameStats {
             seeking: player.seeks() != self.window_seeks || !player.settled(),
         };
         let changed = self.watch.close(totals, self.never_drawn, self.draw_count, elapsed);
+        pacing.take_skipped();
+        self.window_lost = player.lost_frames();
         self.start_window(player.seeks());
         changed
     }

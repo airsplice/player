@@ -149,5 +149,9 @@ symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
 xattr = { path = "vendor/xattr" }
 # Parses 4K wavefront HEVC streams; see vendor/cros-codecs/PATCHED.md.
 cros-codecs = { path = "vendor/cros-codecs" }
+# Draws 4:2:0 video on the GPU on Linux; see vendor/gpui/PATCHED.md.
+gpui = { path = "vendor/gpui" }
+# Imports the HEVC decoder's buffers for GPUI; see vendor/blade-graphics/PATCHED.md.
+blade-graphics = { path = "vendor/blade-graphics" }
 # Adds a header the ARM assembly needs; see vendor/rav1d/PATCHED.md.
 rav1d = { path = "vendor/rav1d" }

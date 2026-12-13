@@ -31,12 +31,12 @@ impl MediaPlayer {
                         .when(opacity < 1.0, |el| el.opacity(opacity))
                         .child(letterbox::bars(&frame))
                         .child(
-                            img(frame)
+                            div()
                                 .when(i == top, |el| el.debug_selector(|| "video-frame".into()))
                                 .absolute()
                                 .inset_0()
                                 .size_full()
-                                .object_fit(ObjectFit::Contain),
+                                .child(frame.element()),
                         )
                 }))
                 // Dimmed by a remote: black over the picture.

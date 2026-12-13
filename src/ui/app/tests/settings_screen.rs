@@ -8,7 +8,7 @@ fn upscaling_is_a_setting_that_reaches_the_picture(cx: &mut gpui::TestAppContext
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![fixture("video_only.mp4")], None, window, cx));
     tick_until(&view, vcx, "the first frame", |v| v.shown.frame.is_some());
     let frame_size = |view: &gpui::Entity<MediaPlayer>, vcx: &mut gpui::VisualTestContext| {
-        view.read_with(vcx, |v, _| v.shown.frame.as_ref().map(|f| f.size(0)).map(|s| (s.width.0 as u32, s.height.0 as u32)).unwrap())
+        view.read_with(vcx, |v, _| v.shown.frame.as_ref().map(|f| f.size()).map(|s| (s.width.0 as u32, s.height.0 as u32)).unwrap())
     };
     let (source, limit) = view.read_with(vcx, |v, _| {
         let video = v.shown.player.as_ref().unwrap().info.video.as_ref().unwrap();
@@ -28,9 +28,26 @@ fn upscaling_is_a_setting_that_reaches_the_picture(cx: &mut gpui::TestAppContext
     assert!(view.read_with(vcx, |v, _| v.upscaling && v.snapshot(false).upscaling), "on, and saved");
     vcx.simulate_keystrokes("escape");
 
+    // YUV video is upscaled where it is drawn, and the test window draws
+    // nothing: the setting must reach what the renderer asks, and its
+    // report the info panel.
+    if view.read_with(vcx, |v, _| v.shown.frame.as_ref().is_some_and(crate::ui::frame::Frame::is_drawn_yuv)) {
+        let draw = view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().draw_upscale());
+        assert!(draw.budget().is_some(), "on: the renderer is asked to upscale");
+        let target = upscale::target_size(source, limit).expect("the small fixture gains from upscaling in the test window");
+        draw.report(UpscaleStatus::Active { from: source, to: target });
+        let status = view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().upscale_status());
+        assert_eq!(status, UpscaleStatus::Active { from: source, to: target });
+        assert!(MediaPlayer::upscale_label(&status).contains(name), "the info panel names the upscaler");
+        view.update_in(vcx, |v, _, cx| v.set_upscaling(false, cx));
+        assert!(draw.budget().is_none(), "off: the renderer is told not to");
+        assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().upscale_status()), UpscaleStatus::Off);
+        return;
+    }
+
     // Frames now arrive upscaled to fill the window, up to 2x.
     let target = upscale::target_size(source, limit).expect("the small fixture gains from upscaling in the test window");
-    tick_until(&view, vcx, "an upscaled frame", |v| v.shown.frame.as_ref().is_some_and(|f| f.size(0).width.0 as u32 == target.0));
+    tick_until(&view, vcx, "an upscaled frame", |v| v.shown.frame.as_ref().is_some_and(|f| f.size().width.0 as u32 == target.0));
     assert_eq!(frame_size(&view, vcx), target);
     let status = view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().upscale_status());
     assert_eq!(status, UpscaleStatus::Active { from: source, to: target });
@@ -42,7 +59,7 @@ fn upscaling_is_a_setting_that_reaches_the_picture(cx: &mut gpui::TestAppContext
         v.play_pause(&PlayPause, window, cx);
         v.set_upscaling(false, cx);
     });
-    tick_until(&view, vcx, "the paused frame at its own size", |v| v.shown.frame.as_ref().is_some_and(|f| f.size(0).width.0 as u32 == source.0));
+    tick_until(&view, vcx, "the paused frame at its own size", |v| v.shown.frame.as_ref().is_some_and(|f| f.size().width.0 as u32 == source.0));
     assert!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().is_paused()), "still paused");
 }
 

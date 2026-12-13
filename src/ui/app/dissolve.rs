@@ -192,9 +192,9 @@ impl MediaPlayer {
     /// dissolve, the outgoing picture under the incoming one. With
     /// `covers`, cover art counts as a picture (the output windows show it
     /// full screen; the main window shows it beside the title).
-    pub(in crate::ui) fn layers(&self, covers: bool) -> Vec<(Arc<RenderImage>, f32)> {
-        let pick = |frame: &Option<Arc<RenderImage>>, cover: &Option<Arc<RenderImage>>| {
-            frame.clone().or_else(|| if covers { cover.clone() } else { None })
+    pub(in crate::ui) fn layers(&self, covers: bool) -> Vec<(Frame, f32)> {
+        let pick = |frame: &Option<Frame>, cover: &Option<Arc<RenderImage>>| {
+            frame.clone().or_else(|| if covers { cover.clone().map(Frame::from) } else { None })
         };
         let incoming = pick(&self.shown.frame, &self.shown.cover);
         let outgoing = self.transitions.outgoing.as_ref().and_then(|o| pick(&o.loaded.frame, &o.loaded.cover));
@@ -209,10 +209,10 @@ impl MediaPlayer {
     /// The layers for the sharing outputs (cover art counting as a
     /// picture), each marked when it may be transparent: an image or
     /// animation, or cover art. Video never is.
-    pub(super) fn share_layers(&self) -> Vec<(Arc<RenderImage>, f32, bool)> {
+    pub(super) fn share_layers(&self) -> Vec<(Frame, f32, bool)> {
         let pick = |l: &Loaded| match (&l.frame, &l.cover) {
             (Some(f), _) => Some((f.clone(), l.player.as_ref().is_some_and(|p| p.is_picture()))),
-            (None, Some(c)) => Some((c.clone(), true)),
+            (None, Some(c)) => Some((Frame::from(c.clone()), true)),
             (None, None) => None,
         };
         let incoming = pick(&self.shown);

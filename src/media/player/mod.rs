@@ -35,6 +35,7 @@ use symphonia::core::formats::TrackType;
 use symphonia::core::units::TimeBase;
 
 use super::audio::{AudioOutput, Clock, Converter};
+pub use super::video::Picture;
 use super::picture::{self, Outline};
 use super::upscale;
 use super::video::{self, VideoDecoder};
@@ -57,6 +58,9 @@ const NO_GENERATION: u64 = u64::MAX;
 const PREROLL_TOLERANCE: f64 = 0.1;
 /// Timestamps this close count as the same instant (container rounding).
 const SAME_TIME: f64 = 0.002;
+/// How far ahead of the clock a frame is taken, in seconds, unless the
+/// caller says: about the time it takes to reach the screen.
+pub const EARLY: f64 = 0.004;
 /// Longest the clock waits for the first video frame after open or seek.
 const MAX_PREROLL: StdDuration = StdDuration::from_millis(500);
 /// The newest decoded frame trailing the clock by this much is a picture
@@ -110,12 +114,21 @@ impl std::fmt::Debug for Image {
     }
 }
 
+/// What `Player::take_frame_due` found.
+pub struct Taken {
+    pub frame: Option<VideoFrame>,
+    /// How long before the cut-off the frame taken was due, in seconds.
+    pub made_by: Option<f64>,
+    /// How long after the cut-off the next frame is due, if one is decoded.
+    pub missed_by: Option<f64>,
+}
+
 pub struct VideoFrame {
     pub pts: f64,
     pub generation: u64,
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub picture: Picture,
 }
 
 struct Shared {
@@ -138,6 +151,10 @@ struct Shared {
     /// Upscale frames on the GPU to the output limit (the settings switch).
     upscale: AtomicBool,
     upscale_status: Mutex<upscale::Status>,
+    /// Upscaling where frames are drawn (see `upscale::DrawUpscale`), and
+    /// whether the latest frame went that way.
+    draw_upscale: Arc<upscale::DrawUpscale>,
+    drawn_upscaling: AtomicBool,
     /// Video frames that were due on screen but never got there: left
     /// undecoded, decoded too late, or replaced before the UI took them.
     /// Only ever incremented when a frame is lost, so it costs nothing
@@ -169,6 +186,16 @@ enum VideoMsg {
     EndOfStream { generation: u64 },
 }
 
+impl VideoMsg {
+    /// Bytes of compressed video carried.
+    fn size(&self) -> usize {
+        match self {
+            VideoMsg::Packet { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+}
+
 pub struct Player {
     pub info: MediaInfo,
     shared: Arc<Shared>,
@@ -184,6 +211,9 @@ pub struct Player {
     /// How long a still shows before it counts as finished; `None` keeps
     /// it up until the user moves on.
     still_secs: Option<f64>,
+    /// Lets the video decoder work ahead, if it can: on while this player
+    /// is the one on screen.
+    read_ahead: Option<video::ReadAhead>,
 }
 
 impl Shared {
@@ -202,6 +232,8 @@ impl Shared {
             max_frames: std::sync::atomic::AtomicUsize::new(MAX_QUEUED_FRAMES),
             upscale: AtomicBool::new(false),
             upscale_status: Mutex::new(upscale::Status::Off),
+            draw_upscale: Default::default(),
+            drawn_upscaling: AtomicBool::new(false),
             lost_frames: AtomicU64::new(0),
             settled: AtomicBool::new(false),
         }
@@ -262,9 +294,30 @@ impl Player {
 
         let mut audio_out = None;
         let mut audio_pipeline = None;
-        // With video to show, a missing audio output is not fatal: the video
-        // plays on the wall clock, without sound.
-        let output = match (&audio_track, &video_decoder) {
+        // With video to show, audio that cannot be decoded or has no output is
+        // not fatal: the video plays on the wall clock, without sound.
+        let mut audio_decoder = None;
+        if let Some(track) = &audio_track {
+            let made = track
+                .codec_params
+                .as_ref()
+                .and_then(|p| p.audio())
+                .ok_or_else(|| anyhow!("audio track has no codec parameters"))
+                .and_then(|params| {
+                    let decoder = AudioDec::new(params)?;
+                    let format = decoder.format(params)?;
+                    Ok((decoder, format))
+                });
+            match made {
+                Ok(made) => audio_decoder = Some(made),
+                Err(e) if video_decoder.is_some() => {
+                    log::warn!("audio cannot be decoded, playing video without sound: {e:#}");
+                    info.audio_unavailable = Some("unsupported audio".into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let output = match (&audio_decoder, &video_decoder) {
             (None, _) => None,
             (Some(_), None) => Some(AudioOutput::open(audio_device, volume, muted).context("audio output unavailable")?),
             (Some(_), Some(_)) => match AudioOutput::open(audio_device, volume, muted) {
@@ -276,14 +329,7 @@ impl Player {
                 }
             },
         };
-        if let (Some(track), Some(out)) = (&audio_track, output) {
-            let params = track
-                .codec_params
-                .as_ref()
-                .and_then(|p| p.audio())
-                .ok_or_else(|| anyhow!("audio track has no codec parameters"))?;
-            let decoder = AudioDec::new(params)?;
-            let (src_rate, src_channels) = decoder.format(params)?;
+        if let (Some(track), Some((decoder, (src_rate, src_channels))), Some(out)) = (&audio_track, audio_decoder, output) {
             info.audio = Some(AudioInfo {
                 codec: decoder.name(),
                 sample_rate: src_rate,
@@ -325,6 +371,10 @@ impl Player {
         });
 
         let mut video_route = None;
+        let read_ahead = video_decoder.as_ref().and_then(|d| d.read_ahead());
+        if let Some(switch) = &read_ahead {
+            switch(true);
+        }
         if let (Some(decoder), Some(track)) = (video_decoder, &video_track) {
             let params = track.codec_params.as_ref().and_then(|p| p.video()).expect("checked when opening");
             let (tx, rx) = mpsc::sync_channel(VIDEO_PACKET_QUEUE);
@@ -362,6 +412,7 @@ impl Player {
             preroll_since: std::cell::Cell::new(std::time::Instant::now()),
             picture: None,
             still_secs: None,
+            read_ahead,
         })
     }
 
@@ -453,7 +504,12 @@ impl Player {
         if self.shared.max_frames.swap(limit, Ordering::Relaxed) == limit {
             return;
         }
-        if background && self.paused && self.shared.frames.lock().unwrap().len() > limit {
+        if let Some(switch) = &self.read_ahead {
+            switch(!background);
+        }
+        // A decoder that was working ahead holds frames this would leave
+        // in memory: re-cueing drops those too.
+        if background && self.paused && (self.read_ahead.is_some() || self.shared.frames.lock().unwrap().len() > limit) {
             self.seek(self.position());
         }
         self.shared.frames_cv.notify_all();
@@ -468,12 +524,22 @@ impl Player {
     /// decoded from now on.
     pub fn set_upscaling(&self, on: bool) {
         self.shared.upscale.store(on, Ordering::Relaxed);
+        self.shared.draw_upscale.set_on(on);
     }
 
     /// What upscaling did with the latest decoded frame (so, while paused,
     /// with the frame on screen).
     pub fn upscale_status(&self) -> upscale::Status {
+        if self.shared.drawn_upscaling.load(Ordering::Relaxed) {
+            return self.shared.draw_upscale.status();
+        }
         self.shared.upscale_status.lock().unwrap().clone()
+    }
+
+    /// Upscaling for frames upscaled where they are drawn (YUV video the
+    /// GPU converts), shared with whatever draws them.
+    pub fn draw_upscale(&self) -> Arc<upscale::DrawUpscale> {
+        self.shared.draw_upscale.clone()
     }
 
     /// Video frames lost so far because playback could not keep up. Only
@@ -526,6 +592,13 @@ impl Player {
 
     /// The newest decoded frame whose time has come, dropping any older ones.
     pub fn take_frame(&self) -> Option<VideoFrame> {
+        self.take_frame_due(EARLY).frame
+    }
+
+    /// The newest decoded frame due within `early` seconds, dropping any
+    /// older ones, and how close a call that was, for a caller that takes
+    /// frames in step with the display and keeps clear of close calls.
+    pub fn take_frame_due(&self, early: f64) -> Taken {
         let generation = self.shared.current();
         let target = *self.shared.seek_target.lock().unwrap();
         if !self.clock.is_primed() {
@@ -561,7 +634,7 @@ impl Player {
                 // must never make the picture step backwards.
                 lost += usize::from(running);
                 frames.pop_front();
-            } else if front.pts <= now + 0.004 {
+            } else if front.pts <= now + early {
                 lost += usize::from(running && best.as_ref().is_some_and(|b| b.pts >= target - SAME_TIME));
                 best = frames.pop_front();
             } else {
@@ -588,6 +661,11 @@ impl Player {
         {
             best = frames.pop_front();
         }
+        // Only frames chosen by the running clock say anything about how
+        // the clock and the display line up.
+        let cutoff = now + early;
+        let made_by = best.as_ref().filter(|_| running).map(|f| cutoff - f.pts);
+        let missed_by = frames.front().filter(|f| running && f.generation == generation).map(|f| f.pts - cutoff);
         drop(frames);
         self.shared.lose(lost);
         self.shared.frames_cv.notify_all();
@@ -597,7 +675,7 @@ impl Player {
                 self.shared.settled.store(true, Ordering::Relaxed);
             }
         }
-        best
+        Taken { frame: best, made_by, missed_by }
     }
 
     pub fn error(&self) -> Option<String> {

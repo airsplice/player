@@ -37,6 +37,7 @@ mod dissolve;
 mod frame_stats;
 mod loaded;
 mod outputs;
+mod pacing;
 mod picker;
 mod playlist;
 mod pointer;
@@ -51,7 +52,9 @@ pub use actions::*;
 use autosave::Autosave;
 use dissolve::Transitions;
 use frame_stats::FrameStats;
-use loaded::{Loaded, image_to_render, to_render_image};
+use loaded::{Loaded, image_to_render};
+use pacing::Pacing;
+use crate::ui::frame::Frame;
 use picker::{Picker, PickerItem, PickerKind, PickerTarget};
 use playlist::{Change, Playlist};
 use pointer::{Drag, Pointer};
@@ -128,6 +131,10 @@ pub struct MediaPlayer {
     /// Frames shown and renders made, for the debug log and the
     /// performance warning.
     stats: FrameStats,
+    /// Which refresh of the display each video frame goes to.
+    pacing: Pacing,
+    /// A frame is asked for at the display's next refresh.
+    refresh_awaited: bool,
     /// The player error last copied into `shown.error`.
     player_error: Option<String>,
     os_media: Option<OsMedia>,
@@ -209,6 +216,8 @@ impl MediaPlayer {
             pointer: Pointer::default(),
             player_error: None,
             stats: FrameStats::default(),
+            pacing: Pacing::default(),
+            refresh_awaited: false,
             os_media: None,
             autosave: Autosave::new(store),
             _ticker: ticker,
@@ -431,16 +440,16 @@ impl MediaPlayer {
         self.refresh_paused_frame();
         let Some(player) = &self.shown.player else { return };
         player.set_output_limit(limit.0, limit.1);
-        let mut changed = false;
-        if let Some(frame) = player.take_frame() {
-            let image = to_render_image(frame.width, frame.height, frame.bgra);
-            if let Some(old) = self.shown.frame.replace(image) {
-                let _ = window.drop_image(old);
-            }
-            changed = true;
-            self.stats.frame_taken(frame.generation, player.is_paused());
+        // Playing video takes its frames as the display refreshes. This
+        // timer takes them when that is not happening: paused, or in a
+        // window nobody can see, whose outputs still want the picture.
+        let playing_video = !player.is_paused() && player.info.video.is_some();
+        if playing_video {
+            self.await_refresh(window, cx);
         }
-        changed |= self.stats.close_window_if_due(player);
+        let mut changed = !(playing_video && self.pacing.live(Instant::now())) && self.take_frame(window, false);
+        let Some(player) = &self.shown.player else { return };
+        changed |= self.stats.close_window_if_due(player, &mut self.pacing);
         let position = player.position();
         // The clock and seek bar move every 40 ms. The info panel's level
         // meters, while on screen, at 30 per second: smooth to the eye, where
@@ -471,6 +480,51 @@ impl MediaPlayer {
         if changed {
             cx.notify();
         }
+    }
+
+    /// Show the player's newest frame that is due, if there is a new one:
+    /// due by the usual margin, or, `paced`, by the one that suits this
+    /// refresh of the display.
+    fn take_frame(&mut self, window: &mut Window, paced: bool) -> bool {
+        let Some(player) = &self.shown.player else { return false };
+        let taken = player.take_frame_due(if paced { self.pacing.early() } else { crate::media::EARLY });
+        if paced {
+            self.pacing.taken(taken.made_by, taken.missed_by);
+        }
+        let Some(frame) = taken.frame else { return false };
+        let image = Frame::new(frame.width, frame.height, frame.picture, Some(player.draw_upscale()));
+        if let Some(old) = self.shown.frame.replace(image) {
+            old.release(window);
+        }
+        self.stats.frame_taken(frame.generation, player.is_paused());
+        true
+    }
+
+    /// Ask to be told of the display's next refresh, once.
+    fn await_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refresh_awaited {
+            return;
+        }
+        self.refresh_awaited = true;
+        let this = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = this.update(cx, |this, cx| this.refreshed(window, cx));
+        });
+    }
+
+    /// The display is refreshing: while video plays, take the frame for
+    /// this refresh, which is drawn straight after, and ask for the next.
+    fn refreshed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_awaited = false;
+        self.pacing.refreshed(Instant::now());
+        if !self.shown.player.as_ref().is_some_and(|p| !p.is_paused() && p.info.video.is_some()) {
+            return;
+        }
+        if self.take_frame(window, true) {
+            self.share_picture();
+            cx.notify();
+        }
+        self.await_refresh(window, cx);
     }
 
     /// The playlist entry that follows the one on screen when it ends, by
@@ -786,8 +840,8 @@ impl MediaPlayer {
         self.shown.player = None;
         self.shown.ended = false;
         self.stats.drawn_position = -1.0;
-        for image in [self.shown.frame.take(), self.shown.cover.take()].into_iter().flatten() {
-            let _ = window.drop_image(image);
+        for image in self.shown.frame.take().into_iter().chain(self.shown.cover.take().map(Frame::from)) {
+            image.release(window);
         }
     }
 
@@ -895,7 +949,7 @@ impl MediaPlayer {
     /// the size it was decoded at. Once the display size has settled (or
     /// upscaling was switched), decode it again by seeking to where it is.
     fn refresh_paused_frame(&mut self) {
-        let shown = self.shown.frame.as_ref().map(|f| f.size(0)).map(|s| (s.width.0 as u32, s.height.0 as u32));
+        let shown = self.shown.frame.as_ref().map(|f| f.size()).map(|s| (s.width.0 as u32, s.height.0 as u32));
         let Some(p) = self.shown.player.as_mut() else { return };
         // A still is decoded at the size it is shown at, so it needs this
         // even while playing.
@@ -917,6 +971,11 @@ impl MediaPlayer {
                 let at = p.position();
                 p.seek(at);
             }
+            return;
+        }
+        // Pictures upscaled where they are drawn follow the size by
+        // themselves.
+        if self.shown.frame.as_ref().is_some_and(Frame::is_drawn_yuv) {
             return;
         }
         let showing = match p.upscale_status() {

@@ -164,5 +164,12 @@ with `[patch.crates-io]` in `Cargo.toml`.
   Patched in `vendor/rav1d`.
 - xattr 0.2.3 (via GPUI) does not build against current libc on Linux.
   Patched in `vendor/xattr`.
-- OpenH264's threaded mode deadlocks on streams with B-frames, so software
-  H.264 decodes on one thread.
+- OpenH264's threaded mode deadlocks on streams with B-frames, so each
+  decoder runs on one thread. `src/media/video/sections.rs` runs two of
+  them, one per section between IDR pictures, where there are cores to
+  spare.
+- GPUI draws video only on macOS; elsewhere it takes BGRA images, and each
+  present says the whole window changed. Patched for Linux in `vendor/gpui`
+  (4:2:0 video converted and upscaled on the GPU, the areas a frame changed)
+  and `vendor/blade-graphics` (the Pi HEVC decoder's buffers imported
+  without a copy, the changed areas passed to the present).

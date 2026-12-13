@@ -13,7 +13,9 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 use std::mem::size_of;
@@ -21,6 +23,7 @@ use std::mem::size_of;
 use anyhow::{Context as _, Result, anyhow, bail};
 use v4l2r::bindings as b;
 
+use super::super::Picture;
 use super::col128::Col128;
 use super::frames::{FrameControls, HevcFrames, tag_to_ns};
 use super::uapi;
@@ -68,6 +71,82 @@ const OUTPUT_BUFFERS: u32 = 2;
 /// Capture buffers beyond the stream's DPB: the picture being decoded plus
 /// slack for the driver.
 const EXTRA_CAPTURE_BUFFERS: usize = 3;
+/// Further buffers to lend out as pictures (see `Tiled`): enough for the
+/// player's queue and what is on screen, within a memory budget. With none
+/// spare a picture is copied instead, as it was before lending.
+const MOST_LENT: usize = 14;
+const FEWEST_LENT: usize = 4;
+const LENT_BUDGET_BYTES: u64 = 192 << 20;
+/// Lend only while this many buffers stay free for decoding.
+const KEEP_FREE: usize = 2;
+/// Allocated past each picture plane, for GPUs that import the buffer and
+/// want a little more memory than the picture fills (the Pi's: 256 bytes).
+const IMPORT_SLACK_BYTES: u64 = 4096;
+
+/// A picture lent out of the decoder's buffer: the GPU reads it in place
+/// (GPUI's `YuvPlanes::Col128`), so the CPU never touches it. The buffer
+/// stays out of use until this is dropped.
+pub struct Tiled {
+    pub luma: DmaPlane,
+    pub chroma: DmaPlane,
+    pub width: u32,
+    pub height: u32,
+    /// Rows per luma column.
+    pub column_height: u32,
+    pub ten_bit: bool,
+    pub lease: Lease,
+}
+
+/// One plane's dma-buf.
+#[derive(Clone)]
+pub struct DmaPlane {
+    pub fd: Arc<OwnedFd>,
+    pub size: u64,
+    /// Unique to this buffer for the life of the process.
+    pub key: u64,
+}
+
+/// Marks a lent buffer as out of use until dropped.
+pub struct Lease(Arc<AtomicBool>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Tiled {
+    /// BGRA on the CPU, for what needs it (sharing with other apps,
+    /// upscaling).
+    pub fn to_bgra(&self) -> Vec<u8> {
+        let read = |p: &DmaPlane| -> Result<Vec<u8>> {
+            let map = Mapping::new(p.fd.as_raw_fd(), 0, p.size as u32)?;
+            let sync = |flags: u64| {
+                // SAFETY: valid dma-buf fd and in-param.
+                let _ = unsafe { ioctl::dma_buf_sync(p.fd.as_raw_fd(), &(flags | DMA_BUF_SYNC_READ)) };
+            };
+            sync(DMA_BUF_SYNC_START);
+            let bytes = map.slice().to_vec();
+            sync(DMA_BUF_SYNC_END);
+            Ok(bytes)
+        };
+        match (read(&self.luma), read(&self.chroma)) {
+            (Ok(luma), Ok(chroma)) => Col128 {
+                luma: &luma,
+                chroma: &chroma,
+                width: self.width as usize,
+                height: self.height as usize,
+                column_height: self.column_height as usize,
+                ten_bit: self.ten_bit,
+            }
+            .to_bgra(),
+            (Err(e), _) | (_, Err(e)) => {
+                log::warn!("reading a lent HEVC picture: {e:#}");
+                vec![0; self.width as usize * self.height as usize * 4]
+            }
+        }
+    }
+}
 /// Generous: a 4K picture decodes in a few milliseconds.
 const DECODE_TIMEOUT_MS: i32 = 2000;
 
@@ -187,7 +266,9 @@ struct CaptureBuffer {
     planes: [Mapping; 2],
     /// Set for buffers we allocated (cached, from a DMA heap) rather than
     /// the driver's uncached MMAP ones.
-    dmabufs: Option<[OwnedFd; 2]>,
+    dmabufs: Option<[DmaPlane; 2]>,
+    /// Lent out as a picture (`Tiled`), so not to be reused.
+    lent: Arc<AtomicBool>,
     /// The picture it holds, while that picture may still be referenced.
     tag: Option<u64>,
     /// Decoded but not yet converted: must not be reused even if the
@@ -215,6 +296,9 @@ struct Device {
     ten_bit: bool,
     /// Reused across pictures: plane copies out of the device mappings.
     scratch: std::cell::RefCell<(Vec<u8>, Vec<u8>)>,
+    /// The buffers allocated beyond the decoder's own, the most that may be
+    /// lent out at once: lending never takes one decoding needs.
+    lendable: usize,
 }
 
 /// Set one plain integer control outside any request.
@@ -295,13 +379,25 @@ impl Device {
             column_height,
             ten_bit,
             scratch: Default::default(),
+            lendable: 0,
         };
         dev.output = dev.allocate(OUTPUT, OUTPUT_BUFFERS, 1)?.into_iter().map(|mut p| p.remove(0)).collect();
-        let count = (frame.max_dpb + EXTRA_CAPTURE_BUFFERS) as u32;
         // SAFETY: as above.
         let sizes = unsafe { [fmt.fmt.pix_mp.plane_fmt[0].sizeimage, fmt.fmt.pix_mp.plane_fmt[1].sizeimage] };
-        match dev.allocate_cached(count, sizes) {
-            Ok(capture) => dev.capture = capture,
+        let count = (frame.max_dpb + EXTRA_CAPTURE_BUFFERS) as u32;
+        // Lending needs dma-bufs and the GPU drawing YUV; MMAP buffers stay
+        // at the decoder's minimum.
+        let picture_bytes = (sizes[0] as u64 + sizes[1] as u64).max(1);
+        let lent = if super::super::yuv::GPU_YUV {
+            ((LENT_BUDGET_BYTES / picture_bytes) as usize).clamp(FEWEST_LENT, MOST_LENT) as u32
+        } else {
+            0
+        };
+        match dev.allocate_cached(count + lent, sizes) {
+            Ok(capture) => {
+                dev.lendable = capture.len().saturating_sub(count as usize);
+                dev.capture = capture;
+            }
             Err(e) => log::debug!("HEVC picture buffers: uncached ({e:#})"),
         }
         if dev.capture.is_empty() {
@@ -311,7 +407,7 @@ impl Device {
             .map(|mut planes| {
                 let chroma = planes.remove(1);
                 let luma = planes.remove(0);
-                CaptureBuffer { planes: [luma, chroma], dmabufs: None, tag: None, pinned: false }
+                CaptureBuffer { planes: [luma, chroma], dmabufs: None, lent: Default::default(), tag: None, pinned: false }
             })
             .collect();
         }
@@ -367,18 +463,27 @@ impl Device {
         let mut req = b::v4l2_requestbuffers { count, type_: CAPTURE, memory: DMABUF, ..Default::default() };
         // SAFETY: valid fd and in/out-param.
         unsafe { ioctl::reqbufs(fd, &mut req) }.context("requesting DMABUF picture buffers")?;
-        let plane = |len: u32| -> Result<(Mapping, OwnedFd)> {
-            let mut alloc = DmaHeapAllocation { len: len as u64, fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32, ..Default::default() };
+        static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+        let plane = |len: u32| -> Result<(Mapping, DmaPlane)> {
+            // Slack past the picture: a GPU importing the buffer may want a
+            // little more memory than the picture fills.
+            let alloc_len = len as u64 + IMPORT_SLACK_BYTES;
+            let mut alloc = DmaHeapAllocation { len: alloc_len, fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32, ..Default::default() };
             // SAFETY: valid heap fd and in/out-param.
             unsafe { ioctl::dma_heap_alloc(heap.as_raw_fd(), &mut alloc) }.context("allocating from the DMA heap")?;
             // SAFETY: the kernel returned a new fd we now own.
             let buf = unsafe { OwnedFd::from_raw_fd(alloc.fd as RawFd) };
-            Ok((Mapping::new(buf.as_raw_fd(), 0, len)?, buf))
+            // The heap rounds up to whole pages; the dma-buf says how far.
+            // SAFETY: valid fd.
+            let size = unsafe { libc::lseek(buf.as_raw_fd(), 0, libc::SEEK_END) };
+            let size = if size > 0 { size as u64 } else { alloc_len };
+            let map = Mapping::new(buf.as_raw_fd(), 0, len)?;
+            Ok((map, DmaPlane { fd: Arc::new(buf), size, key: NEXT_KEY.fetch_add(1, Ordering::Relaxed) }))
         };
         let buffers = (0..req.count)
             .map(|_| {
                 let ((luma, lfd), (chroma, cfd)) = (plane(sizes[0])?, plane(sizes[1])?);
-                Ok(CaptureBuffer { planes: [luma, chroma], dmabufs: Some([lfd, cfd]), tag: None, pinned: false })
+                Ok(CaptureBuffer { planes: [luma, chroma], dmabufs: Some([lfd, cfd]), lent: Default::default(), tag: None, pinned: false })
             })
             .collect::<Result<Vec<_>>>();
         if buffers.is_err() {
@@ -399,7 +504,7 @@ impl Device {
         let mut planes = [b::v4l2_plane::default(); 2];
         if let Some(fds) = &self.capture[index].dmabufs {
             for (p, (fd, map)) in planes.iter_mut().zip(fds.iter().zip(&self.capture[index].planes)) {
-                p.m.fd = fd.as_raw_fd();
+                p.m.fd = fd.fd.as_raw_fd();
                 p.length = map.len as u32;
             }
         }
@@ -436,7 +541,7 @@ impl Device {
         let target = self
             .capture
             .iter()
-            .position(|c| c.tag.is_none() && !c.pinned)
+            .position(|c| c.tag.is_none() && !c.pinned && !c.lent.load(Ordering::Acquire))
             .ok_or_else(|| anyhow!("no free picture buffer (DPB larger than declared)"))?;
         self.queue_capture(target)?;
 
@@ -519,11 +624,45 @@ impl Device {
         Ok(target)
     }
 
+    /// Lend the picture in `index` (see `Tiled`) if the GPU can read it in
+    /// place and enough buffers stay free for decoding; else `None`, and
+    /// the picture is copied out.
+    fn lend(&self, index: usize) -> Option<Tiled> {
+        if !super::super::yuv::GPU_YUV {
+            return None;
+        }
+        let c = &self.capture[index];
+        let [luma, chroma] = c.dmabufs.as_ref()?;
+        let lent = self.capture.iter().filter(|c| c.lent.load(Ordering::Acquire)).count();
+        if lent >= self.lendable {
+            return None;
+        }
+        let free = self
+            .capture
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| *i != index && c.tag.is_none() && !c.pinned && !c.lent.load(Ordering::Acquire))
+            .count();
+        if free < KEEP_FREE {
+            return None;
+        }
+        c.lent.store(true, Ordering::Release);
+        Some(Tiled {
+            luma: luma.clone(),
+            chroma: chroma.clone(),
+            width: self.width,
+            height: self.height,
+            column_height: self.column_height as u32,
+            ten_bit: self.ten_bit,
+            lease: Lease(c.lent.clone()),
+        })
+    }
+
     fn unpin(&mut self, index: usize) {
         self.capture[index].pinned = false;
     }
 
-    fn picture(&self, index: usize, scale: usize) -> (Vec<u8>, usize, usize) {
+    fn picture(&self, index: usize, scale: usize) -> (Picture, usize, usize) {
         let c = &self.capture[index];
         let col = |luma, chroma| Col128 {
             luma,
@@ -541,11 +680,11 @@ impl Device {
                     // SAFETY: valid dma-buf fd and in-param. A failed sync
                     // can only mean stale cache lines; there is no better
                     // fallback than reading anyway.
-                    let _ = unsafe { ioctl::dma_buf_sync(fd.as_raw_fd(), &(flags | DMA_BUF_SYNC_READ)) };
+                    let _ = unsafe { ioctl::dma_buf_sync(fd.fd.as_raw_fd(), &(flags | DMA_BUF_SYNC_READ)) };
                 }
             };
             sync(DMA_BUF_SYNC_START);
-            let picture = col(c.planes[0].slice(), c.planes[1].slice()).to_bgra_scaled(scale);
+            let picture = col(c.planes[0].slice(), c.planes[1].slice()).picture(scale);
             sync(DMA_BUF_SYNC_END);
             return picture;
         }
@@ -555,7 +694,7 @@ impl Device {
         let (luma, chroma) = &mut *scratch;
         parallel_copy(c.planes[0].slice(), luma);
         parallel_copy(c.planes[1].slice(), chroma);
-        col(luma, chroma).to_bgra_scaled(scale)
+        col(luma, chroma).picture(scale)
     }
 
     fn release_all(&mut self) {
@@ -672,9 +811,13 @@ impl Worker {
         let Some((index, pts, w, h)) = picture else { return self.reorder.push([]) };
         let dev = self.device.as_mut().expect("device open");
         let frame = (pts >= self.discard_before).then(|| {
+            if let Some(tiled) = dev.lend(index) {
+                let (width, height) = (tiled.width, tiled.height);
+                return DecodedFrame { pts, width, height, picture: Picture::Tiled(tiled) };
+            }
             let scale = super::super::yuv::scale_for(w, h, self.limit);
-            let (bgra, width, height) = dev.picture(index, scale);
-            DecodedFrame { pts, width: width as u32, height: height as u32, bgra }
+            let (picture, width, height) = dev.picture(index, scale);
+            DecodedFrame { pts, width: width as u32, height: height as u32, picture }
         });
         dev.unpin(index);
         self.reorder.push(frame)

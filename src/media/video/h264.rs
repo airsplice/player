@@ -245,6 +245,12 @@ pub fn is_keyframe(data: &[u8], nal_length_size: usize) -> bool {
     })
 }
 
+/// Whether the access unit is an IDR picture: it and everything after it in
+/// decode order refer to nothing before it, and are shown after it.
+pub fn is_idr(data: &[u8], nal_length_size: usize) -> bool {
+    nal_units(data, nal_length_size).any(|nal| nal.first().is_some_and(|header| header & 0x1f == NAL_IDR))
+}
+
 /// Whether every slice of the access unit has `nal_ref_idc` 0: no other
 /// picture refers to it, so it can be left undecoded.
 pub fn is_droppable(data: &[u8], nal_length_size: usize) -> bool {
@@ -321,7 +327,7 @@ impl H264Decoder {
             )
         };
         let scale = yuv::scale_for(w as u32, h as u32, self.limit);
-        let (bgra, ow, oh) = yuv::to_bgra_scaled(&Planes {
+        let (picture, ow, oh) = yuv::picture(&Planes {
             y,
             u,
             v,
@@ -332,7 +338,7 @@ impl H264Decoder {
             subsampling: Subsampling::S420,
             bit_depth: 8,
         }, scale);
-        Some(DecodedFrame { pts, width: ow as u32, height: oh as u32, bgra })
+        Some(DecodedFrame { pts, width: ow as u32, height: oh as u32, picture })
     }
 }
 

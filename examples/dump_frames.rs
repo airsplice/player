@@ -27,7 +27,7 @@ fn main() -> anyhow::Result<()> {
             out.write_all(&f.pts.to_le_bytes())?;
             out.write_all(&f.width.to_le_bytes())?;
             out.write_all(&f.height.to_le_bytes())?;
-            out.write_all(&f.bgra)?;
+            out.write_all(&f.picture.bgra(f.width, f.height))?;
             count += 1;
         }
         Ok(())

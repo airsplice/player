@@ -147,13 +147,13 @@ impl Sharing {
     }
 
     /// Hand the mixer what is on screen, when it has changed.
-    pub(super) fn show(&mut self, layers: &[(Arc<RenderImage>, f32, bool)], intensity: f32) {
+    pub(super) fn show(&mut self, layers: &[(Frame, f32, bool)], intensity: f32) {
         if !self.mixer.any() {
             self.last = None;
             return;
         }
         let key = (
-            layers.iter().map(|(l, o, _)| (Arc::as_ptr(l) as usize, (o * 1000.0) as u32)).collect::<Vec<_>>(),
+            layers.iter().map(|(l, o, _)| (l.id(), (o * 1000.0) as u32)).collect::<Vec<_>>(),
             (intensity * 1000.0) as u32,
         );
         if self.last.as_ref() == Some(&key) {
@@ -167,7 +167,7 @@ impl Sharing {
             self.interval = self.interval * 0.9 + secs * 0.1;
         }
         let fps = 1.0 / self.interval;
-        let layers = layers.iter().map(|(l, o, a)| Layer { image: l.clone() as Arc<dyn Pixels>, opacity: *o, may_have_alpha: *a }).collect();
+        let layers = layers.iter().map(|(l, o, a)| Layer { image: l.pixels(), opacity: *o, may_have_alpha: *a }).collect();
         self.mixer.show(Scene { layers, intensity, fps, at: now });
     }
 }

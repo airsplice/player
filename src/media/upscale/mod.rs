@@ -102,6 +102,68 @@ pub fn target_size(src: (u32, u32), limit: (u32, u32)) -> Option<(u32, u32)> {
     Some(((src.0 as f64 * factor).round() as u32, (src.1 as f64 * factor).round() as u32))
 }
 
+/// Upscaling done where the picture is drawn (GPUI's renderer on Linux,
+/// for video it converts from YUV): the renderer asks for the budget and
+/// reports what it did. One per file, so stopping holds for the file, as
+/// `Stage` does for frames upscaled in the video thread.
+#[derive(Default)]
+pub struct DrawUpscale {
+    on: std::sync::atomic::AtomicBool,
+    stopped: std::sync::atomic::AtomicBool,
+    /// The time one picture's upscaling may take, in microseconds.
+    budget_us: std::sync::atomic::AtomicU64,
+    status: std::sync::Mutex<Option<Status>>,
+    /// Smoothed time between frames and the last frame's time.
+    timing: std::sync::Mutex<(Option<f64>, Option<f64>)>,
+}
+
+impl DrawUpscale {
+    pub fn set_on(&self, on: bool) {
+        self.on.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A frame at `pts` is on its way: the budget follows the frame rate.
+    pub fn note_frame(&self, pts: f64) {
+        let mut timing = self.timing.lock().unwrap();
+        let (interval, last) = &mut *timing;
+        if let Some(last) = last.replace(pts) {
+            let gap = pts - last;
+            if gap > 0.0 && gap < 0.5 {
+                *interval = Some(interval.map_or(gap, |i| 0.9 * i + 0.1 * gap));
+            }
+        }
+        let budget = BUDGET_SHARE * interval.unwrap_or(1.0 / 30.0);
+        self.budget_us.store((budget * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The budget, or `None` not to upscale (switched off, or stopped).
+    pub fn budget(&self) -> Option<std::time::Duration> {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.on.load(Relaxed) && !self.stopped.load(Relaxed)).then(|| std::time::Duration::from_micros(self.budget_us.load(Relaxed)))
+    }
+
+    /// What drawing did; too slow stops upscaling for the file.
+    pub fn report(&self, status: Status) {
+        if status == Status::TooSlow {
+            log::warn!("upscaling stopped for this file: too slow on the GPU");
+            self.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        *self.status.lock().unwrap() = Some(status);
+    }
+
+    /// The status to show.
+    pub fn status(&self) -> Status {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.stopped.load(Relaxed) {
+            return Status::TooSlow;
+        }
+        if !self.on.load(Relaxed) {
+            return Status::Off;
+        }
+        self.status.lock().unwrap().clone().unwrap_or(Status::NotNeeded)
+    }
+}
+
 type Factory = Box<dyn FnMut() -> Option<Box<dyn Upscaler>> + Send>;
 type Clock = Box<dyn FnMut() -> Instant + Send>;
 

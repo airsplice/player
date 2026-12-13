@@ -4,14 +4,14 @@
 //! (the Raspberry Pi 5's) each one costs a refresh: three of them held
 //! full-screen video to 20 frames a second.
 
-use std::sync::Arc;
+use gpui::{Bounds, ObjectFit, Pixels, Styled, canvas, fill, point, px, size};
 
-use gpui::{Bounds, ObjectFit, Pixels, RenderImage, Styled, canvas, fill, point, px, size};
+use super::frame::Frame;
 
 /// Bars for `image` shown with `ObjectFit::Contain` in the bounds this fills.
 /// Place it absolutely, behind the image, in the same box.
-pub fn bars(image: &Arc<RenderImage>) -> impl gpui::IntoElement {
-    let image_size = image.size(0);
+pub fn bars(image: &Frame) -> impl gpui::IntoElement {
+    let image_size = image.size();
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {

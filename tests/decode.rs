@@ -70,7 +70,8 @@ fn decode_video_limited(name: &str, backend: Backend, limit: Option<(u32, u32)>)
 
 fn centre_rgb(f: &DecodedFrame) -> (u8, u8, u8) {
     let i = ((f.height / 2 * f.width + f.width / 2) * 4) as usize;
-    (f.bgra[i + 2], f.bgra[i + 1], f.bgra[i])
+    let bgra = f.picture.bgra(f.width, f.height);
+    (bgra[i + 2], bgra[i + 1], bgra[i])
 }
 
 /// Returns false if the backend is not available on this platform.
@@ -93,7 +94,7 @@ fn assert_red_green_blue_limited(name: &str, backend: Backend, limit: Option<(u3
     let start = frames[0].0;
     for (i, (pts, f)) in frames.iter().enumerate() {
         assert_eq!((f.width, f.height), size, "{name}: frame size");
-        assert_eq!(f.bgra.len(), (size.0 * size.1 * 4) as usize, "{name}: frame {i} buffer");
+        assert_eq!(f.picture.bgra(f.width, f.height).len(), (size.0 * size.1 * 4) as usize, "{name}: frame {i} buffer");
         let expected = start + i as f64 / 25.0;
         assert!((pts - expected).abs() < 0.002, "{name}: frame {i} pts {pts:.3}, want {expected:.3}");
         let (r, g, b) = centre_rgb(f);
@@ -124,9 +125,12 @@ fn expect_hardware(available: bool, what: &str) {
 /// and of the upload for each halving.
 #[test]
 fn software_decoders_shrink_frames_to_the_screen() {
+    // Where the GPU converts 4:2:0 as it draws, it scales too: decoders
+    // hand over every picture at full size.
+    let shrunk = |size| if airsplice_player::media::video::yuv::GPU_YUV { (320, 240) } else { size };
     for name in ["vp8_opus.webm", "av1_opus.webm", "av1_10bit_opus51.mkv", "h264_aac.mp4"] {
-        assert!(assert_red_green_blue_limited(name, Backend::Software, Some((160, 120)), (160, 120)), "{name}");
-        assert!(assert_red_green_blue_limited(name, Backend::Software, Some((80, 60)), (80, 60)), "{name}");
+        assert!(assert_red_green_blue_limited(name, Backend::Software, Some((160, 120)), shrunk((160, 120))), "{name}");
+        assert!(assert_red_green_blue_limited(name, Backend::Software, Some((80, 60)), shrunk((80, 60))), "{name}");
         // A screen even a pixel bigger than half keeps the full picture.
         assert!(assert_red_green_blue_limited(name, Backend::Software, Some((161, 120)), (320, 240)), "{name}");
     }
@@ -223,7 +227,8 @@ fn vp8_with_an_odd_frame_size() {
     // The last column and row, the ones without a full chroma sample pair.
     let frames = decode_video("vp8_odd_size.webm", Backend::Software).unwrap().unwrap();
     for (i, (_, f)) in frames.iter().enumerate() {
-        let (b, g, r) = (f.bgra[f.bgra.len() - 4], f.bgra[f.bgra.len() - 3], f.bgra[f.bgra.len() - 2]);
+        let bgra = f.picture.bgra(f.width, f.height);
+        let (b, g, r) = (bgra[bgra.len() - 4], bgra[bgra.len() - 3], bgra[bgra.len() - 2]);
         let want = [(255, 0, 0), (0, 255, 0), (0, 0, 255)][i / 25];
         let close = |a: u8, b: u8| a.abs_diff(b) <= 6;
         assert!(close(r, want.0) && close(g, want.1) && close(b, want.2), "frame {i} corner is ({r},{g},{b}), want {want:?}");
@@ -277,6 +282,50 @@ fn codecs_without_a_software_decoder_say_so() {
     for name in ["hevc_aac.mp4", "vp9_opus.webm"] {
         let err = decode_video(name, Backend::Software).err().unwrap_or_else(|| panic!("{name} has no software decoder"));
         assert!(err.to_string().ends_with("video is not supported"), "{name}: {err}");
+    }
+}
+
+/// H.264 is decoded in sections on several decoders where there are the
+/// cores for it: the frames must be the ones a single decoder makes, in the
+/// same order.
+#[test]
+fn h264_in_sections_decodes_exactly_like_one_decoder() {
+    use airsplice_player::media::video::{VideoDecoder, h264::H264Decoder};
+    use symphonia::core::codecs::video::well_known::extra_data::VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG;
+    for name in ["bframes_h264.mp4", "h264_aac.mp4", "h264_mp3.mkv", "video_only.mp4"] {
+        let frames = |sections: bool| -> Vec<(i64, Vec<u8>)> {
+            let path = fixture(name);
+            let mss = MediaSourceStream::new(Box::new(File::open(&path).unwrap()), Default::default());
+            let mut format =
+                symphonia::default::get_probe().probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default()).unwrap();
+            let track = format.default_track(TrackType::Video).unwrap().clone();
+            let params = track.codec_params.as_ref().unwrap().video().unwrap();
+            let mut dec: Box<dyn VideoDecoder> = if sections {
+                let dec = make_software_decoder(params).unwrap();
+                // As for the player on screen: decode as far ahead as it will.
+                if let Some(read_ahead) = dec.read_ahead() {
+                    read_ahead(true);
+                }
+                dec
+            } else {
+                let avcc = params.extra_data.iter().find(|e| e.id == VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG).unwrap();
+                Box::new(H264Decoder::new(&avcc.data).unwrap())
+            };
+            let timing = mp4_timing::read(&path).remove(&track.id).unwrap_or_default();
+            let mut out = Vec::new();
+            let mut keep = |frames: Vec<DecodedFrame>| out.extend(frames.into_iter().map(|f| (f.pts, f.picture.into_bgra(f.width, f.height))));
+            while let Some(p) = format.next_packet().unwrap() {
+                if p.track_id == track.id {
+                    keep(dec.decode(&p.data, timing.pts(p.pts.get())).unwrap());
+                }
+            }
+            keep(dec.flush().unwrap());
+            out
+        };
+        let (one, several) = (frames(false), frames(true));
+        assert!(!one.is_empty(), "{name}");
+        assert_eq!(one.iter().map(|f| f.0).collect::<Vec<_>>(), several.iter().map(|f| f.0).collect::<Vec<_>>(), "{name}: order");
+        assert!(one == several, "{name}: pictures differ");
     }
 }
 
@@ -369,7 +418,7 @@ fn v4l2_hevc_decode_is_bit_exact() {
         }
     }
     frames.extend(dec.flush().unwrap());
-    let hashes: Vec<u64> = frames.iter().map(|f| fnv1a(&f.bgra)).collect();
+    let hashes: Vec<u64> = frames.iter().map(|f| fnv1a(&f.picture.bgra(f.width, f.height))).collect();
     assert_eq!(hashes.len(), 50);
     for (i, (got, want)) in hashes.iter().zip(BFRAMES_HEVC_GOLDEN).enumerate() {
         assert_eq!(*got, want, "frame {i} differs from the verified decode");

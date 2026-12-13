@@ -7,6 +7,9 @@ licenses. The vendored crates in vendor/ keep their original licenses:
   vendor/cros-codecs              BSD-3-Clause (modified; see PATCHED.md)
   vendor/xattr                    MIT OR Apache-2.0 (modified; see PATCHED.md)
   vendor/symphonia-codec-aac      MPL-2.0 (modified; see PATCHED.md)
+  vendor/rav1d                    BSD-2-Clause (modified; see PATCHED.md)
+  vendor/gpui                     Apache-2.0 (modified; see PATCHED.md)
+  vendor/blade-graphics           MIT (modified; see PATCHED.md)
 
 crates/vp8/tests/vectors holds the libvpx VP8 test vectors from the WebM
 project, used under the WebM project's BSD license.

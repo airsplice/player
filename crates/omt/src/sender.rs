@@ -130,6 +130,13 @@ impl Sender {
         self.connections.lock().unwrap().iter().any(|c| !c.closed.load(Ordering::Relaxed) && wants(&c.wants))
     }
 
+    /// Whether any receiver wants video now, asked from any thread: no
+    /// receiver, no need to make pictures to send.
+    pub fn video_wanted(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let connections = self.connections.clone();
+        move || connections.lock().unwrap().iter().any(|c| !c.closed.load(Ordering::Relaxed) && c.wants.video.load(Ordering::Relaxed))
+    }
+
     /// Send `image`, shown at `at`. An odd width loses its last column.
     pub fn picture(&mut self, image: Image, fps: f64, at: Instant) {
         let Image { width, height, stride, bgra, alpha } = image;

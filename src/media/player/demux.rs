@@ -54,6 +54,77 @@ pub(super) struct VideoRoute {
     pub(super) tx: SyncSender<VideoMsg>,
 }
 
+/// Compressed video read but not yet taken by the video thread, at most.
+/// Reading goes on while either side wants more, so sound is never held up
+/// by a full video queue, and a decoder that works on several sections of
+/// the stream at once is given the packets to do it.
+const VIDEO_AHEAD_BYTES: usize = 64 << 20;
+/// Compressed audio read but not yet decoded, at most: what lies between
+/// the video packets read ahead.
+const AUDIO_AHEAD_BYTES: usize = 16 << 20;
+
+/// Packets read ahead of what their consumers have taken.
+#[derive(Default)]
+struct Ahead {
+    audio: VecDeque<symphonia::core::packet::Packet>,
+    audio_bytes: usize,
+    video: VecDeque<VideoMsg>,
+    video_bytes: usize,
+}
+
+impl Ahead {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push_video(&mut self, msg: VideoMsg) {
+        self.video_bytes += msg.size();
+        self.video.push_back(msg);
+    }
+
+    fn has_room(&self) -> bool {
+        self.audio_bytes < AUDIO_AHEAD_BYTES && self.video_bytes < VIDEO_AHEAD_BYTES
+    }
+
+    /// Hand the video thread what it has room for. True if anything moved.
+    fn send_video(&mut self, route: &VideoRoute, shared: &Shared) -> bool {
+        let mut moved = false;
+        while let Some(msg) = self.video.pop_front() {
+            let size = msg.size();
+            match route.tx.try_send(msg) {
+                Ok(()) => {
+                    self.video_bytes -= size;
+                    moved = true;
+                }
+                Err(TrySendError::Full(msg)) => {
+                    self.video.push_front(msg);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    *shared.error.lock().unwrap() = Some("video decoder stopped".into());
+                    self.video.clear();
+                    self.video_bytes = 0;
+                    break;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Decode audio into the device queue while it has room. True if
+    /// anything moved.
+    fn send_audio(&mut self, audio: &mut AudioPipeline, generation: u64, skip_until: &mut Option<f64>) -> bool {
+        let mut moved = false;
+        while audio.offer(generation) {
+            let Some(packet) = self.audio.pop_front() else { break };
+            self.audio_bytes -= packet.data.len();
+            audio.decode(&packet, skip_until);
+            moved = true;
+        }
+        moved
+    }
+}
+
 pub(super) fn demux_thread(
     mut format: Box<dyn FormatReader>,
     path: PathBuf,
@@ -65,9 +136,12 @@ pub(super) fn demux_thread(
 ) {
     let mut generation = 0;
     let mut eof = false;
+    // Whether the end has been passed on: to the audio device, and as done.
+    let mut ended = false;
     // Audio before time zero is encoder priming: drop it from the start.
     let mut skip_until: Option<f64> = Some(0.0);
     let mut pending = VecDeque::new();
+    let mut ahead = Ahead::default();
     // Set once the reader has returned end-of-stream or an error.
     let mut exhausted = false;
     loop {
@@ -79,6 +153,7 @@ pub(super) fn demux_thread(
             generation = current;
             let target = *shared.seek_target.lock().unwrap();
             pending = seek_to_keyframe(&mut format, &path, &mut exhausted, target, seek_track, video.as_ref(), &mut timestamps);
+            ahead.clear();
             if let Some(a) = audio.as_mut() {
                 a.reset();
             }
@@ -93,9 +168,29 @@ pub(super) fn demux_thread(
             }
             skip_until = Some(target);
             eof = false;
+            ended = false;
         }
+        let mut moved = video.as_ref().is_some_and(|v| ahead.send_video(v, &shared));
+        moved |= audio.as_mut().is_some_and(|a| ahead.send_audio(a, generation, &mut skip_until));
+        // Whether each side has taken everything read so far.
+        let audio_idle = ahead.audio.is_empty() && audio.as_mut().is_none_or(|a| a.offer(generation));
+        let video_idle = ahead.video.is_empty();
         if eof {
-            thread::sleep(StdDuration::from_millis(20));
+            if !ended && audio_idle && video_idle {
+                ended = true;
+                if let Some(a) = &audio {
+                    a.mark_ended(generation);
+                }
+                shared.demux_done.store(generation, Ordering::Release);
+            }
+            thread::sleep(StdDuration::from_millis(if ended { 20 } else { 2 }));
+            continue;
+        }
+        let wanted = (audio.is_some() && audio_idle) || (video.is_some() && video_idle);
+        if !(wanted && ahead.has_room()) {
+            if !moved {
+                thread::sleep(StdDuration::from_millis(2));
+            }
             continue;
         }
         let next = match pending.pop_front() {
@@ -109,59 +204,39 @@ pub(super) fn demux_thread(
         };
         let packet = match next {
             Ok(Some(p)) => p,
-            Ok(None) => {
-                eof = true;
-                exhausted = true;
-                if let Some(v) = &video {
-                    let _ = v.tx.send(VideoMsg::EndOfStream { generation });
-                }
-                if let Some(a) = &audio {
-                    a.mark_ended(generation);
-                }
-                shared.demux_done.store(generation, Ordering::Release);
-                continue;
-            }
             Err(SymError::ResetRequired) => {
                 if let Some(a) = audio.as_mut() {
+                    // Audio still to be decoded belongs to the stream before.
+                    while !ahead.audio.is_empty() || !a.offer(generation) {
+                        if shared.stopped() || shared.current() != generation {
+                            break;
+                        }
+                        if !ahead.send_audio(a, generation, &mut skip_until) {
+                            thread::sleep(StdDuration::from_millis(2));
+                        }
+                    }
                     a.reset();
                 }
                 continue;
             }
-            Err(e) => {
-                log::warn!("demux error, treating as end of stream: {e}");
+            end => {
+                if let Err(e) = end {
+                    log::warn!("demux error, treating as end of stream: {e}");
+                }
                 eof = true;
                 exhausted = true;
-                if let Some(v) = &video {
-                    let _ = v.tx.send(VideoMsg::EndOfStream { generation });
+                if video.is_some() {
+                    ahead.push_video(VideoMsg::EndOfStream { generation });
                 }
-                if let Some(a) = &audio {
-                    a.mark_ended(generation);
-                }
-                shared.demux_done.store(generation, Ordering::Release);
                 continue;
             }
         };
 
-        if let Some(a) = audio.as_mut().filter(|a| a.track_id == packet.track_id) {
-            a.handle(&packet, generation, &mut skip_until, &shared);
-        } else if let Some(v) = video.as_ref().filter(|v| v.track_id == packet.track_id) {
-            let mut msg = VideoMsg::Packet { generation, pts: packet.pts.get(), data: packet.data };
-            loop {
-                match v.tx.try_send(msg) {
-                    Ok(()) => break,
-                    Err(TrySendError::Full(m)) => {
-                        if shared.stopped() || shared.current() != generation {
-                            break;
-                        }
-                        msg = m;
-                        thread::sleep(StdDuration::from_millis(2));
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        *shared.error.lock().unwrap() = Some("video decoder stopped".into());
-                        break;
-                    }
-                }
-            }
+        if audio.as_ref().is_some_and(|a| a.track_id == packet.track_id) {
+            ahead.audio_bytes += packet.data.len();
+            ahead.audio.push_back(packet);
+        } else if video.as_ref().is_some_and(|v| v.track_id == packet.track_id) {
+            ahead.push_video(VideoMsg::Packet { generation, pts: packet.pts.get(), data: packet.data });
         }
     }
 }

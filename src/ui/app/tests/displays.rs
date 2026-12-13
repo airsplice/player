@@ -30,11 +30,11 @@ fn settings_turn_outputs_on_and_off(cx: &mut gpui::TestAppContext) {
         let frame = view.read_with(vcx, |v, _| v.shown.frame.clone()).unwrap();
         let _ = out.update(vcx, |_, window, _| window.refresh());
         vcx.run_until_parked();
-        vcx.update(|_, cx| out.read(cx).unwrap().shown().is_some_and(|s| Arc::ptr_eq(s, &frame)))
+        vcx.update(|_, cx| out.read(cx).unwrap().shown().is_some_and(|s| s.ptr_eq(&frame)))
     };
     assert!(shows_current(vcx), "first frame");
     let first = view.read_with(vcx, |v, _| v.shown.frame.clone()).unwrap();
-    tick_until(&view, vcx, "a later frame", |v| v.shown.frame.as_ref().is_some_and(|f| !Arc::ptr_eq(f, &first)));
+    tick_until(&view, vcx, "a later frame", |v| v.shown.frame.as_ref().is_some_and(|f| !f.ptr_eq(&first)));
     assert!(shows_current(vcx), "later frame");
     assert_eq!(view.read_with(vcx, |v, _| v.outputs.status()).as_deref(), Some("Output: Display 1"));
 
@@ -127,12 +127,12 @@ fn choosing_an_audio_output_reopens_the_file_where_it_was(cx: &mut gpui::TestApp
         assert_eq!(v.audio.chosen.as_deref(), Some("coreaudio:desk"));
         assert_eq!(v.snapshot(false).audio_output.as_deref(), Some("coreaudio:desk"));
         assert!(v.shown.error.is_none(), "{:?}", v.shown.error);
-        assert!(v.shown.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &before)), "the picture stays up meanwhile");
+        assert!(v.shown.frame.as_ref().is_some_and(|f| f.ptr_eq(&before)), "the picture stays up meanwhile");
         let p = v.shown.player.as_ref().unwrap();
         assert!(p.is_paused() && (p.position() - 1.5).abs() < 0.1, "paused where it was");
     });
     // Only a file opened again decodes a new frame while paused.
-    tick_until(&view, vcx, "the reopened file's frame", |v| v.shown.frame.as_ref().is_some_and(|f| !Arc::ptr_eq(f, &before)));
+    tick_until(&view, vcx, "the reopened file's frame", |v| v.shown.frame.as_ref().is_some_and(|f| !f.ptr_eq(&before)));
     assert!(view.read_with(vcx, |v, _| (v.shown.player.as_ref().unwrap().position() - 1.5).abs() < 0.1));
 
     // The list opens on the device now; the system default is above it.

@@ -43,10 +43,10 @@ and the OS or a bundled C library where it does not.
 
 | Thread | Started by | Does |
 |---|---|---|
-| UI (main) | GPUI | Runs every view and model. A ticker task on it wakes every few milliseconds (5 ms while video plays, 33 ms for sound only, 16 ms paused, 100 ms with nothing open, 8 ms during a dissolve) and calls `MediaPlayer::tick`. |
+| UI (main) | GPUI | Runs every view and model. A ticker task on it wakes every few milliseconds (5 ms while video plays, 33 ms for sound only, 16 ms paused, 100 ms with nothing open, 8 ms during a dissolve) and calls `MediaPlayer::tick`. While video plays in a window the display is refreshing, frames are taken at each refresh instead (`MediaPlayer::refreshed`). |
 | demux | `Player::open_sized` | Reads packets from the file, decodes audio and queues it for the device, and forwards video packets to the video thread. Seeks happen here. |
 | audio callback | cpal (CoreAudio, WASAPI, PulseAudio or ALSA) | Drains the audio queue into the device and advances the playback clock from the samples actually played. |
-| video | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA, upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
+| video | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA (on Linux 4:2:0 video stays as it is, for the GPU to convert), upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
 | picture | `Player::open_picture` | For stills and animated GIFs, in place of the demux and video threads: decodes the picture at the size it is shown and feeds its frames into the same queue, timed by the wall clock. |
 | remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and sends `Event`s down an async channel. |
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
@@ -69,12 +69,17 @@ from that queue and moves the clock on. Volume, mute and the dissolve's
 crossfade are applied on the way out. The info panel's level meters read
 the peaks the callback records.
 
-**Pictures.** The video thread (or the picture thread) puts decoded BGRA
-frames in a queue ordered by presentation time. On each tick,
-`MediaPlayer::tick` calls `Player::take_frame`, which returns the newest
-frame whose time has come by the clock and drops older ones. The tick turns
-it into a GPUI `RenderImage`, stores it in the on-screen `Loaded`, and
-notifies the view; the next render draws it on the stage. Output windows
+**Pictures.** The video thread (or the picture thread) puts decoded
+frames in a queue ordered by presentation time. While video plays, a
+callback GPUI runs at each display refresh (`MediaPlayer::refreshed`)
+calls `Player::take_frame_due`, which returns the newest frame whose time
+has come by the clock and drops older ones; `ui::app::pacing` moves the
+cut-off so a frame due right at a refresh is not sometimes early and
+sometimes late. Paused, or in a window the display is not refreshing,
+`MediaPlayer::tick` takes the frame instead. The frame becomes a
+`ui::frame::Frame` (a GPUI `RenderImage`, or on Linux 4:2:0 planes the GPU
+converts as it draws), is stored in the on-screen `Loaded`, and the view
+is notified; the draw in the same refresh puts it on the stage. Output windows
 on other displays read the same images through `MediaPlayer::layers`, so
 every screen shows the same frame. During a dissolve there are two layers,
 the outgoing picture under the incoming one.
@@ -168,6 +173,8 @@ shared helpers in `tests/mod.rs`.
 | `src/media/bus.rs` | the sound bus the device streams add to |
 | `crates/omt/`, `crates/syphon/`, `crates/spout/` | the protocols, sending and receiving |
 | `src/ui/app/sharing.rs` | the sharing settings and handing the mixer what is on screen |
+| `src/ui/app/pacing.rs` | which frame each display refresh takes |
+| `src/ui/frame.rs` | a picture as the windows draw it: a BGRA image, or 4:2:0 video for the GPU |
 | `src/media/player/mod.rs` | the `Player` API and the state its threads share |
 | `src/media/player/demux.rs` | the demux thread |
 | `src/media/player/audio_pipeline.rs` | audio decoding and its queue to the device |
@@ -178,6 +185,8 @@ shared helpers in `tests/mod.rs`.
 | `src/media/audio.rs` | audio output, resampling, the playback clock |
 | `src/media/video/` | decoder trait, reorder buffer, colour conversion, backends |
 | `src/media/video/hevc/` | Raspberry Pi V4L2 HEVC decoder |
+| `src/media/video/sections.rs` | software H.264 on two decoders at once, a section each |
+| `src/media/timing.rs` | how long each stage takes, for the debug log |
 | `src/media/mp4_timing.rs` | MP4 composition offsets and edit lists |
 | `src/media/picture.rs` | stills and animations: outlines, frame timing, decoding |
 | `src/media/upscale/` | MetalFX, and the FSR 1 compute shaders (`fsr1.wgsl`) |

@@ -27,4 +27,8 @@ impl Sink for Omt {
     fn wants_sound(&self) -> bool {
         true
     }
+
+    fn picture_demand(&self) -> super::Demand {
+        std::sync::Arc::new(self.0.video_wanted())
+    }
 }

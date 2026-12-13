@@ -6,10 +6,12 @@ pub mod mp4_timing;
 pub mod opus;
 pub mod picture;
 pub mod player;
+pub mod timing;
 pub mod upscale;
 pub mod video;
 
-pub use player::{Image, MediaInfo, Player, Summary, VideoFrame, probe};
+pub use player::{EARLY, Image, MediaInfo, Player, Summary, Taken, VideoFrame, probe};
+pub use video::Picture;
 
 /// File extensions offered in the open dialog and accepted from folders.
 pub const MEDIA_EXTENSIONS: &[&str] = &[

@@ -10,7 +10,7 @@ use std::time::Duration as StdDuration;
 use anyhow::Result;
 
 use super::video_thread::queue_frame;
-use super::{MediaInfo, Player, SAME_TIME, Shared, VideoInfo};
+use super::{MediaInfo, Picture, Player, SAME_TIME, Shared, VideoInfo};
 use crate::media::audio::Clock;
 use crate::media::picture::{self, Outline};
 use crate::media::upscale::Stage;
@@ -41,6 +41,7 @@ impl Player {
             preroll_since: std::cell::Cell::new(std::time::Instant::now()),
             picture: Some(outline),
             still_secs: None,
+            read_ahead: None,
         })
     }
 }
@@ -87,7 +88,7 @@ fn picture_thread(path: &Path, outline: &Outline, shared: &Shared) {
                 }
             }
             let Some(px) = decoded.get(i) else { break };
-            if !queue_frame(shared, &mut stage, generation, start, (outline.width, outline.height, px.clone()), &|| None) {
+            if !queue_frame(shared, &mut stage, generation, start, (outline.width, outline.height, Picture::Bgra(px.clone())), &|| None) {
                 interrupted = true;
                 break;
             }
@@ -119,7 +120,7 @@ fn still_thread(path: &Path, shared: &Shared) {
         let limit = ((packed >> 32) as u32, packed as u32);
         match picture::still(path, limit) {
             Ok((w, h, px)) => {
-                if queue_frame(shared, &mut stage, generation, 0.0, (w, h, px), &|| None) {
+                if queue_frame(shared, &mut stage, generation, 0.0, (w, h, Picture::Bgra(px)), &|| None) {
                     shared.video_done.store(generation, Ordering::Release);
                     shared.demux_done.store(generation, Ordering::Release);
                 }
@@ -166,7 +167,7 @@ mod tests {
         assert_eq!(p.info.duration, Some(1.0));
         let v = p.info.video.as_ref().unwrap();
         assert_eq!((v.codec, v.width, v.height), ("GIF", 32, 24));
-        assert_eq!(next_frame(&p, 2000).bgra[..4], bgra(0), "first frame");
+        assert_eq!(next_frame(&p, 2000).picture.as_bgra().unwrap()[..4], bgra(0), "first frame");
 
         // Paused scrubbing: each target shows the frame on screen then
         // (frames start at 0, 0.1, 0.3 and 0.6 s), backwards included.
@@ -174,7 +175,7 @@ mod tests {
         for (target, frame) in [(0.35, 2), (0.65, 3), (0.05, 0), (0.15, 1), (0.6, 3)] {
             p.seek(target);
             let f = next_frame(&p, 2000);
-            assert_eq!(f.bgra[..4], bgra(frame), "seek to {target}s showed the wrong frame (pts {})", f.pts);
+            assert_eq!(f.picture.as_bgra().unwrap()[..4], bgra(frame), "seek to {target}s showed the wrong frame (pts {})", f.pts);
             assert!((p.position() - target).abs() < 1e-9);
         }
 
@@ -201,7 +202,7 @@ mod tests {
         assert_eq!(p.info.duration, None);
         assert_eq!(p.info.video.as_ref().map(|v| v.codec), Some("PNG"));
         let f = next_frame(&p, 2000);
-        assert_eq!((f.width, f.height, &f.bgra[..4]), (20, 10, &[0, 100, 250, 255][..]));
+        assert_eq!((f.width, f.height, &f.picture.as_bgra().unwrap()[..4]), (20, 10, &[0, 100, 250, 255][..]));
         // Nothing ends it and its clock does not run.
         let until = std::time::Instant::now() + StdDuration::from_millis(300);
         while std::time::Instant::now() < until {
@@ -229,7 +230,7 @@ mod tests {
         image::RgbaImage::from_pixel(1200, 800, image::Rgba([9, 99, 199, 255])).save(&big).unwrap();
         let sized = Player::open_sized(&big, None, 0.0, true, Some((300, 300))).unwrap();
         let f = next_frame(&sized, 2000);
-        assert_eq!((f.width, f.height, &f.bgra[..4]), (300, 200, &[199, 99, 9, 255][..]));
+        assert_eq!((f.width, f.height, &f.picture.as_bgra().unwrap()[..4]), (300, 200, &[199, 99, 9, 255][..]));
         assert_eq!(sized.info.video.as_ref().map(|v| (v.width, v.height)), Some((1200, 800)), "the info still says the file's size");
         let full = Player::open(&big, 0.0, true).unwrap();
         assert_eq!((next_frame(&full, 2000).width, full.is_still()), (1200, true));
