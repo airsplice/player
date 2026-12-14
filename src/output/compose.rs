@@ -55,6 +55,10 @@ pub fn compose(layers: &[Layer], intensity: f32, (width, height): (u32, u32)) ->
     {
         return Composed { image: only.image.clone(), alpha };
     }
+    // Video alone stays in its planes.
+    if let Some(video) = super::video::compose(layers, intensity, (width, height)) {
+        return Composed { image: Arc::new(video), alpha: false };
+    }
     // Premultiplied BGRA while composing.
     let mut canvas = vec![0u8; width as usize * height as usize * 4];
     if !alpha {

@@ -63,6 +63,49 @@ pub struct Planes {
     pub a: Option<Vec<u8>>,
 }
 
+/// A picture's planes wherever they are kept: what the encoder reads.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub y: &'a [u8],
+    pub cb: &'a [u8],
+    pub cr: &'a [u8],
+    pub a: Option<&'a [u8]>,
+}
+
+impl Planes {
+    pub fn view(&self) -> View<'_> {
+        View { width: self.width, height: self.height, y: &self.y, cb: &self.cb, cr: &self.cr, a: self.a.as_deref() }
+    }
+}
+
+/// The chroma of 4:2:0 video held as NV12 (`cb_cr`: a Cb, Cr pair for each
+/// 2x2 block of a `width` by `height` picture, rows packed), as the 4:2:2
+/// planes VMX takes: each row of pairs split in two and used for both of
+/// its rows of the picture. `width` must be even. The planes are resized
+/// to fit, so the same pair can be filled again and again.
+pub fn chroma_from_nv12(cb_cr: &[u8], width: usize, height: usize, cb: &mut Vec<u8>, cr: &mut Vec<u8>) {
+    let cw = width / 2;
+    cb.resize(cw * height, 0);
+    cr.resize(cw * height, 0);
+    if cw == 0 {
+        return;
+    }
+    // Two rows of the picture at a time: split their row of pairs once,
+    // then copy it for the second.
+    cb.par_chunks_mut(cw * 2).zip(cr.par_chunks_mut(cw * 2)).zip(cb_cr.par_chunks(cw * 2)).for_each(|((cb, cr), pairs)| {
+        for i in 0..cw {
+            cb[i] = pairs[2 * i];
+            cr[i] = pairs[2 * i + 1];
+        }
+        if cb.len() > cw {
+            cb.copy_within(..cw, cw);
+            cr.copy_within(..cw, cw);
+        }
+    });
+}
+
 /// BGRA to BT.709 limited-range 4:2:2 (chroma averaged over each pair of
 /// pixels). `width` must be even.
 pub fn planes_from_bgra(bgra: &[u8], width: usize, height: usize) -> Planes {
@@ -123,8 +166,6 @@ pub struct Encoder {
     min_quality: u32,
     /// Bytes per frame the rate control aims between.
     target: (usize, usize),
-    /// The cosine table for the transform.
-    cos: [[f32; 8]; 8],
 }
 
 impl Encoder {
@@ -140,14 +181,7 @@ impl Encoder {
             _ => (36.0, 3),
         };
         let per_frame = mbps / (60.0 * 8.0) * 1_048_576.0;
-        let mut cos = [[0f32; 8]; 8];
-        for (u, row) in cos.iter_mut().enumerate() {
-            let c = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-            for (x, v) in row.iter_mut().enumerate() {
-                *v = 0.5 * c * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos();
-            }
-        }
-        Encoder { width, height, dc_shift, quality: START_QUALITY, min_quality: MIN_QUALITY, target: ((per_frame * 0.95) as usize, (per_frame * 1.05) as usize), cos }
+        Encoder { width, height, dc_shift, quality: START_QUALITY, min_quality: MIN_QUALITY, target: ((per_frame * 0.95) as usize, (per_frame * 1.05) as usize) }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -157,9 +191,19 @@ impl Encoder {
     /// Encode `planes` at the current quality, then move the quality
     /// toward the bitrate.
     pub fn encode(&mut self, planes: &Planes) -> Frame {
+        self.encode_view(planes.view())
+    }
+
+    /// As [`Encoder::encode`], from planes kept anywhere. Each must hold
+    /// the encoder's size: `y` and `a` at full width, `cb` and `cr` at
+    /// half.
+    pub fn encode_view(&mut self, planes: View) -> Frame {
+        let (w, h) = (self.width, self.height);
+        assert!((planes.width, planes.height) == (w, h), "a {}x{} picture for a {w}x{h} encoder", planes.width, planes.height);
+        assert!(planes.y.len() >= w * h && planes.cb.len() >= w / 2 * h && planes.cr.len() >= w / 2 * h && planes.a.is_none_or(|a| a.len() >= w * h), "planes too short");
         let index = QUALITY.iter().position(|&f| f >= 100 - self.quality).unwrap_or(QUALITY.len() - 1);
         let factor = QUALITY[index];
-        let frame = encode(planes, factor, self.dc_shift, &self.cos);
+        let frame = encode(&planes, factor, self.dc_shift);
         self.adjust(frame.bytes.len());
         frame
     }
@@ -199,28 +243,82 @@ impl Encoder {
 /// An MSB-first bit writer.
 #[derive(Default)]
 pub struct Bits {
+    /// Whole bytes written so far, then room to write into.
     bytes: Vec<u8>,
+    len: usize,
+    /// Bits not yet in `bytes`: the low `n`, fewer than 8.
     acc: u64,
     n: u32,
 }
 
 impl Bits {
+    fn with_capacity(bytes: usize) -> Bits {
+        Bits { bytes: vec![0; bytes + 8], ..Bits::default() }
+    }
+
+    /// Write the low `count` (at most 32) bits of `value`.
+    #[inline(always)]
     pub fn put(&mut self, value: u64, count: u32) {
         debug_assert!(count <= 32);
         self.acc = (self.acc << count) | (value & ((1u64 << count) - 1));
         self.n += count;
-        while self.n >= 8 {
-            self.n -= 8;
-            self.bytes.push((self.acc >> self.n) as u8);
+        if self.len + 8 > self.bytes.len() {
+            self.bytes.resize(self.bytes.len() * 2 + 64, 0);
         }
+        // All the bits waiting, from the top of a word, go down; only the
+        // whole bytes among them are counted as written. (Two shifts: 64
+        // is too far for one when nothing waits.)
+        let word = (self.acc << 1) << (63 - self.n);
+        self.bytes[self.len..self.len + 8].copy_from_slice(&word.to_be_bytes());
+        self.len += (self.n / 8) as usize;
+        self.n %= 8;
+        self.acc &= (1 << self.n) - 1;
     }
 
     /// Exp-Golomb: `k + 1` in `2 floor(log2(k + 1)) + 1` bits.
+    #[inline(always)]
     pub fn ue(&mut self, k: u32) {
         let v = k as u64 + 1;
         let len = 64 - v.leading_zeros();
-        self.put(0, len - 1);
-        self.put(v, len);
+        if len <= 16 {
+            // The zeros in front are the value's own.
+            self.put(v, 2 * len - 1);
+        } else {
+            self.put(0, len - 1);
+            self.put(v, len);
+        }
+    }
+
+    /// A run of `zeros` zeros: `1`, then `zeros - 1` as Exp-Golomb.
+    /// Nothing for no zeros.
+    #[inline(always)]
+    fn run(&mut self, zeros: u32) {
+        let len = 32 - zeros.leading_zeros();
+        if len <= 16 {
+            // The marker sits just above the code's own leading zeros; for
+            // no zeros there are no bits at all.
+            let count = 2 * len;
+            self.put(((1u64 << count) >> 1) | zeros as u64, count);
+        } else {
+            self.put(1, 1);
+            self.ue(zeros - 1);
+        }
+    }
+
+    /// A run of zeros (or none) and the level after it.
+    #[inline(always)]
+    fn run_level(&mut self, zeros: u32, level: i32) {
+        let code = mag_sign(level) + 1;
+        let (run_len, code_len) = (32 - zeros.leading_zeros(), 32 - code.leading_zeros());
+        if run_len <= 8 && code_len <= 8 {
+            // Both at once, as `run` and `ue` write them.
+            let (run_bits, code_bits) = (2 * run_len, 2 * code_len - 1);
+            let run = ((1u64 << run_bits) >> 1) | zeros as u64;
+            self.put((run << code_bits) | code as u64, run_bits + code_bits);
+        } else {
+            self.run(zeros);
+            self.ue(code - 1);
+        }
     }
 
     /// Pad with zeros to a whole byte.
@@ -232,6 +330,7 @@ impl Bits {
 
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.align();
+        self.bytes.truncate(self.len);
         self.bytes
     }
 }
@@ -241,25 +340,180 @@ pub fn mag_sign(v: i32) -> u32 {
     if v >= 0 { (v as u32) * 2 } else { (-(v as i64) * 2 - 1) as u32 }
 }
 
-fn encode(p: &Planes, factor: u32, dc_shift: u32, cos: &[[f32; 8]; 8]) -> Frame {
+/// A block's rows: `[y][x]`.
+type Block = [[f32; 8]; 8];
+
+/// What the fast transform leaves each frequency multiplied by, besides
+/// the 8 the pair of passes adds: cos(k pi / 16) sqrt(2), and 1 for k = 0.
+const AAN: [f32; 8] = [1.0, 1.387_039_8, 1.306_563, 1.175_875_6, 1.0, 0.785_694_96, 0.541_196_1, 0.275_899_38];
+
+/// One pass of the 8-point DCT down the block (Arai, Agui and Nakajima's:
+/// five multiplications), a column at a time in a loop the compiler turns
+/// into vector code. Row `k` of the result is frequency `k`, scaled by
+/// `AAN[k]` times 2 sqrt(2).
+#[inline(always)]
+fn dct_pass(d: &Block, out: &mut Block) {
+    for i in 0..8 {
+        let (t0, t7) = (d[0][i] + d[7][i], d[0][i] - d[7][i]);
+        let (t1, t6) = (d[1][i] + d[6][i], d[1][i] - d[6][i]);
+        let (t2, t5) = (d[2][i] + d[5][i], d[2][i] - d[5][i]);
+        let (t3, t4) = (d[3][i] + d[4][i], d[3][i] - d[4][i]);
+        // Even frequencies.
+        let (t10, t13) = (t0 + t3, t0 - t3);
+        let (t11, t12) = (t1 + t2, t1 - t2);
+        let z1 = (t12 + t13) * std::f32::consts::FRAC_1_SQRT_2;
+        out[0][i] = t10 + t11;
+        out[4][i] = t10 - t11;
+        out[2][i] = t13 + z1;
+        out[6][i] = t13 - z1;
+        // Odd.
+        let (o10, o11, o12) = (t4 + t5, t5 + t6, t6 + t7);
+        let z5 = (o10 - o12) * 0.382_683_43;
+        let z2 = o10 * 0.541_196_1 + z5;
+        let z4 = o12 * 1.306_563 + z5;
+        let z3 = o11 * std::f32::consts::FRAC_1_SQRT_2;
+        let (z11, z13) = (t7 + z3, t7 - z3);
+        out[5][i] = z13 + z2;
+        out[3][i] = z13 - z2;
+        out[1][i] = z11 + z4;
+        out[7][i] = z11 - z4;
+    }
+}
+
+/// The 8x8 DCT of `block`, left scaled and turned on its side:
+/// `out[u][v]` is the frequency `u` across and `v` down, times
+/// 8 `AAN[u]` `AAN[v]` what the JPEG-normalised transform gives. The
+/// quantiser's table takes the scale back out.
+#[inline(always)]
+fn fdct(block: &Block) -> Block {
+    let mut down = [[0f32; 8]; 8];
+    dct_pass(block, &mut down);
+    let mut turned = [[0f32; 8]; 8];
+    for (x, row) in turned.iter_mut().enumerate() {
+        for (v, t) in row.iter_mut().enumerate() {
+            *t = down[v][x];
+        }
+    }
+    let mut out = [[0f32; 8]; 8];
+    dct_pass(&turned, &mut out);
+    out
+}
+
+/// Where `fdct` leaves each coefficient, in zigzag order.
+const TURNED: [usize; 64] = {
+    let mut at = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        at[i] = ZIGZAG[i] % 8 * 8 + ZIGZAG[i] / 8;
+        i += 1;
+    }
+    at
+};
+
+/// For each byte of a set of 64 flags in `fdct`'s order, the same flags
+/// in zigzag order: `IN_ZIGZAG[byte][its value]`, to be or-ed together.
+static IN_ZIGZAG: [[u64; 256]; 8] = {
+    let mut place = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        place[TURNED[i]] = i;
+        i += 1;
+    }
+    let mut table = [[0u64; 256]; 8];
+    let mut byte = 0;
+    while byte < 8 {
+        let mut value = 0;
+        while value < 256 {
+            let mut bit = 0;
+            while bit < 8 {
+                if value >> bit & 1 == 1 {
+                    table[byte][value] |= 1 << place[byte * 8 + bit];
+                }
+                bit += 1;
+            }
+            value += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// Quantising, in the order `fdct` leaves its output.
+struct Quant {
+    /// What turns a transform output into its level: 16 over the divisor,
+    /// with the transform's scale taken out.
+    scale: [f32; 64],
+    /// The largest level each divisor allows.
+    limit: [i32; 64],
+    dc_shift: u32,
+}
+
+impl Quant {
+    fn new(factor: u32, dc_shift: u32) -> Quant {
+        let mut q = Quant { scale: [0.0; 64], limit: [0; 64], dc_shift };
+        for (raster, divisor) in MATRIX.iter().enumerate() {
+            let (v, u) = (raster / 8, raster % 8);
+            let d = divisor * factor;
+            q.scale[u * 8 + v] = 16.0 / (d as f32 * 8.0 * AAN[u] * AAN[v]);
+            q.limit[u * 8 + v] = (32767 / d) as i32;
+        }
+        q
+    }
+
+    /// The levels of a transformed block, where it has them, and which
+    /// are not zero: bit `i` for the level `i`th in zigzag order.
+    #[inline(always)]
+    fn levels(&self, f: &Block, levels: &mut [i32; 64]) -> u64 {
+        let f = f.as_flattened();
+        let mut set = [0u8; 64];
+        for i in 0..64 {
+            let x = f[i] * self.scale[i];
+            let level = ((x.abs() + 0.5) as i32).min(self.limit[i]);
+            levels[i] = if x < 0.0 { -level } else { level };
+            set[i] = (level != 0) as u8;
+        }
+        let mut some = 0u64;
+        for (eight, table) in set.as_chunks::<8>().0.iter().zip(&IN_ZIGZAG) {
+            some |= table[gather_bits(u64::from_le_bytes(*eight)) as usize];
+        }
+        some
+    }
+}
+
+/// The low bit of each of a word's eight bytes, as one byte: bit `k` from
+/// byte `k`. The bytes must be 0 or 1. (Each byte's bit lands on a place
+/// of its own in the product, so nothing carries.)
+#[inline(always)]
+fn gather_bits(bytes: u64) -> u64 {
+    bytes.wrapping_mul(0x0102_0408_1020_4080) >> 56
+}
+
+fn encode(p: &View, factor: u32, dc_shift: u32) -> Frame {
     let slices = p.height.div_ceil(16);
-    let divisors: [i32; 64] = std::array::from_fn(|i| (MATRIX[i] * factor) as i32);
+    let quant = Quant::new(factor, dc_shift);
     let coded: Vec<(Vec<u8>, Vec<u8>)> = (0..slices)
         .into_par_iter()
         .map(|s| {
-            let (mut dc, mut ac) = (Bits::default(), Bits::default());
+            // About what a slice comes to at the bitrates in use.
+            let (mut dc, mut ac) = (Bits::with_capacity(p.width / 2), Bits::with_capacity(p.width * 4));
             let cw = p.width / 2;
-            for (plane, width, shift) in [(&p.y, p.width, -128), (&p.cb, cw, 0), (&p.cr, cw, 0)] {
-                encode_plane(plane, width, p.height, s, shift, &divisors, dc_shift, cos, &mut dc, &mut ac);
+            for (plane, width, shift) in [(p.y, p.width, -128.0), (p.cb, cw, 0.0), (p.cr, cw, 0.0)] {
+                encode_plane(plane, width, p.height, s, shift, &quant, &mut dc, &mut ac);
             }
-            if let Some(a) = &p.a {
-                encode_plane(a, p.width, p.height, s, -128, &divisors, dc_shift, cos, &mut dc, &mut ac);
+            if let Some(a) = p.a {
+                encode_plane(a, p.width, p.height, s, -128.0, &quant, &mut dc, &mut ac);
             }
             (dc.into_bytes(), ac.into_bytes())
         })
         .collect();
     let quality = 100 - factor;
-    let mut bytes = if dc_shift > 0 { vec![3, dc_shift as u8, 1, quality as u8, slices as u8] } else { vec![1, quality as u8, slices as u8] };
+    let size: usize = coded.iter().map(|(dc, ac)| dc.len() + ac.len() + 8).sum();
+    let mut bytes = Vec::with_capacity(size + 5);
+    if dc_shift > 0 {
+        bytes.extend_from_slice(&[3, dc_shift as u8, 1, quality as u8, slices as u8]);
+    } else {
+        bytes.extend_from_slice(&[1, quality as u8, slices as u8]);
+    }
     for (dc, _) in &coded {
         bytes.extend_from_slice(&(dc.len() as u32).to_le_bytes());
         bytes.extend_from_slice(dc);
@@ -273,26 +527,38 @@ fn encode(p: &Planes, factor: u32, dc_shift: u32, cos: &[[f32; 8]; 8]) -> Frame 
 }
 
 /// One plane's part of slice `s`: its two rows of 8x8 blocks, edges
-/// repeated past the picture.
+/// repeated past the picture. `shift` is added to every pixel first.
 #[allow(clippy::too_many_arguments)]
-fn encode_plane(plane: &[u8], width: usize, height: usize, s: usize, shift: i32, divisors: &[i32; 64], dc_shift: u32, cos: &[[f32; 8]; 8], dc: &mut Bits, ac: &mut Bits) {
+fn encode_plane(plane: &[u8], width: usize, height: usize, s: usize, shift: f32, q: &Quant, dc: &mut Bits, ac: &mut Bits) {
     let stride = width.div_ceil(8) * 8;
     let mut pred = 0i32;
     let mut run = 0u32;
-    let mut block = [0f32; 64];
-    let mut f = [0f32; 64];
-    let round = if dc_shift > 0 { 1 << (dc_shift - 1) } else { 0 };
+    let mut block = [[0f32; 8]; 8];
+    let mut levels = [0i32; 64];
+    let round = if q.dc_shift > 0 { 1 << (q.dc_shift - 1) } else { 0 };
     for by in [0, 8] {
+        let top = s * 16 + by;
         for bx in (0..stride).step_by(8) {
-            for y in 0..8 {
-                let row = (s * 16 + by + y).min(height - 1) * width;
-                for x in 0..8 {
-                    block[y * 8 + x] = (plane[row + (bx + x).min(width - 1)] as i32 + shift) as f32;
+            if top + 8 <= height && bx + 8 <= width {
+                for (y, lane) in block.iter_mut().enumerate() {
+                    let row = &plane[(top + y) * width + bx..][..8];
+                    for (l, &p) in lane.iter_mut().zip(row) {
+                        *l = p as f32;
+                    }
+                }
+            } else {
+                for (y, lane) in block.iter_mut().enumerate() {
+                    let row = (top + y).min(height - 1) * width;
+                    for (x, l) in lane.iter_mut().enumerate() {
+                        *l = plane[row + (bx + x).min(width - 1)] as f32;
+                    }
                 }
             }
-            fdct(&block, &mut f, cos);
-            let level = f[0].round() as i32;
-            let value = (level + round) >> dc_shift;
+            let f = fdct(&block);
+            // The shift moves only the mean: 64 pixels' worth, over the 8
+            // the transform's normalisation divides by.
+            let level = (f[0][0] / 8.0 + shift * 8.0).round() as i32;
+            let value = (level + round) >> q.dc_shift;
             let diff = value - pred;
             pred = value;
             if diff == 0 {
@@ -300,52 +566,24 @@ fn encode_plane(plane: &[u8], width: usize, height: usize, s: usize, shift: i32,
             } else {
                 dc.ue(mag_sign(diff));
             }
-            // The DC position counts as a zero in the AC stream.
-            run += 1;
-            for &at in &ZIGZAG[1..] {
-                let d = divisors[at];
-                let x = 16.0 * f[at];
-                let mut lv = ((x.abs() + d as f32 / 2.0) / d as f32).floor() as i32;
-                lv = lv.min(32767 / d);
-                if x < 0.0 {
-                    lv = -lv;
-                }
-                if lv == 0 {
-                    run += 1;
-                    continue;
-                }
-                if run > 0 {
-                    ac.put(1, 1);
-                    ac.ue(run - 1);
-                    run = 0;
-                }
-                ac.ue(mag_sign(lv));
+            // Every level, then which are not zero, in zigzag order.
+            // Zeros run on from block to block; the DC position counts as
+            // one.
+            let mut some = q.levels(&f, &mut levels) & !1;
+            let mut next = 0;
+            while some != 0 {
+                let i = some.trailing_zeros();
+                some &= some - 1;
+                ac.run_level(run + i - next, levels[TURNED[i as usize]]);
+                run = 0;
+                next = i + 1;
             }
+            run += 64 - next;
         }
     }
-    if run > 0 {
-        ac.put(1, 1);
-        ac.ue(run - 1);
-    }
+    ac.run(run);
     dc.align();
     ac.align();
-}
-
-/// The JPEG-normalised 8x8 DCT: `f[v * 8 + u]`, F(0,0) is 8 times the mean.
-fn fdct(block: &[f32; 64], out: &mut [f32; 64], cos: &[[f32; 8]; 8]) {
-    let mut tmp = [0f32; 64];
-    // Rows: horizontal frequencies.
-    for y in 0..8 {
-        for u in 0..8 {
-            tmp[y * 8 + u] = (0..8).map(|x| block[y * 8 + x] * cos[u][x]).sum();
-        }
-    }
-    // Columns: vertical frequencies.
-    for u in 0..8 {
-        for v in 0..8 {
-            out[v * 8 + u] = (0..8).map(|y| tmp[y * 8 + u] * cos[v][y]).sum();
-        }
-    }
 }
 
 /// Reads bits MSB first; past the end it fails rather than panicking.
@@ -510,6 +748,11 @@ fn decode_plane(dc: &mut Reader, ac: &mut Reader, out: &mut [u8], width: usize, 
 /// Planes (BT.709 limited range, 4:2:2) back to BGRA, with the alpha plane
 /// if there is one, else opaque.
 pub fn bgra_from_planes(p: &Planes) -> Vec<u8> {
+    bgra_from_view(p.view())
+}
+
+/// As [`bgra_from_planes`], from planes kept anywhere.
+pub fn bgra_from_view(p: View) -> Vec<u8> {
     let (w, cw) = (p.width, p.width / 2);
     let mut out = vec![0u8; w * p.height * 4];
     out.par_chunks_mut(w * 4).enumerate().for_each(|(row, o)| {
@@ -522,7 +765,7 @@ pub fn bgra_from_planes(p: &Planes) -> Vec<u8> {
             let g = (yv - 55 * u - 136 * v + 128) >> 8;
             let b = (yv + 541 * u + 128) >> 8;
             let px = &mut o[x * 4..x * 4 + 4];
-            let alpha = p.a.as_ref().map_or(255, |a| a[row * w + x]);
+            let alpha = p.a.map_or(255, |a| a[row * w + x]);
             px.copy_from_slice(&[b.clamp(0, 255) as u8, g.clamp(0, 255) as u8, r.clamp(0, 255) as u8, alpha]);
         }
     });
@@ -551,6 +794,171 @@ mod tests {
         b.put(0b11, 2);
         assert_eq!(b.into_bytes(), vec![0b1010_0010, 0b1110_0000]);
         assert_eq!([0, -1, 1, -2, 2].map(mag_sign), [0, 1, 2, 3, 4]);
+    }
+
+    /// The transform as it is defined, `f[v * 8 + u]`: the fast one must
+    /// agree with it.
+    fn plain_dct(block: &Block) -> [f32; 64] {
+        let cos = |k: usize, x: usize| {
+            let c = if k == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            0.5 * c * (((2 * x + 1) as f32 * k as f32 * std::f32::consts::PI) / 16.0).cos()
+        };
+        std::array::from_fn(|at| {
+            let (v, u) = (at / 8, at % 8);
+            (0..64).map(|p| block[p / 8][p % 8] * cos(u, p % 8) * cos(v, p / 8)).sum()
+        })
+    }
+
+    /// Numbers that look random and are the same every run.
+    fn noise(seed: &mut u32) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        *seed
+    }
+
+    fn blocks() -> Vec<Block> {
+        let mut seed = 7u32;
+        let mut blocks: Vec<Block> = vec![[[0.0; 8]; 8], [[255.0; 8]; 8], std::array::from_fn(|y| std::array::from_fn(|x| ((x + y) % 2 * 255) as f32))];
+        // Noise, flat areas with a little noise, and edges.
+        for kind in 0..300 {
+            blocks.push(std::array::from_fn(|y| {
+                std::array::from_fn(|x| match kind % 3 {
+                    0 => (noise(&mut seed) % 256) as f32,
+                    1 => (120 + noise(&mut seed) % 6) as f32,
+                    _ => {
+                        if x + y > kind % 13 {
+                            (200 + noise(&mut seed) % 20) as f32
+                        } else {
+                            30.0
+                        }
+                    }
+                })
+            }));
+        }
+        blocks
+    }
+
+    #[test]
+    fn the_fast_transform_is_the_dct_scaled_and_turned() {
+        for block in blocks() {
+            let (want, got) = (plain_dct(&block), fdct(&block));
+            for (at, want) in want.iter().enumerate() {
+                let (v, u) = (at / 8, at % 8);
+                let unscaled = got[u][v] / (8.0 * AAN[u] * AAN[v]);
+                assert!((unscaled - want).abs() < 0.02, "frequency {u} across, {v} down: {unscaled} for {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn levels_are_the_coefficients_over_their_divisors_in_zigzag_order() {
+        for factor in [1, 4, 20, 64] {
+            let q = Quant::new(factor, 0);
+            for block in blocks() {
+                let want = plain_dct(&block);
+                let mut levels = [0i32; 64];
+                let some = q.levels(&fdct(&block), &mut levels);
+                for (i, &at) in ZIGZAG.iter().enumerate() {
+                    let d = (MATRIX[at] * factor) as f32;
+                    let exact = 16.0 * want[at] / d;
+                    let level = levels[TURNED[i]];
+                    // Within rounding of a half, either neighbour will do.
+                    let limit = (32767.0 / d).floor();
+                    let nearest = (exact.abs() + 0.5).floor().min(limit) * exact.signum();
+                    let tie = ((exact.abs() + 0.5).fract() - 0.5).abs() > 0.49;
+                    assert!(level as f32 == nearest || (tie && (level as f32 - exact).abs() < 0.52), "coefficient {i} at factor {factor}: {level} for {exact}");
+                    assert_eq!(some >> i & 1 == 1, level != 0, "flag {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flags_gather_from_bytes_and_move_to_zigzag_order() {
+        for value in 0..256u64 {
+            let bytes: [u8; 8] = std::array::from_fn(|k| (value >> k & 1) as u8);
+            assert_eq!(gather_bits(u64::from_le_bytes(bytes)), value);
+        }
+        for (i, &at) in TURNED.iter().enumerate() {
+            assert_eq!(IN_ZIGZAG[at / 8][1 << (at % 8)], 1 << i, "the coefficient {i}th in zigzag order");
+        }
+        assert_eq!(IN_ZIGZAG[3][0b101], IN_ZIGZAG[3][0b001] | IN_ZIGZAG[3][0b100]);
+        let mut all: Vec<usize> = TURNED.to_vec();
+        all.sort();
+        assert_eq!(all, (0..64).collect::<Vec<_>>(), "every coefficient once");
+    }
+
+    /// A writer that does nothing clever, to check the fast one against.
+    #[derive(Default)]
+    struct PlainBits(Vec<bool>);
+
+    impl PlainBits {
+        fn put(&mut self, value: u64, count: u32) {
+            self.0.extend((0..count).rev().map(|b| value >> b & 1 == 1));
+        }
+        fn ue(&mut self, k: u32) {
+            let v = k as u64 + 1;
+            let len = 64 - v.leading_zeros();
+            self.put(0, len - 1);
+            self.put(v, len);
+        }
+        fn bytes(mut self) -> Vec<u8> {
+            self.0.resize(self.0.len().div_ceil(8) * 8, false);
+            self.0.chunks(8).map(|b| b.iter().fold(0, |acc, &bit| acc << 1 | bit as u8)).collect()
+        }
+    }
+
+    #[test]
+    fn runs_and_levels_are_written_as_their_plain_codes() {
+        let mut seed = 3u32;
+        let (mut fast, mut plain) = (Bits::with_capacity(0), PlainBits::default());
+        let runs = [0, 1, 2, 3, 62, 63, 64, 255, 256, 65_535, 65_536, 100_000, 1 << 20];
+        let levels = [1, -1, 2, -2, 127, -127, 128, -128, 255, 4000, -4000, 32_767, -32_767];
+        for i in 0..4000 {
+            let zeros = if i % 3 == 0 { runs[noise(&mut seed) as usize % runs.len()] } else { noise(&mut seed) % 20 };
+            let level = if i % 5 == 0 { levels[noise(&mut seed) as usize % levels.len()] } else { noise(&mut seed) as i32 % 9 + 1 };
+            fast.run_level(zeros, level);
+            if zeros > 0 {
+                plain.put(1, 1);
+                plain.ue(zeros - 1);
+            }
+            plain.ue(mag_sign(level));
+            if i % 7 == 0 {
+                let k = noise(&mut seed) >> (noise(&mut seed) % 32);
+                fast.ue(k.min(u32::MAX - 1));
+                plain.ue(k.min(u32::MAX - 1));
+            }
+            if i % 11 == 0 {
+                fast.run(zeros);
+                if zeros > 0 {
+                    plain.put(1, 1);
+                    plain.ue(zeros - 1);
+                }
+                let count = noise(&mut seed) % 33;
+                let value = noise(&mut seed) as u64;
+                fast.put(value, count);
+                plain.put(value, count);
+            }
+            if i % 97 == 0 {
+                fast.align();
+                plain.0.resize(plain.0.len().div_ceil(8) * 8, false);
+            }
+        }
+        assert_eq!(fast.into_bytes(), plain.bytes());
+    }
+
+    #[test]
+    fn nv12_chroma_becomes_two_planes_with_each_row_twice() {
+        // 4x4: two rows of two pairs.
+        let cb_cr = [10, 20, 30, 40, 50, 60, 70, 80];
+        let (mut cb, mut cr) = (vec![9; 3], Vec::new());
+        chroma_from_nv12(&cb_cr, 4, 4, &mut cb, &mut cr);
+        assert_eq!(cb, [10, 30, 10, 30, 50, 70, 50, 70]);
+        assert_eq!(cr, [20, 40, 20, 40, 60, 80, 60, 80]);
+        // An odd height: the last row of pairs serves the one row left.
+        chroma_from_nv12(&cb_cr, 4, 3, &mut cb, &mut cr);
+        assert_eq!(cb, [10, 30, 10, 30, 50, 70]);
     }
 
     #[test]

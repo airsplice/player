@@ -119,6 +119,22 @@ impl Tiled {
     /// BGRA on the CPU, for what needs it (sharing with other apps,
     /// upscaling).
     pub fn to_bgra(&self) -> Vec<u8> {
+        self.read(|tiles| tiles.to_bgra()).unwrap_or_else(|| vec![0; self.width as usize * self.height as usize * 4])
+    }
+
+    /// NV12 on the CPU (luma, then the Cb, Cr pairs), 10-bit samples
+    /// shifted to 8, for what sends video as planes. `None` if the buffer
+    /// cannot be read.
+    pub fn to_nv12(&self) -> Option<(super::super::yuv::Plane, super::super::yuv::Plane)> {
+        match self.read(|tiles| tiles.to_nv12())? {
+            Picture::Nv12 { y, cb_cr } => Some((y, cb_cr)),
+            _ => None,
+        }
+    }
+
+    /// Copy the buffer out and hand it to `convert`. `None`, logged, if it
+    /// cannot be mapped.
+    fn read<T>(&self, convert: impl FnOnce(Col128) -> T) -> Option<T> {
         let read = |p: &DmaPlane| -> Result<Vec<u8>> {
             let map = Mapping::new(p.fd.as_raw_fd(), 0, p.size as u32)?;
             let sync = |flags: u64| {
@@ -131,18 +147,17 @@ impl Tiled {
             Ok(bytes)
         };
         match (read(&self.luma), read(&self.chroma)) {
-            (Ok(luma), Ok(chroma)) => Col128 {
+            (Ok(luma), Ok(chroma)) => Some(convert(Col128 {
                 luma: &luma,
                 chroma: &chroma,
                 width: self.width as usize,
                 height: self.height as usize,
                 column_height: self.column_height as usize,
                 ten_bit: self.ten_bit,
-            }
-            .to_bgra(),
+            })),
             (Err(e), _) | (_, Err(e)) => {
                 log::warn!("reading a lent HEVC picture: {e:#}");
-                vec![0; self.width as usize * self.height as usize * 4]
+                None
             }
         }
     }

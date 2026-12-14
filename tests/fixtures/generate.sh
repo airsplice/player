@@ -22,6 +22,10 @@ ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=44100:d=3" -filter_complex "$V" -map 
 ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=44100:d=3" -filter_complex "$V" -map "[v]" -map 0:a \
   -c:v libx265 -x265-params log-level=error -tag:v hvc1 -c:a aac -b:a 64k hevc_aac.mp4  # keeps x265's SEI: hvcC > 1 KiB
 ffmpeg "${q[@]}" -filter_complex "$V" -map "[v]" -c:v libx264 -bf 2 -g 25 video_only.mp4
+# HD, which is BT.709 and which outputs send as planes: one colour, RGB
+# (32, 96, 192).
+ffmpeg "${q[@]}" -f lavfi -i "color=c=0x2060C0:s=1280x720:r=25:d=3,format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p" \
+  -c:v libx264 -bf 2 -g 25 -colorspace bt709 -color_range tv hd_h264.mp4
 # Audio the player has no decoder for (AC-3): the video plays without sound.
 ffmpeg "${q[@]}" -f lavfi -i "sine=f=440:r=48000:d=3" -filter_complex "$V" -map "[v]" -map 0:a \
   -c:v libx264 -bf 2 -g 25 -c:a ac3 -b:a 96k h264_ac3.mkv

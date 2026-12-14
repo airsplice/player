@@ -95,6 +95,8 @@ Tools in `examples/`:
 | `bench_decode`, `bench_playback` | decode throughput and real-time delivery for any file |
 | `bench_seek` | how quickly playback resumes after a click or drag on the seek bar |
 | `bench_upscale` | time per frame for each upscaler the machine has |
+| `bench_output` | what an OMT output costs per frame of video, as planes and by way of BGRA |
+| `bench_vmx` (in `crates/omt`) | the VMX encoder alone: time, frame size and quality on raw frames |
 | `cmp_decoders` | software against hardware output, frame by frame |
 | `dump_frames` | raw decoded frames to a file, for comparing across machines |
 

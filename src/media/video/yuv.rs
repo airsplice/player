@@ -36,10 +36,16 @@ pub(crate) struct Matrix {
     pub(crate) bu: i32,
 }
 
+/// Whether a picture this high is taken to be BT.709 (HD) rather than
+/// BT.601.
+pub fn is_bt709(height: usize) -> bool {
+    height >= 720
+}
+
 /// BT.709 for HD, BT.601 for SD: the convention when the stream carries no
 /// colour description.
 pub(crate) fn matrix_for(height: usize) -> Matrix {
-    let (kr, kb) = if height >= 720 { (0.2126, 0.0722) } else { (0.299, 0.114) };
+    let (kr, kb) = if is_bt709(height) { (0.2126, 0.0722) } else { (0.299, 0.114) };
     let kg = 1.0 - kr - kb;
     let scale = 16384.0;
     let ys = 255.0 / 219.0;

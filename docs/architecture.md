@@ -92,7 +92,10 @@ pixels nobody would see, and upscaling stops there.
 layers on screen (and the intensity) when they have changed. The mixer
 composes them on its thread, at the canvas size (a single picture that
 already fits is passed on uncopied), and holds the result back by
-`output::DELAY`. Every audio device stream adds what it plays to the sound
+`output::DELAY`. HD video that was decoded to planes (on Linux) stays in
+them: `output::video` fits, dissolves and dims it as YUV, and OMT encodes
+the planes as they are, so nothing is converted to BGRA and back. Stills,
+smaller video and outputs that take BGRA go through `output::compose`. Every audio device stream adds what it plays to the sound
 bus while an output wants sound; the mixer takes the mix the same delay
 behind real time, once every stream has added its part, so picture and
 sound leave together, timestamped on the same clock.
@@ -169,6 +172,7 @@ shared helpers in `tests/mod.rs`.
 | `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
 | `src/output/mod.rs` | the mixer, the `Sink` trait, and starting each output |
 | `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
+| `src/output/video.rs` | the same for layers that are all video, kept as YUV planes |
 | `src/output/syphon.rs`, `omt.rs` | the Syphon and OMT outputs, on the shared crates |
 | `src/media/bus.rs` | the sound bus the device streams add to |
 | `crates/omt/`, `crates/syphon/`, `crates/spout/` | the protocols, sending and receiving |

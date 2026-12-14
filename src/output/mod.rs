@@ -3,8 +3,9 @@
 //!
 //! The UI hands the mixer what is on screen as layers ([`Scene`]); the
 //! mixer thread composes them onto a canvas of the size the settings say
-//! ([`compose`]), takes the sound being played from the bus
-//! ([`crate::media::bus`]), and passes both to every output switched on.
+//! ([`compose`], or [`video`] when all of them are video), takes the
+//! sound being played from the bus ([`crate::media::bus`]), and passes
+//! both to every output switched on.
 //! Each output ([`Sink`]) runs on a thread of its own behind a short
 //! queue, so one that is slow (a busy network) drops its own pictures and
 //! holds up nothing else.
@@ -18,6 +19,7 @@
 pub mod compose;
 pub mod name;
 pub mod omt;
+pub mod video;
 #[cfg(target_os = "macos")]
 pub mod syphon;
 #[cfg(windows)]
@@ -41,6 +43,30 @@ pub const SIZES: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (3840, 2160)];
 pub trait Pixels: Send + Sync {
     fn size(&self) -> (u32, u32);
     fn bgra(&self) -> &[u8];
+    /// The picture as video planes, when that is how it is held: an
+    /// output that sends such planes takes them as they are, and the
+    /// mixer composes them without making BGRA first.
+    fn planes(&self) -> Option<Planes<'_>> {
+        None
+    }
+}
+
+/// Video as 8-bit planes in BT.709 limited range, opaque: luma, a byte
+/// per pixel with rows packed, and its colour.
+#[derive(Clone, Copy)]
+pub struct Planes<'a> {
+    pub y: &'a [u8],
+    pub chroma: Chroma<'a>,
+}
+
+/// A picture's colour planes.
+#[derive(Clone, Copy)]
+pub enum Chroma<'a> {
+    /// 4:2:0 as decoders leave it: a Cb, Cr pair for each 2x2 block, rows
+    /// packed (half the width and half the height, each rounded up).
+    Pairs(&'a [u8]),
+    /// 4:2:2: Cb and Cr each at half the width, which must be even.
+    Halves { cb: &'a [u8], cr: &'a [u8] },
 }
 
 /// One picture on screen and its opacity (below 1 while it dissolves in).

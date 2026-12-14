@@ -154,11 +154,29 @@ impl Sender {
             packed = (0..height).flat_map(|y| bgra[y * stride..y * stride + w * 4].iter().copied()).collect::<Vec<u8>>();
             &packed
         };
+        let planes = vmx::planes_from_bgra_alpha(bgra, w, height, alpha);
+        self.encode_and_send(planes.view(), fps, at);
+    }
+
+    /// Send a picture already in VMX's planes (BT.709 limited range,
+    /// 4:2:2, with alpha if it has a fourth), shown at `at`: nothing is
+    /// converted. The width must be even, and the picture at least 16 by
+    /// 16; anything else is not sent.
+    pub fn planes(&mut self, planes: vmx::View, fps: f64, at: Instant) {
+        let vmx::View { width: w, height: h, y, cb, cr, a } = planes;
+        let whole = y.len() >= w * h && cb.len() >= w / 2 * h && cr.len() >= w / 2 * h && a.is_none_or(|a| a.len() >= w * h);
+        if !w.is_multiple_of(2) || w < 16 || h < 16 || !whole || !self.wanted(|w| w.video.load(Ordering::Relaxed)) {
+            return;
+        }
+        self.encode_and_send(planes, fps, at);
+    }
+
+    fn encode_and_send(&mut self, planes: vmx::View, fps: f64, at: Instant) {
+        let (w, height, alpha) = (planes.width, planes.height, planes.a.is_some());
         if self.encoder.as_ref().is_none_or(|e| e.size() != (w, height)) {
             self.encoder = Some(vmx::Encoder::new(w, height));
         }
-        let planes = vmx::planes_from_bgra_alpha(bgra, w, height, alpha);
-        let frame = self.encoder.as_mut().unwrap().encode(&planes);
+        let frame = self.encoder.as_mut().unwrap().encode_view(planes);
         if frame.bytes.len() > vmx::MAX_FRAME {
             log::debug!("OMT: a {} byte frame is too large to send", frame.bytes.len());
             return;

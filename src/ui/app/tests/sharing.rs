@@ -110,3 +110,59 @@ fn a_playlists_name_is_what_its_outputs_share_as(cx: &mut gpui::TestAppContext) 
     assert_eq!(view.read_with(vcx, |v, _| (v.playlist.name.clone(), v.sharing.name.name.clone())), (Some("stage".into()), "stage".into()));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A picture the video test's output was given: its size, its middle
+/// pixel (BGR), and the luma there if it came as planes.
+type SeenVideo = ((u32, u32), [u8; 3], Option<u8>);
+
+static GOT_VIDEO: std::sync::Mutex<Vec<SeenVideo>> = std::sync::Mutex::new(Vec::new());
+
+struct VideoRecorder;
+
+impl Sink for VideoRecorder {
+    fn picture(&mut self, p: &Picture) {
+        let (w, h) = p.image.size();
+        let middle = (h / 2 * w + w / 2) as usize;
+        let b = p.image.bgra();
+        let luma = p.image.planes().map(|planes| planes.y[middle]);
+        GOT_VIDEO.lock().unwrap().push(((w, h), [b[middle * 4], b[middle * 4 + 1], b[middle * 4 + 2]], luma));
+    }
+}
+
+/// HD video is BT.709, which is what outputs that send planes carry: where
+/// it is decoded to planes (Linux) it reaches the output as planes, fitted
+/// to the canvas or as it is, and everywhere in its own colours.
+#[gpui::test]
+fn hd_video_reaches_an_output_in_its_colours_at_any_canvas_size(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![fixture("hd_h264.mp4")], None, window, cx));
+    view.update_in(vcx, |v, _, _| {
+        v.sharing.enable(|_, _| Ok(Box::new(VideoRecorder)), None);
+        v.sharing.toggle(Kind::Omt);
+    });
+    // The latest picture of `size` that is not the black before the video's
+    // first frame.
+    let latest = |size: (u32, u32)| GOT_VIDEO.lock().unwrap().iter().rev().find(|(s, bgr, _)| *s == size && *bgr != [0, 0, 0]).copied();
+    // The fixture is RGB (32, 96, 192) throughout, luma 93.
+    let check = |(size, bgr, luma): SeenVideo| {
+        for (got, want) in bgr.iter().zip([192u8, 96, 32]) {
+            assert!(got.abs_diff(want) <= 6, "{bgr:?} at {size:?}");
+        }
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            assert!(luma.is_some_and(|y| y.abs_diff(93) <= 2), "planes with luma 93 at {size:?}, not {luma:?}");
+        }
+    };
+
+    // On the 1080p canvas the 720p video is scaled up.
+    assert_eq!(view.read_with(vcx, |v, _| v.sharing.size), (1920, 1080));
+    tick_until(&view, vcx, "the video on the canvas", |_| latest((1920, 1080)).is_some());
+    check(latest((1920, 1080)).unwrap());
+
+    // On a canvas of its own size it goes as it is.
+    view.update_in(vcx, |v, _, _| v.sharing.step_size(-1));
+    tick_until(&view, vcx, "the video at its own size", |_| latest((1280, 720)).is_some());
+    check(latest((1280, 720)).unwrap());
+
+    view.update_in(vcx, |v, _, _| v.sharing.toggle(Kind::Omt));
+    assert!(view.read_with(vcx, |v, _| !v.sharing.running()));
+}

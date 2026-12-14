@@ -378,7 +378,9 @@ Syphon writes the picture's bottom row first, the convention Syphon
 clients follow. OMT listens on the first free TCP port from 6400 and
 announces itself over DNS-SD; receivers can also connect to
 `omt://host:port`. Its video is encoded with VMX, OMT's codec, at the
-bitrate libvmx aims for.
+bitrate libvmx aims for: about 100 Mbit/s for 1080p at 30 frames a second
+and 200 at 60, so it wants a wired network. A receiver on a slower link
+gets fewer pictures a second, not a smaller stream.
 
 ## Why not FFmpeg
 
@@ -444,6 +446,9 @@ crates are young. The workarounds are listed under
   client, not yet by eye in other apps.
 - OMT sends 8-bit video, and does not act on a receiver's tally or
   quality requests.
+- On the Pi 5, 1080p60 H.264 with an OMT receiver connected needs more
+  than its four cores give: the screen showed about 52 frames a second
+  when measured. At 30 frames a second nothing is lost.
 
 ## Development
 

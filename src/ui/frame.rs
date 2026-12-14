@@ -23,6 +23,22 @@ pub enum Frame {
 pub struct Yuv {
     image: Arc<gpui::YuvImage>,
     bgra: std::sync::OnceLock<Vec<u8>>,
+    /// A hardware decoder's picture copied out as NV12, once something
+    /// sends it as planes; `None` inside if it could not be read.
+    #[cfg(target_os = "linux")]
+    nv12: std::sync::OnceLock<Option<(crate::media::video::yuv::Plane, crate::media::video::yuv::Plane)>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl Yuv {
+    fn new(image: gpui::YuvImage) -> Arc<Yuv> {
+        Arc::new(Yuv {
+            image: Arc::new(image),
+            bgra: Default::default(),
+            #[cfg(target_os = "linux")]
+            nv12: Default::default(),
+        })
+    }
 }
 
 /// The player's upscaling, as GPUI's renderer asks for it.
@@ -61,8 +77,7 @@ impl Frame {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Picture::Nv12 { y, cb_cr } => {
                 let matrix = crate::media::video::yuv::gpu_matrix(height as usize);
-                let image = link(gpui::YuvImage::new(width, height, y, cb_cr, matrix));
-                Frame::Yuv(Arc::new(Yuv { image: Arc::new(image), bgra: Default::default() }))
+                Frame::Yuv(Yuv::new(link(gpui::YuvImage::new(width, height, y, cb_cr, matrix))))
             }
             #[cfg(target_os = "linux")]
             Picture::Tiled(t) => {
@@ -72,8 +87,7 @@ impl Frame {
                 let (column_height, ten_bit) = (t.column_height, t.ten_bit);
                 // The picture itself rides along as what holds the buffer,
                 // so the CPU can still read it for sharing.
-                let image = link(gpui::YuvImage::col128(width, height, luma, chroma, column_height, ten_bit, Box::new(t), matrix));
-                Frame::Yuv(Arc::new(Yuv { image: Arc::new(image), bgra: Default::default() }))
+                Frame::Yuv(Yuv::new(link(gpui::YuvImage::col128(width, height, luma, chroma, column_height, ten_bit, Box::new(t), matrix))))
             }
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             nv12 @ Picture::Nv12 { .. } => Frame::Image(image(width, height, nv12.into_bgra(width, height))),
@@ -191,5 +205,56 @@ impl Pixels for Yuv {
     }
     fn bgra(&self) -> &[u8] {
         Yuv::bgra(self)
+    }
+
+    /// The planes as decoded, for HD video: its colour is what the
+    /// outputs' planes carry (BT.709). Smaller video, taken as BT.601,
+    /// goes by way of BGRA.
+    fn planes(&self) -> Option<crate::output::Planes<'_>> {
+        use crate::output::{Chroma, Planes};
+        if !crate::media::video::yuv::is_bt709(self.image.height() as usize) {
+            return None;
+        }
+        match self.image.planes() {
+            gpui::YuvPlanes::Nv12 { y, cb_cr } => Some(Planes { y: (**y).as_ref(), chroma: Chroma::Pairs((**cb_cr).as_ref()) }),
+            #[cfg(target_os = "linux")]
+            gpui::YuvPlanes::Col128 { hold, .. } => {
+                let copied = self.nv12.get_or_init(|| hold.downcast_ref::<crate::media::video::hevc::v4l2::Tiled>().and_then(|t| t.to_nv12()));
+                copied.as_ref().map(|(y, cb_cr)| Planes { y, chroma: Chroma::Pairs(cb_cr) })
+            }
+            #[cfg(not(target_os = "linux"))]
+            gpui::YuvPlanes::Col128 { .. } => None,
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+mod tests {
+    use super::*;
+    use crate::media::video::yuv::Plane;
+    use crate::output::Chroma;
+
+    fn video(width: u32, height: u32) -> Frame {
+        let (w, h) = (width as usize, height as usize);
+        let (mut y, mut cb_cr) = (Plane::new(w * h), Plane::new(w.div_ceil(2) * h.div_ceil(2) * 2));
+        y.fill(77);
+        cb_cr.fill(99);
+        Frame::new(width, height, Picture::Nv12 { y, cb_cr }, None)
+    }
+
+    #[test]
+    fn hd_video_is_shared_as_the_planes_it_was_decoded_to() {
+        let pixels = video(1280, 720).pixels();
+        let planes = pixels.planes().expect("HD video has planes");
+        assert!(planes.y.len() == 1280 * 720 && planes.y.iter().all(|&v| v == 77));
+        match planes.chroma {
+            Chroma::Pairs(pairs) => assert!(pairs.len() == 640 * 360 * 2 && pairs.iter().all(|&v| v == 99)),
+            Chroma::Halves { .. } => panic!("4:2:0 video has pairs"),
+        }
+        // Smaller video is taken as BT.601, which the planes sent are not:
+        // it goes as BGRA.
+        let small = video(640, 360).pixels();
+        assert!(small.planes().is_none());
+        assert_eq!(small.bgra().len(), 640 * 360 * 4);
     }
 }
