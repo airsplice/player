@@ -2,6 +2,7 @@
 //! decoders.
 
 pub mod media;
+pub mod memory;
 pub mod output;
 pub mod remote;
 pub mod ui;
