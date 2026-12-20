@@ -131,6 +131,7 @@ impl Playlist {
         let path = folder.join(path.file_name().ok_or_else(|| format!("{name} has no name"))?);
         // Over an existing file, what other tools wrote in it stays. One
         // that cannot be read is left alone rather than lose its contents.
+        let _lock = airsplice_file::Lock::take(&path).map_err(|e| format!("{name}: {e}"))?;
         let mut doc = match Document::read(&path) {
             Ok(doc) => doc,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Document::default(),

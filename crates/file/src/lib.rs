@@ -27,9 +27,15 @@
 //! or inside a section or entry, are kept as they were when it writes the
 //! file back, so tools can add their own without breaking each other.
 //! Relative paths are relative to the file's folder.
+//!
+//! Several tools may have one file open and save at the same moment. Each
+//! reads the file, replaces its own section and writes it back, holding a
+//! [`Lock`] from before the read until after the write, so no tool writes
+//! over another's change. The lock is an empty `<file>.lock` beside it.
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_norway::{Mapping, Value};
 
@@ -201,16 +207,39 @@ const VERSION_KEY: &str = "version";
 const PLAYER_KEY: &str = "player";
 const PLAYLIST_KEY: &str = "playlist";
 
+/// Held while one tool reads, changes and writes a shared file, so that
+/// another tool doing the same at that moment waits and then reads what
+/// this one wrote, instead of writing over it from a copy read before.
+/// It is a lock on `<path>.lock` beside the file (the file itself is
+/// replaced by each write, so it cannot be locked); released on drop.
+#[derive(Debug)]
+pub struct Lock(#[allow(dead_code)] std::fs::File);
+
+impl Lock {
+    /// Wait for the lock on the file at `path`. Take it before
+    /// `Document::read` and keep it until after `Document::write`.
+    pub fn take(path: &Path) -> Result<Lock, Error> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PathBuf::from(name))?;
+        file.lock()?;
+        Ok(Lock(file))
+    }
+}
+
 impl Document {
     pub fn read(path: &Path) -> Result<Self, Error> {
         Self::from_yaml(&std::fs::read_to_string(path)?)
     }
 
     /// Write `path` atomically: a crash mid-write never leaves half a file.
+    /// The temporary file is this write's own, so writers at the same
+    /// moment (other tools, or threads) never mix their bytes.
     pub fn write(&self, path: &Path) -> Result<(), Error> {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         let yaml = self.to_yaml()?;
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
+        tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
         let tmp = PathBuf::from(tmp);
         std::fs::write(&tmp, yaml)?;
         std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -503,6 +532,41 @@ splice:
         assert_eq!(Document::read(&path).unwrap(), doc);
         assert!(is_airsplice_file(&path) && is_airsplice_file(Path::new("A.AIRSPLICE")));
         assert!(!dir.join("show.airsplice.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eight writers changing one section each, one after another as
+    /// tools do on Save, at the same moment: every change is in the file,
+    /// and it is whole. (Without the lock, some are lost; without the
+    /// temporary file being each write's own, the file is torn.)
+    #[test]
+    fn writers_at_the_same_moment_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("airsplice-file-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.airsplice");
+        let mut doc = Document::default();
+        doc.other.insert("filler".into(), Value::String("x".repeat(400_000)));
+        doc.write(&path).unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for round in 0..5 {
+                        let _lock = Lock::take(&path).unwrap();
+                        let mut doc = Document::read(&path).unwrap();
+                        doc.other.insert(format!("tool{i}").into(), round.into());
+                        doc.write(&path).unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let doc = Document::read(&path).unwrap();
+        for i in 0..8 {
+            assert_eq!(doc.other.get(format!("tool{i}")), Some(&Value::from(4)), "tool{i}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
