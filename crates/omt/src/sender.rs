@@ -84,7 +84,7 @@ impl Sender {
                     return;
                 }
                 let Ok(stream) = stream else { continue };
-                if let Some(c) = connect(stream) {
+                if let Some(c) = connect(stream, &conns) {
                     let mut list = conns.lock().unwrap();
                     list.retain(|c: &Connection| !c.closed.load(Ordering::Relaxed));
                     list.push(c);
@@ -211,7 +211,7 @@ fn register(name: &str, port: u16) -> Result<(mdns_sd::ServiceDaemon, String)> {
 }
 
 /// Start a connection's reader and writer.
-fn connect(stream: TcpStream) -> Option<Connection> {
+fn connect(stream: TcpStream, list: &Arc<Mutex<Vec<Connection>>>) -> Option<Connection> {
     let _ = stream.set_nodelay(true);
     let wants = Arc::new(Wants::default());
     let closed = Arc::new(AtomicBool::new(false));
@@ -231,7 +231,7 @@ fn connect(stream: TcpStream) -> Option<Connection> {
             let _ = writer.shutdown(std::net::Shutdown::Both);
         })
         .ok()?;
-    let (w, done) = (wants.clone(), closed.clone());
+    let (w, done, list) = (wants.clone(), closed.clone(), Arc::downgrade(list));
     std::thread::Builder::new()
         .name("omt-receive".into())
         .spawn(move || {
@@ -242,6 +242,19 @@ fn connect(stream: TcpStream) -> Option<Connection> {
                 }
             }
             done.store(true, Ordering::Relaxed);
+            // The receiver has gone: let go of its queue now, not at the
+            // next picture or connection, so its writer ends (and the
+            // socket closes) even when nothing else is happening.
+            let _ = reader.shutdown(std::net::Shutdown::Both);
+            if let Some(list) = list.upgrade() {
+                let gone: Vec<Connection> = {
+                    let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+                    let (gone, kept) = std::mem::take(&mut *list).into_iter().partition(|c| Arc::ptr_eq(&c.closed, &done));
+                    *list = kept;
+                    gone
+                };
+                drop(gone);
+            }
         })
         .ok()?;
     Some(Connection { wants, tx, closed })
@@ -334,5 +347,23 @@ mod tests {
             }
             assert!(Instant::now() < deadline);
         }
+    }
+
+    #[test]
+    fn receivers_that_leave_are_let_go() {
+        let sender = Sender::start("Test", 46640..=46700, false).unwrap();
+        for i in 0..20 {
+            let mut rx = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+            if i % 2 == 0 {
+                rx.write_all(&wire::command(wire::SUBSCRIBE_VIDEO)).unwrap();
+            }
+        }
+        // No picture is sent and no one else connects: the sender must
+        // notice by itself, so each one's queue and writer thread end.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sender.connections.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sender.connections.lock().unwrap().len(), 0, "connections kept");
     }
 }
