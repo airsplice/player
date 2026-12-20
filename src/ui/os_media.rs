@@ -29,11 +29,24 @@ pub struct OsMedia {
     events: Receiver<MediaControlEvent>,
     shown: Option<NowPlaying>,
     shown_at: Instant,
+    /// Set once the controls have failed (e.g. souvlaki's thread died); we stop updating them.
+    failed: bool,
 }
 
 impl OsMedia {
     /// `hwnd` is required on Windows and ignored elsewhere.
     pub fn new(hwnd: Option<*mut std::ffi::c_void>) -> Option<Self> {
+        // souvlaki's MPRIS thread `unwrap()`s its D-Bus connection (zbus.rs, `attach`), so with no
+        // session bus it panics. Don't start it when it cannot work.
+        #[cfg(target_os = "linux")]
+        {
+            let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+            let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+            if !session_bus_available(addr.as_deref(), runtime_dir.as_deref(), |p| p.exists()) {
+                log::warn!("media controls unavailable: no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS unset and no $XDG_RUNTIME_DIR/bus)");
+                return None;
+            }
+        }
         let config = PlatformConfig { display_name: "Airsplice Player", dbus_name: "airsplice_player", hwnd };
         let mut controls = MediaControls::new(config).map_err(|e| log::warn!("media controls unavailable: {e:?}")).ok()?;
         let (tx, events) = mpsc::channel();
@@ -43,7 +56,7 @@ impl OsMedia {
             })
             .map_err(|e| log::warn!("media controls unavailable: {e:?}"))
             .ok()?;
-        Some(Self { controls, events, shown: None, shown_at: Instant::now() })
+        Some(Self { controls, events, shown: None, shown_at: Instant::now(), failed: false })
     }
 
     pub fn poll(&self) -> Vec<MediaControlEvent> {
@@ -53,6 +66,9 @@ impl OsMedia {
     /// Push changes to the OS. Position is sent only on track or state
     /// changes and on jumps (seeks); the OS extrapolates it otherwise.
     pub fn update(&mut self, now: Option<NowPlaying>) {
+        if self.failed {
+            return;
+        }
         // Where the OS believes playback is now: it keeps the clock running
         // from the last position we sent.
         let predicted = self.shown.clone().map(|mut s| {
@@ -90,11 +106,22 @@ impl OsMedia {
             }
         };
         if let Err(e) = result {
-            log::warn!("updating media controls: {e:?}");
+            log::warn!("media controls unavailable: {e:?} (the media controls thread has stopped); disabling them");
+            self.failed = true;
         }
         self.shown = now;
         self.shown_at = Instant::now();
     }
+}
+
+/// Whether a D-Bus session bus looks reachable: `DBUS_SESSION_BUS_ADDRESS` is set and non-empty,
+/// or the default socket `$XDG_RUNTIME_DIR/bus` exists (`exists` answers for a path).
+#[cfg(any(target_os = "linux", test))]
+fn session_bus_available(address: Option<&str>, runtime_dir: Option<&str>, exists: impl Fn(&std::path::Path) -> bool) -> bool {
+    if address.is_some_and(|a| !a.is_empty()) {
+        return true;
+    }
+    runtime_dir.is_some_and(|d| !d.is_empty() && exists(&std::path::Path::new(d).join("bus")))
 }
 
 /// Whether the OS view is stale: different track or state, or the position
@@ -118,6 +145,18 @@ mod tests {
 
     fn np(state: PlayState, position: f64) -> NowPlaying {
         NowPlaying { title: "T".into(), artist: None, album: None, duration: Some(60.0), state, position }
+    }
+
+    #[test]
+    fn session_bus_detection() {
+        let none = |_: &std::path::Path| false;
+        let bus_only = |p: &std::path::Path| p == std::path::Path::new("/run/user/1000/bus");
+        assert!(!session_bus_available(None, None, none));
+        assert!(!session_bus_available(Some(""), Some(""), |_| true), "empty values count as unset");
+        assert!(session_bus_available(Some("unix:path=/x"), None, none), "address set");
+        assert!(session_bus_available(None, Some("/run/user/1000"), bus_only), "default socket exists");
+        assert!(!session_bus_available(None, Some("/run/user/1000"), none), "default socket missing");
+        assert!(!session_bus_available(None, Some("/run/user/42"), bus_only), "other runtime dir");
     }
 
     #[test]

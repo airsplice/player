@@ -280,6 +280,11 @@ pub struct H264Decoder {
     reorder: Reorder,
     /// The largest size frames are shown at; bigger ones are shrunk to it.
     limit: Option<(u32, u32)>,
+    /// The decoder has been given data since it was made.
+    used: bool,
+    /// OpenH264 decoders made so far.
+    #[cfg(test)]
+    made: usize,
 }
 
 impl H264Decoder {
@@ -296,6 +301,9 @@ impl H264Decoder {
             discard_before: i64::MIN,
             reorder: Reorder::new(reorder_depth),
             limit: None,
+            used: false,
+            #[cfg(test)]
+            made: 1,
         })
     }
 
@@ -376,6 +384,7 @@ impl VideoDecoder for H264Decoder {
             bail!("bitrate too high for software decoding");
         }
 
+        self.used = true;
         let mut dst = [null_mut::<u8>(); 3];
         let mut info = SBufferInfo { uiInBsTimeStamp: pts as u64, ..Default::default() };
         // SAFETY: valid decoder, the input slice outlives the call, and the
@@ -425,7 +434,17 @@ impl VideoDecoder for H264Decoder {
     }
 
     fn reset(&mut self, discard_before: i64) -> Result<()> {
-        self.decoder = Self::make_decoder()?;
+        // A decoder given nothing yet is as good as new, and making one
+        // is not cheap: it allocates and clears tens of megabytes. Sections
+        // reset twice between one and the next.
+        if self.used {
+            self.decoder = Self::make_decoder()?;
+            self.used = false;
+            #[cfg(test)]
+            {
+                self.made += 1;
+            }
+        }
         self.seen_keyframe = false;
         self.discard_before = discard_before;
         self.reorder.drain();
@@ -487,6 +506,21 @@ mod tests {
         assert!(!is_keyframe(&[0, 0, 0, 1, 0x06], 4));
         // Truncated length prefix.
         assert!(!is_keyframe(&[0, 0, 0, 9, 0x65], 4));
+    }
+
+    #[test]
+    fn a_reset_makes_a_new_decoder_only_after_the_old_one_was_given_data() {
+        let avcc = [1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, 3, 0x67, 0xaa, 0xbb, 1, 0, 2, 0x68, 0xcc];
+        let mut dec = H264Decoder::new(&avcc).unwrap();
+        dec.reset(40).unwrap();
+        dec.reset(i64::MIN).unwrap();
+        assert_eq!(dec.made, 1, "an unused decoder is kept");
+        // Anything given to it, even data it cannot decode.
+        let _ = dec.decode(&[0, 0, 0, 2, 0x65, 0x88], 0);
+        dec.reset(i64::MIN).unwrap();
+        assert_eq!(dec.made, 2, "a used decoder is replaced");
+        dec.reset(i64::MIN).unwrap();
+        assert_eq!(dec.made, 2);
     }
 
 }

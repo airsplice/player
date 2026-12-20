@@ -75,6 +75,10 @@ fn run(kind: u8, commands: &[&str], addrs: &[SocketAddr], stop: &AtomicBool, str
                     on(Received::Connected(false));
                 }
             }
+            // This connection is over: its copy for `drop` goes with it,
+            // or a source that comes and goes would cost a socket each time.
+            let mine = stream.local_addr().ok();
+            streams.lock().unwrap().retain(|s| s.local_addr().ok() != mine);
         }
         // Once a second at most, as OMT receivers do.
         for _ in 0..10 {

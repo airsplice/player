@@ -38,6 +38,8 @@ fn dock_icon() {
 }
 
 fn main() {
+    // Before anything else allocates on another thread.
+    airsplice_player::memory::return_large_blocks();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,symphonia_core=error")).init();
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     // Find the GPU upscaler in the background, so the settings can name it.
