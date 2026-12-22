@@ -103,7 +103,8 @@ fn a_playlists_name_is_what_its_outputs_share_as(cx: &mut gpui::TestAppContext) 
 
     // Saved with the playlist, and back when it is opened again.
     let file = dir.join("named.airsplice");
-    view.update_in(vcx, |v, _, _| v.save_playlist_to(&file));
+    view.update_in(vcx, |v, _, cx| v.save_playlist_to(&file, cx));
+    vcx.run_until_parked();
     view.update_in(vcx, |v, window, cx| v.clear_playlist(&ClearPlaylist, window, cx));
     assert_eq!(view.read_with(vcx, |v, _| (v.playlist.name.clone(), v.sharing.name.name.clone())), (None, "Airsplice Player".into()), "a cleared playlist has no name");
     view.update_in(vcx, |v, window, cx| v.add_paths(std::slice::from_ref(&file), window, cx));

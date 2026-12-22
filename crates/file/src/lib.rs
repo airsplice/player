@@ -32,10 +32,16 @@
 //! reads the file, replaces its own section and writes it back, holding a
 //! [`Lock`] from before the read until after the write, so no tool writes
 //! over another's change. The lock is an empty `<file>.lock` beside it.
+//! Taking it waits only a limited time ([`Lock::take_within`]) and sleeps
+//! while it waits, so a tool takes it off the thread that draws or plays
+//! ([`Lock::take_within_async`] suits a background task);
+//! if another tool never lets go, the save fails with [`Error::Busy`]
+//! instead of hanging.
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_norway::{Mapping, Value};
 
@@ -164,6 +170,8 @@ pub enum Error {
     /// A section written for a newer version of it.
     NewerSection { section: String, version: u64, newest: u64 },
     Invalid(String),
+    /// Another tool held the show's [`Lock`] for the whole time allowed.
+    Busy,
 }
 
 impl fmt::Display for Error {
@@ -177,6 +185,7 @@ impl fmt::Display for Error {
                 write!(f, "{section}: written for version {version} of this section; this reads up to {newest}")
             }
             Error::Invalid(e) => f.write_str(e),
+            Error::Busy => f.write_str("another Airsplice tool is saving this show; try again in a moment"),
         }
     }
 }
@@ -216,16 +225,72 @@ const PLAYLIST_KEY: &str = "playlist";
 pub struct Lock(#[allow(dead_code)] std::fs::File);
 
 impl Lock {
-    /// Wait for the lock on the file at `path`. Take it before
-    /// `Document::read` and keep it until after `Document::write`.
-    pub fn take(path: &Path) -> Result<Lock, Error> {
+    /// Wait up to `timeout` for the lock on the file at `path`, giving up
+    /// with [`Error::Busy`] if another tool (or a process that hung while
+    /// holding it) still has it. Take it before `Document::read` and keep
+    /// it until after `Document::write`. It never waits without a limit,
+    /// so a save cannot hang on another tool; it sleeps between attempts,
+    /// so call it off any thread that draws or plays (or use
+    /// [`Lock::take_within_async`]).
+    pub fn take_within(path: &Path, timeout: Duration) -> Result<Lock, Error> {
+        let file = Self::open(path)?;
+        let start = Instant::now();
+        loop {
+            if Self::attempt(&file)?.is_some() {
+                return Ok(Lock(file));
+            }
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(Error::Busy);
+            }
+            std::thread::sleep(left.min(LOCK_POLL));
+        }
+    }
+
+    /// [`Lock::take_within`] for an async task: between attempts it awaits
+    /// `sleep(d)` (the executor's timer) instead of sleeping the thread, so
+    /// the task can be driven by any runtime and tests can drive its clock.
+    /// The time waited is the sum of the sleeps asked for.
+    pub async fn take_within_async<S, F>(path: &Path, timeout: Duration, mut sleep: S) -> Result<Lock, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: std::future::Future<Output = ()>,
+    {
+        let file = Self::open(path)?;
+        let mut waited = Duration::ZERO;
+        loop {
+            if Self::attempt(&file)?.is_some() {
+                return Ok(Lock(file));
+            }
+            let left = timeout.saturating_sub(waited);
+            if left.is_zero() {
+                return Err(Error::Busy);
+            }
+            let nap = left.min(LOCK_POLL);
+            sleep(nap).await;
+            waited += nap;
+        }
+    }
+
+    fn open(path: &Path) -> Result<std::fs::File, Error> {
         let mut name = path.as_os_str().to_owned();
         name.push(".lock");
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PathBuf::from(name))?;
-        file.lock()?;
-        Ok(Lock(file))
+        Ok(std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PathBuf::from(name))?)
+    }
+
+    /// One try: `Some` when `file` is now locked, `None` when another
+    /// holder has it.
+    fn attempt(file: &std::fs::File) -> Result<Option<()>, Error> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(())),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 }
+
+/// How long [`Lock::take_within`] sleeps between attempts.
+const LOCK_POLL: Duration = Duration::from_millis(20);
 
 impl Document {
     pub fn read(path: &Path) -> Result<Self, Error> {
@@ -552,7 +617,7 @@ splice:
                 let path = path.clone();
                 std::thread::spawn(move || {
                     for round in 0..5 {
-                        let _lock = Lock::take(&path).unwrap();
+                        let _lock = Lock::take_within(&path, Duration::from_secs(60)).unwrap();
                         let mut doc = Document::read(&path).unwrap();
                         doc.other.insert(format!("tool{i}").into(), round.into());
                         doc.write(&path).unwrap();
@@ -567,6 +632,75 @@ splice:
         }
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp")).collect();
         assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_taker_gives_up_after_the_timeout_and_gets_the_lock_once_it_is_free() {
+        let dir = std::env::temp_dir().join(format!("airsplice-file-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.airsplice");
+        let first = Lock::take_within(&path, Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        let err = Lock::take_within(&path, Duration::from_millis(300)).unwrap_err();
+        let waited = start.elapsed();
+        assert!(matches!(err, Error::Busy), "{err}");
+        assert!(err.to_string().contains("another Airsplice tool is saving this show"));
+        assert!(waited >= Duration::from_millis(300) && waited < Duration::from_secs(3), "{waited:?}");
+        drop(first);
+        Lock::take_within(&path, Duration::from_millis(300)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_taker_gets_the_lock_when_the_holder_lets_go_in_time() {
+        let dir = std::env::temp_dir().join(format!("airsplice-file-handoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.airsplice");
+        let first = Lock::take_within(&path, Duration::from_secs(5)).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(first);
+        });
+        Lock::take_within(&path, Duration::from_secs(10)).unwrap();
+        holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_async_taker_waits_on_its_own_sleeps_and_gives_up_after_the_timeout() {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake};
+        struct Thread(std::thread::Thread);
+        impl Wake for Thread {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
+            let mut fut = std::pin::pin!(fut);
+            let waker = Arc::new(Thread(std::thread::current())).into();
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut Context::from_waker(&waker)) {
+                    return v;
+                }
+                std::thread::park();
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("airsplice-file-async-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.airsplice");
+        let first = Lock::take_within(&path, Duration::from_secs(5)).unwrap();
+        let mut slept = Duration::ZERO;
+        let err = block_on(Lock::take_within_async(&path, Duration::from_secs(5), |d| {
+            slept += d;
+            std::future::ready(())
+        }))
+        .unwrap_err();
+        assert!(matches!(err, Error::Busy));
+        assert_eq!(slept, Duration::from_secs(5), "waited exactly as long as allowed, on the caller's clock");
+        drop(first);
+        block_on(Lock::take_within_async(&path, Duration::from_secs(5), |_| std::future::ready(()))).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

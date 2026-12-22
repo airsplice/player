@@ -133,6 +133,7 @@ action touches several at once or needs the window.
 | `RemoteState`, `RemoteSettings` | `app/remote.rs` | Remote control's settings, the listeners running, and what remotes have set. |
 | `Sharing` | `app/sharing.rs` | Which sharing outputs are on, the canvas size, why one could not start, and the mixer. |
 | `Autosave` | `app/autosave.rs` | Saving the session as it changes. |
+| `FileSaves` | `app/playlist_file.rs` | Playlist files waiting to be written, and the one being written on a background task (a copy of the playlist, taken when Save is chosen). |
 | `Repeat` | `app/repeat.rs` | The repeat mode and which entry comes next by it. |
 
 Each model's own logic is in its module, with unit tests beside it that

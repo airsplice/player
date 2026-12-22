@@ -240,6 +240,11 @@ or not the dissolve setting is on; entries without one follow the setting.
 Set it for the clip on screen with the button beside repeat (Cut,
 Dissolve with its length, or Use setting), or in the file.
 
+Saving happens in the background, so the window and the output keep running
+while it does. Tools that save the same show at the same moment take turns;
+if another tool still has the file after 5 seconds, the status bar says so
+and nothing is written.
+
 ```yaml
 version: 1
 player:

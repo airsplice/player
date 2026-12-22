@@ -140,6 +140,8 @@ pub struct MediaPlayer {
     os_media: Option<OsMedia>,
     /// Saving the session as it changes.
     autosave: Autosave,
+    /// Playlist files being written in the background.
+    saves: playlist_file::FileSaves,
     _ticker: Task<()>,
     _on_quit: gpui::Subscription,
 }
@@ -220,10 +222,12 @@ impl MediaPlayer {
             refresh_awaited: false,
             os_media: None,
             autosave: Autosave::new(store),
+            saves: Default::default(),
             _ticker: ticker,
             _on_quit: cx.on_app_quit(|this, _| {
                 this.save_session(true);
-                async {}
+                // A playlist being saved gets what time quitting allows.
+                this.saves.finished()
             }),
         };
         if files.is_empty() {
