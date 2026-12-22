@@ -37,8 +37,6 @@ impl Player {
             clock: Arc::new(Clock::wall()),
             audio: None,
             paused: false,
-            last_shown: Default::default(),
-            preroll_since: std::cell::Cell::new(std::time::Instant::now()),
             picture: Some(outline),
             still_secs: None,
             read_ahead: None,

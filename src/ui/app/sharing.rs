@@ -1,11 +1,12 @@
 //! Video sent to other apps and over the network (see `crate::output`):
 //! which outputs are switched on, the size they are composed at, why one
-//! could not start, and handing the mixer what is on screen.
+//! could not start, and handing the presenter what is on air.
 
 use std::collections::HashMap;
 
 use super::*;
-use crate::output::{self, Kind, Layer, Mixer, Pixels, Scene, Sink};
+use crate::output::{self, Kind, Mixer, Pixels, Shower, Sink};
+use crate::ui::presenter::{Entry, OnAir};
 use crate::ui::session::SharingSession;
 
 /// What starts an output: `output::open` in the app; tests put in their
@@ -37,13 +38,6 @@ pub(super) struct Sharing {
     base: String,
     /// Where names are claimed; `None` (tests) takes the name as it is.
     names: Option<std::path::PathBuf>,
-    /// What was last handed to the mixer: each layer's picture and
-    /// opacity, and the intensity.
-    last: Option<(Vec<(usize, u32)>, u32)>,
-    /// When the picture last changed, and the average time between
-    /// changes, in seconds.
-    shown_at: Option<Instant>,
-    interval: f64,
 }
 
 impl Sharing {
@@ -60,7 +54,7 @@ impl Sharing {
         let mixer = Mixer::new();
         mixer.set_canvas(size);
         let name = crate::output::name::claim_none(output::NAME);
-        Sharing { chosen, size, problems: HashMap::new(), mixer, opener: None, name, base: output::NAME.into(), names: None, last: None, shown_at: None, interval: 1.0 / 30.0 }
+        Sharing { chosen, size, problems: HashMap::new(), mixer, opener: None, name, base: output::NAME.into(), names: None }
     }
 
     pub(super) fn to_session(&self) -> SharingSession {
@@ -99,6 +93,8 @@ impl Sharing {
         // Let go of the old name before claiming the new one.
         self.name = crate::output::name::claim_none(base);
         self.name = self.claim(base);
+        // Each closes on the outputs' setup thread and starts again there
+        // once it has: the window waits for neither.
         for kind in self.chosen.clone() {
             self.mixer.stop(kind);
             self.start(kind);
@@ -107,17 +103,31 @@ impl Sharing {
 
     fn start(&mut self, kind: Kind) {
         let Some(open) = self.opener else { return };
-        match open(kind, &self.name.name) {
-            Ok(sink) => {
-                self.problems.remove(&kind);
-                self.mixer.start(kind, sink);
-                self.last = None;
-            }
-            Err(e) => {
-                log::warn!("{} output: {e:#}", kind.label());
-                self.problems.insert(kind, format!("{e:#}"));
+        let name = self.name.name.clone();
+        // Opened now, or once an output still closing has closed.
+        self.mixer.open(kind, Box::new(move || open(kind, &name)));
+        self.poll();
+    }
+
+    /// Take in how the outputs opened since last asked went. True when
+    /// that changed what the settings show.
+    pub(super) fn poll(&mut self) -> bool {
+        let opened = self.mixer.opened();
+        for (kind, problem) in &opened {
+            match problem {
+                None => {
+                    self.problems.remove(kind);
+                }
+                Some(why) => {
+                    log::warn!("{} output: {why}", kind.label());
+                    // Switched off again while it waited: nothing to say.
+                    if self.chosen.contains(kind) {
+                        self.problems.insert(*kind, why.clone());
+                    }
+                }
             }
         }
+        !opened.is_empty()
     }
 
     /// Switch `kind` on or off.
@@ -146,29 +156,9 @@ impl Sharing {
         self.mixer.any()
     }
 
-    /// Hand the mixer what is on screen, when it has changed.
-    pub(super) fn show(&mut self, layers: &[(Frame, f32, bool)], intensity: f32) {
-        if !self.mixer.any() {
-            self.last = None;
-            return;
-        }
-        let key = (
-            layers.iter().map(|(l, o, _)| (l.id(), (o * 1000.0) as u32)).collect::<Vec<_>>(),
-            (intensity * 1000.0) as u32,
-        );
-        if self.last.as_ref() == Some(&key) {
-            return;
-        }
-        self.last = Some(key);
-        // The frame rate, from how often the picture changes.
-        let now = Instant::now();
-        if let Some(prev) = self.shown_at.replace(now) {
-            let secs = now.duration_since(prev).as_secs_f64().clamp(1.0 / 120.0, 1.0);
-            self.interval = self.interval * 0.9 + secs * 0.1;
-        }
-        let fps = 1.0 / self.interval;
-        let layers = layers.iter().map(|(l, o, a)| Layer { image: l.pixels(), opacity: *o, may_have_alpha: *a }).collect();
-        self.mixer.show(Scene { layers, intensity, fps, at: now });
+    /// Where what is on air is handed to the mixer.
+    pub(super) fn shower(&self) -> Shower {
+        self.mixer.shower()
     }
 }
 
@@ -194,11 +184,21 @@ impl MediaPlayer {
         cx.notify();
     }
 
-    /// Hand the outputs what is on screen, when it has changed.
-    pub(super) fn share_picture(&mut self) {
-        let layers = self.share_layers();
-        let intensity = self.intensity();
-        self.sharing.show(&layers, intensity);
+    /// Hand the presenter what is on air: the file on screen, the one it
+    /// is dissolving from, and the levels. From here its thread takes
+    /// their frames and feeds the outputs, whatever the window is doing.
+    /// Called once whatever changed them is complete (never half way
+    /// through, when for a moment nothing is on screen), and every tick.
+    pub(super) fn publish(&mut self) {
+        // Cover art counts as a picture for the outputs, and like an
+        // image or animation may be transparent. Video never is.
+        let entry = |l: &Loaded| {
+            let p = l.player.as_ref()?;
+            Some(Entry { source: p.source(), upscale: p.draw_upscale(), frame: l.frame.clone(), cover: l.cover.clone().map(Frame::from), alpha: p.is_picture(), shows_picture: p.shows_picture() })
+        };
+        let incoming = entry(&self.shown);
+        let outgoing = self.transitions.outgoing.as_ref().and_then(|o| Some((entry(&o.loaded)?, o.secs, o.since)));
+        self.presenter.publish(OnAir { incoming, outgoing, intensity: self.intensity(), volume: self.volume, muted: self.muted });
     }
 
     /// Switch an output to other apps on or off. Remembered.

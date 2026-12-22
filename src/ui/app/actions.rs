@@ -226,6 +226,7 @@ impl MediaPlayer {
         if let Some(p) = &self.shown.player {
             p.set_volume(self.volume, self.muted);
         }
+        self.publish();
         cx.notify();
     }
 

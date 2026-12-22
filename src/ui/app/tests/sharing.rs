@@ -98,7 +98,13 @@ fn a_playlists_name_is_what_its_outputs_share_as(cx: &mut gpui::TestAppContext) 
     vcx.run_until_parked();
     assert_eq!(view.read_with(vcx, |v, _| v.playlist.name.clone()), Some("stage".into()));
     assert_eq!(view.read_with(vcx, |v, _| v.sharing.name.name.clone()), "stage");
-    assert_eq!(STARTED.lock().unwrap().last().map(String::as_str), Some("stage"), "the running output started again under it");
+    // It starts again once the old one has closed, which the window does
+    // not wait for.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while STARTED.lock().unwrap().last().map(String::as_str) != Some("stage") {
+        assert!(Instant::now() < deadline, "the running output did not start again under the new name");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(view.read_with(vcx, |v, _| v.snapshot(false).playlist_name), Some("stage".into()), "kept in the session");
 
     // Saved with the playlist, and back when it is opened again.

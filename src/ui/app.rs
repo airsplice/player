@@ -25,6 +25,7 @@ use super::format::file_name;
 pub use super::format::{format_length, format_time};
 use super::os_media::{NowPlaying, OsMedia, PlayState};
 use super::output::{self, OutputView};
+use super::presenter::Presenter;
 use super::session::{Session, SessionStore, TabState};
 use crate::media::upscale::{self, Status as UpscaleStatus};
 use crate::media::picture;
@@ -118,6 +119,10 @@ pub struct MediaPlayer {
     _remote_events: Task<()>,
     /// Video sent to other apps and over the network.
     sharing: sharing::Sharing,
+    /// What is on air, on a thread of its own: it takes the frames of the
+    /// file on screen and feeds the outputs, and the window shows what it
+    /// chose.
+    presenter: Presenter,
     /// The file on screen: the active tab's playback state.
     shown: Loaded,
     volume: f32,
@@ -171,6 +176,8 @@ impl MediaPlayer {
                 }
             }
         });
+        let sharing = sharing::Sharing::new(&session.sharing);
+        let presenter = Presenter::new(sharing.shower());
         let mut this = Self {
             focus,
             picker_focus: cx.focus_handle(),
@@ -207,7 +214,8 @@ impl MediaPlayer {
             title_layouts: Default::default(),
             remote: remote::RemoteState::new(&session.remote, remote_tx),
             _remote_events: remote_events,
-            sharing: sharing::Sharing::new(&session.sharing),
+            sharing,
+            presenter,
             shown: Loaded::default(),
             volume: session.volume,
             muted: session.muted,
@@ -408,6 +416,9 @@ impl MediaPlayer {
             self.apply_scan(scan, window, cx);
         }
         self.poll_output(window, cx);
+        if self.sharing.poll() {
+            cx.notify();
+        }
         self.poll_audio_devices(cx);
         self.save_session(false);
         self.sync_os_media(window, cx);
@@ -423,7 +434,7 @@ impl MediaPlayer {
             cx.notify();
         }
         if self.shown.player.is_none() {
-            self.share_picture();
+            self.publish();
             return;
         }
         // Video is never shown larger than the biggest window showing it:
@@ -444,9 +455,11 @@ impl MediaPlayer {
         self.refresh_paused_frame();
         let Some(player) = &self.shown.player else { return };
         player.set_output_limit(limit.0, limit.1);
-        // Playing video takes its frames as the display refreshes. This
-        // timer takes them when that is not happening: paused, or in a
-        // window nobody can see, whose outputs still want the picture.
+        // The presenter's thread takes each frame as its time comes and
+        // feeds the outputs. The window shows what it took: while video
+        // plays, the one that suits each refresh of the display; this
+        // timer when that is not happening (paused, or a window nobody
+        // can see).
         let playing_video = !player.is_paused() && player.info.video.is_some();
         if playing_video {
             self.await_refresh(window, cx);
@@ -480,27 +493,26 @@ impl MediaPlayer {
             self.on_track_end(window, cx);
             changed = true;
         }
-        self.share_picture();
+        self.publish();
         if changed {
             cx.notify();
         }
     }
 
-    /// Show the player's newest frame that is due, if there is a new one:
-    /// due by the usual margin, or, `paced`, by the one that suits this
-    /// refresh of the display.
+    /// Show the newest frame the presenter has taken from the file on
+    /// screen that is due, if it is a new one: due by the usual margin,
+    /// or, `paced`, by the one that suits this refresh of the display.
     fn take_frame(&mut self, window: &mut Window, paced: bool) -> bool {
         let Some(player) = &self.shown.player else { return false };
-        let taken = player.take_frame_due(if paced { self.pacing.early() } else { crate::media::EARLY });
+        let pulled = self.presenter.pull(player.id(), if paced { self.pacing.early() } else { crate::media::EARLY });
         if paced {
-            self.pacing.taken(taken.made_by, taken.missed_by);
+            self.pacing.taken(pulled.made_by, pulled.missed_by);
         }
-        let Some(frame) = taken.frame else { return false };
-        let image = Frame::new(frame.width, frame.height, frame.picture, Some(player.draw_upscale()));
-        if let Some(old) = self.shown.frame.replace(image) {
+        let Some((frame, generation)) = pulled.frame else { return false };
+        if let Some(old) = self.shown.frame.replace(frame) {
             old.release(window);
         }
-        self.stats.frame_taken(frame.generation, player.is_paused());
+        self.stats.frame_taken(generation, player.is_paused());
         true
     }
 
@@ -525,7 +537,6 @@ impl MediaPlayer {
             return;
         }
         if self.take_frame(window, true) {
-            self.share_picture();
             cx.notify();
         }
         self.await_refresh(window, cx);
@@ -625,6 +636,7 @@ impl MediaPlayer {
         if let Some(from) = from {
             self.begin_dissolve(from, window);
         }
+        self.publish();
     }
 
     /// Open playlist entry `ix` in the active tab (a new one if none is
@@ -664,6 +676,11 @@ impl MediaPlayer {
         }
         self.notice = None;
         self.update_title(window);
+        // Inside `play_index` what is on air is not complete until the
+        // dissolve is set up.
+        if !self.transitions.fading_in {
+            self.publish();
+        }
         cx.notify();
     }
 
@@ -756,6 +773,10 @@ impl MediaPlayer {
         }
         // A tab switch is a cut: any dissolve finishes first.
         self.end_dissolve(window);
+        // The tab being left keeps the newest frame taken from it, and no
+        // frame is taken from it as it goes.
+        self.presenter.hold();
+        self.take_frame(window, false);
         let mut was_playing = false;
         if let Some(a) = self.tabs.active {
             was_playing = !self.shown.ended && self.shown.player.as_ref().is_some_and(|p| !p.is_paused());
@@ -780,6 +801,7 @@ impl MediaPlayer {
         self.pointer.drag = None;
         self.notice = None;
         self.update_title(window);
+        self.publish();
         cx.notify();
     }
 
@@ -812,6 +834,7 @@ impl MediaPlayer {
             None => {}
         }
         self.notice = None;
+        self.publish();
         cx.notify();
     }
 
@@ -824,6 +847,7 @@ impl MediaPlayer {
         self.tabs.current = None;
         self.shown.error = None;
         self.update_title(window);
+        self.publish();
     }
 
     /// Reopen the tabs of a saved session, each paused where it was left.
@@ -1024,6 +1048,8 @@ impl MediaPlayer {
         if let Some(p) = &self.shown.player {
             p.set_volume(self.volume, self.muted);
         }
+        // During a dissolve the presenter sets both files' levels from it.
+        self.publish();
         cx.notify();
     }
 

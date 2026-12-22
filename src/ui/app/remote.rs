@@ -322,6 +322,8 @@ impl MediaPlayer {
             Command::Intensity(level) => self.remote.intensity = level.clamp(0.0, 1.0),
             Command::Volume(level) => self.set_volume(level, cx),
         }
+        // The outputs follow at once, not at the window's next tick.
+        self.publish();
         cx.notify();
     }
 

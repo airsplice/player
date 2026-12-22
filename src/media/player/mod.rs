@@ -11,6 +11,11 @@
 //! decoded for and is dropped if stale. No thread ever has to acknowledge a
 //! seek, so a seek can never deadlock against a full queue while paused.
 //!
+//! Decoded frames are taken from the queue as their time comes. A player
+//! that is on air has them taken by the presenter's thread, through its
+//! `Source`; one that is not (a background tab, the entry preloaded) by
+//! whoever holds it. A take and a seek each run whole, never interleaved.
+//!
 //! This file holds the `Player` API and the state its threads share; each
 //! thread and helper has its own file: `demux`, `audio_pipeline`,
 //! `video_thread`, `stills` (pictures and GIFs), `seek` and `probe`.
@@ -121,6 +126,11 @@ pub struct Taken {
     pub made_by: Option<f64>,
     /// How long after the cut-off the next frame is due, if one is decoded.
     pub missed_by: Option<f64>,
+    /// The clock's time at the take, while it runs: a frame taken is due
+    /// its `pts` less this from now.
+    pub now: Option<f64>,
+    /// The time of the next frame decoded, if one is.
+    pub next: Option<f64>,
 }
 
 pub struct VideoFrame {
@@ -164,6 +174,18 @@ struct Shared {
     /// decoder is catching up from the keyframe before it, and frames it
     /// passes over are the seek's doing, not playback falling behind.
     settled: AtomicBool,
+    /// What taking frames remembers from take to take. Held for the whole
+    /// of a take and the whole of a seek, so that a take on one thread
+    /// (what is on air) never sees half of a seek made on another (the
+    /// window), and so never drops the frames decoded for it.
+    take: Mutex<TakeState>,
+}
+
+struct TakeState {
+    /// (generation, pts) of the last frame taken.
+    last_shown: Option<(u64, f64)>,
+    /// When the current pre-roll began (open or seek).
+    preroll_since: std::time::Instant,
 }
 
 impl Shared {
@@ -202,10 +224,6 @@ pub struct Player {
     clock: Arc<Clock>,
     audio: Option<AudioOutput>,
     paused: bool,
-    /// (generation, pts) of the last frame handed to the UI.
-    last_shown: std::cell::Cell<Option<(u64, f64)>>,
-    /// When the current pre-roll began (open or seek).
-    preroll_since: std::cell::Cell<std::time::Instant>,
     /// Set when playing a still image or an animated GIF.
     picture: Option<Outline>,
     /// How long a still shows before it counts as finished; `None` keeps
@@ -236,6 +254,7 @@ impl Shared {
             drawn_upscaling: AtomicBool::new(false),
             lost_frames: AtomicU64::new(0),
             settled: AtomicBool::new(false),
+            take: Mutex::new(TakeState { last_shown: None, preroll_since: std::time::Instant::now() }),
         }
     }
 }
@@ -408,8 +427,6 @@ impl Player {
             clock,
             audio: audio_out,
             paused: false,
-            last_shown: Default::default(),
-            preroll_since: std::cell::Cell::new(std::time::Instant::now()),
             picture: None,
             still_secs: None,
             read_ahead,
@@ -469,8 +486,10 @@ impl Player {
             Some(d) => secs.clamp(0.0, (d - 0.05).max(0.0)),
             None => secs.max(0.0),
         };
+        // Whatever takes frames waits until all of this is done.
+        let mut take = self.shared.take.lock().unwrap();
         let generation = self.shared.current() + 1;
-        self.preroll_since.set(std::time::Instant::now());
+        take.preroll_since = std::time::Instant::now();
         // Order matters: invalidate queued audio and frames under their
         // locks before publishing the new generation.
         self.clock.seek(secs, generation);
@@ -563,7 +582,7 @@ impl Player {
             return None;
         }
         let queued = self.shared.frames.lock().unwrap().iter().rev().find(|f| f.generation == generation).map(|f| f.pts);
-        let shown = self.last_shown.get().filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
+        let shown = self.shared.take.lock().unwrap().last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
         // Nothing decoded since the seek: the picture is held at the target.
         let target = *self.shared.seek_target.lock().unwrap();
         let newest = queued.into_iter().chain(shown).fold(target, f64::max);
@@ -599,83 +618,18 @@ impl Player {
     /// older ones, and how close a call that was, for a caller that takes
     /// frames in step with the display and keeps clear of close calls.
     pub fn take_frame_due(&self, early: f64) -> Taken {
-        let generation = self.shared.current();
-        let target = *self.shared.seek_target.lock().unwrap();
-        if !self.clock.is_primed() {
-            // Pre-roll: hold the clock until the frame for the start point
-            // is decoded (bounded, so a broken stream cannot hang playback).
-            let ready = self
-                .shared
-                .frames
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|f| f.generation == generation && f.pts >= target - PREROLL_TOLERANCE);
-            let gave_up = self.preroll_since.get().elapsed() > MAX_PREROLL
-                || self.shared.video_done.load(Ordering::Acquire) == generation;
-            if ready || gave_up {
-                self.clock.prime();
-            }
-        }
-        let now = self.clock.now();
-        // Frames passed over while the clock runs were never seen: the UI
-        // (or the decoder) fell behind. Pre-roll frames before a seek
-        // target are passed over by design and do not count.
-        let running = self.clock.running().is_some();
-        let mut lost = 0;
-        let mut frames = self.shared.frames.lock().unwrap();
-        let mut best: Option<VideoFrame> = None;
-        let last_shown = self.last_shown.get().filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
-        while let Some(front) = frames.front() {
-            if front.generation != generation {
-                frames.pop_front();
-            } else if last_shown.is_some_and(|l| front.pts <= l) {
-                // Older than what is on screen: a frame that arrived late
-                // must never make the picture step backwards.
-                lost += usize::from(running);
-                frames.pop_front();
-            } else if front.pts <= now + early {
-                lost += usize::from(running && best.as_ref().is_some_and(|b| b.pts >= target - SAME_TIME));
-                best = frames.pop_front();
-            } else {
-                break;
-            }
-        }
-        // Right after a seek the decoder works through frames from the
-        // previous keyframe. Show one from before the target only once it is
-        // provably the frame on screen at the target (its successor is past
-        // the target, or there is no successor); otherwise hold it.
-        let video_ended = self.shared.video_done.load(Ordering::Acquire) == generation;
-        if let Some(f) = best.take_if(|f| {
-            f.pts < target - SAME_TIME && !video_ended && !frames.front().is_some_and(|next| next.pts > target)
-        }) {
-            frames.push_front(f);
-        }
-        // Nothing shown since the open or seek yet: show the first frame at
-        // the target even if its time has not quite come. Video often starts
-        // a little after time zero (B-frames without an edit list), and a
-        // paused clock would otherwise never reach it.
-        if best.is_none()
-            && last_shown.is_none()
-            && frames.front().is_some_and(|f| f.generation == generation && f.pts >= target - SAME_TIME)
-        {
-            best = frames.pop_front();
-        }
-        // Only frames chosen by the running clock say anything about how
-        // the clock and the display line up.
-        let cutoff = now + early;
-        let made_by = best.as_ref().filter(|_| running).map(|f| cutoff - f.pts);
-        let missed_by = frames.front().filter(|f| running && f.generation == generation).map(|f| f.pts - cutoff);
-        drop(frames);
-        self.shared.lose(lost);
-        self.shared.frames_cv.notify_all();
-        if let Some(f) = &best {
-            self.last_shown.set(Some((generation, f.pts)));
-            if f.pts >= target - SAME_TIME {
-                self.shared.settled.store(true, Ordering::Relaxed);
-            }
-        }
-        Taken { frame: best, made_by, missed_by }
+        take_due(&self.shared, &self.clock, early, early)
+    }
+
+    /// The player's pictures and sound level, for another thread to take
+    /// and set while this one keeps the player.
+    pub fn source(&self) -> Source {
+        Source { shared: self.shared.clone(), clock: self.clock.clone(), audio: self.audio.as_ref().map(|out| out.state.clone()) }
+    }
+
+    /// Tells this player from every other open (see `Source::id`).
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
     }
 
     pub fn error(&self) -> Option<String> {
@@ -702,8 +656,139 @@ impl Player {
         let audio_drained = self.audio.as_ref().is_none_or(|o| o.state.lock().unwrap().buf.is_empty());
         let video_drained = self.info.video.is_none()
             || (self.shared.video_done.load(Ordering::Acquire) == generation
-                && self.shared.frames.lock().unwrap().is_empty());
+                && self.shared.frames.lock().unwrap().is_empty()
+                && self.last_frame_due());
         audio_drained && video_drained
+    }
+}
+
+/// A player's pictures and its sound level, for the thread that puts it on
+/// air (see `crate::ui::presenter`) while the window keeps the player
+/// itself. Frames have one taker at a time: whoever holds the player takes
+/// them while it is off air, and the holder of this while it is on.
+#[derive(Clone)]
+pub struct Source {
+    shared: Arc<Shared>,
+    clock: Arc<Clock>,
+    audio: Option<Arc<Mutex<super::audio::AudioState>>>,
+}
+
+impl Source {
+    /// Tells its player from every other open, while either lives.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
+    }
+
+    /// As `Player::take_frame_due`, and while the clock runs a frame not
+    /// yet due but due within `ahead` seconds is taken too, by itself and
+    /// in its turn: its time says when it is to be shown.
+    pub fn take(&self, early: f64, ahead: f64) -> Taken {
+        take_due(&self.shared, &self.clock, early, ahead.max(early))
+    }
+
+    /// The clock's time, while it runs.
+    pub fn running(&self) -> Option<f64> {
+        self.clock.running()
+    }
+
+    pub fn set_volume(&self, volume: f32, muted: bool) {
+        if let Some(state) = &self.audio {
+            let mut st = state.lock().unwrap();
+            st.volume = volume;
+            st.muted = muted;
+        }
+    }
+}
+
+/// The newest decoded frame due within `early` seconds, dropping any older
+/// ones; failing one, while the clock runs, the next frame if it is due
+/// within `ahead`.
+fn take_due(shared: &Shared, clock: &Clock, early: f64, ahead: f64) -> Taken {
+    let mut take = shared.take.lock().unwrap();
+    let generation = shared.current();
+    let target = *shared.seek_target.lock().unwrap();
+    if !clock.is_primed() {
+        // Pre-roll: hold the clock until the frame for the start point
+        // is decoded (bounded, so a broken stream cannot hang playback).
+        let ready = shared.frames.lock().unwrap().iter().any(|f| f.generation == generation && f.pts >= target - PREROLL_TOLERANCE);
+        let gave_up = take.preroll_since.elapsed() > MAX_PREROLL || shared.video_done.load(Ordering::Acquire) == generation;
+        if ready || gave_up {
+            clock.prime();
+        }
+    }
+    let now = clock.now();
+    // Frames passed over while the clock runs were never seen: the UI
+    // (or the decoder) fell behind. Pre-roll frames before a seek
+    // target are passed over by design and do not count.
+    let running = clock.running().is_some();
+    let mut lost = 0;
+    let mut frames = shared.frames.lock().unwrap();
+    let mut best: Option<VideoFrame> = None;
+    let last_shown = take.last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
+    while let Some(front) = frames.front() {
+        if front.generation != generation {
+            frames.pop_front();
+        } else if last_shown.is_some_and(|l| front.pts <= l) {
+            // Older than what is on screen: a frame that arrived late
+            // must never make the picture step backwards.
+            lost += usize::from(running);
+            frames.pop_front();
+        } else if front.pts <= now + early {
+            lost += usize::from(running && best.as_ref().is_some_and(|b| b.pts >= target - SAME_TIME));
+            best = frames.pop_front();
+        } else if running && best.is_none() && front.pts <= now + ahead {
+            // Not due yet, but near: taken by itself, in its turn.
+            best = frames.pop_front();
+            break;
+        } else {
+            break;
+        }
+    }
+    // Right after a seek the decoder works through frames from the
+    // previous keyframe. Show one from before the target only once it is
+    // provably the frame on screen at the target (its successor is past
+    // the target, or there is no successor); otherwise hold it.
+    let video_ended = shared.video_done.load(Ordering::Acquire) == generation;
+    if let Some(f) = best.take_if(|f| {
+        f.pts < target - SAME_TIME && !video_ended && !frames.front().is_some_and(|next| next.pts > target)
+    }) {
+        frames.push_front(f);
+    }
+    // Nothing shown since the open or seek yet: show the first frame at
+    // the target even if its time has not quite come. Video often starts
+    // a little after time zero (B-frames without an edit list), and a
+    // paused clock would otherwise never reach it.
+    if best.is_none()
+        && last_shown.is_none()
+        && frames.front().is_some_and(|f| f.generation == generation && f.pts >= target - SAME_TIME)
+    {
+        best = frames.pop_front();
+    }
+    // Only frames chosen by the running clock say anything about how
+    // the clock and the display line up.
+    let cutoff = now + early;
+    let made_by = best.as_ref().filter(|_| running).map(|f| cutoff - f.pts);
+    let missed_by = frames.front().filter(|f| running && f.generation == generation).map(|f| f.pts - cutoff);
+    let next = frames.front().filter(|f| f.generation == generation).map(|f| f.pts);
+    drop(frames);
+    shared.lose(lost);
+    shared.frames_cv.notify_all();
+    if let Some(f) = &best {
+        take.last_shown = Some((generation, f.pts));
+        if f.pts >= target - SAME_TIME {
+            shared.settled.store(true, Ordering::Relaxed);
+        }
+    }
+    Taken { frame: best, made_by, missed_by, now: running.then_some(now), next }
+}
+
+impl Player {
+    /// Whether the time of the last frame taken has come: one taken ahead
+    /// of its time (`Source::take`) has not been shown until then.
+    fn last_frame_due(&self) -> bool {
+        let generation = self.shared.current();
+        let last = self.shared.take.lock().unwrap().last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
+        last.is_none_or(|pts| pts <= self.clock.now() + EARLY)
     }
 }
 

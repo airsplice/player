@@ -1,7 +1,8 @@
 //! Outputs to other apps and over the network: Syphon (macOS), Spout
 //! (Windows) and OMT.
 //!
-//! The UI hands the mixer what is on screen as layers ([`Scene`]); the
+//! The presenter's thread hands the mixer what is on air as layers
+//! ([`Scene`]), each stamped with the time it is due; the
 //! mixer thread composes them onto a canvas of the size the settings say
 //! ([`compose`], or [`video`] when all of them are video), takes the
 //! sound being played from the bus ([`crate::media::bus`]), and passes
@@ -14,6 +15,9 @@
 //! added its part, and pictures are held back by the same amount, so the
 //! two leave in step.
 //!
+//! Stopping an output does not wait for it to close: that is done on a
+//! setup thread (see `Setup`).
+//!
 //! This layer depends on `media` for the bus only, and never on `ui`.
 
 pub mod compose;
@@ -25,7 +29,8 @@ pub mod syphon;
 #[cfg(windows)]
 mod spout;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -79,8 +84,9 @@ pub struct Layer {
     pub may_have_alpha: bool,
 }
 
-/// What is on screen: its layers (bottom first), the remote's intensity
-/// (0 is black), the video's frame rate, and when it was shown.
+/// What is on air: its layers (bottom first), the remote's intensity
+/// (0 is black), the video's frame rate, and when it is due to be seen
+/// (a video frame's own time, which may be a little ahead of now).
 #[derive(Clone)]
 pub struct Scene {
     pub layers: Vec<Layer>,
@@ -227,17 +233,88 @@ struct State {
     canvas: (u32, u32),
     feeds: Vec<Feed>,
     stop: bool,
+    /// Counts each output's starts and stops, so one opened in its turn
+    /// (see `Setup`) is not started after it was stopped again.
+    asked: HashMap<Kind, u64>,
+}
+
+/// What opens an output's sink, on whichever thread starts it.
+pub type Open = Box<dyn FnOnce() -> anyhow::Result<Box<dyn Sink>> + Send>;
+
+enum Job {
+    /// Outputs that were stopped, to be closed.
+    Close(Vec<Feed>),
+    /// An output to open and start, if it is still asked for: the count of
+    /// `State::asked` when it was.
+    Open(Kind, u64, Open),
+}
+
+/// Closing an output can take a while (OMT says goodbye on the network
+/// and waits to be heard, over a second), so it is done on a thread of
+/// its own, and whoever stopped it (the window) does not wait. An output
+/// started while one is still closing waits its turn there too, so the
+/// old one has let go of its name and port before the new one takes
+/// them.
+#[derive(Default)]
+struct Setup {
+    jobs: VecDeque<Job>,
+    /// Jobs waiting or being done.
+    busy: usize,
+    /// How each output opened since last asked went: why it did not, or
+    /// `None` if it did.
+    opened: Vec<(Kind, Option<String>)>,
+    quit: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// Outputs started so far: a change means a new one is waiting for
+    /// the picture.
+    starts: AtomicU64,
+    setup: Mutex<Setup>,
+    setup_wake: Condvar,
+    threads: Mutex<Threads>,
+}
+
+#[derive(Default)]
+struct Threads {
+    mixer: Option<JoinHandle<()>>,
+    setup: Option<JoinHandle<()>>,
 }
 
 /// The mixer and the outputs it feeds.
 pub struct Mixer {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+}
+
+/// Where scenes are handed to the mixer, for whichever thread decides
+/// what is on air.
+#[derive(Clone)]
+pub struct Shower(Arc<Shared>);
+
+impl Shower {
+    /// Hand the mixer what is on air. Call it when that changes.
+    pub fn show(&self, scene: Scene) {
+        let mut st = self.0.state.lock().unwrap();
+        if st.feeds.is_empty() {
+            return;
+        }
+        st.scene = Some(scene);
+        drop(st);
+        self.0.wake.notify_all();
+    }
+
+    /// Whether any output is running.
+    pub fn any(&self) -> bool {
+        !self.0.state.lock().unwrap().feeds.is_empty()
+    }
+
+    /// Outputs started so far. One that starts has seen nothing yet, so
+    /// when this changes the scene is handed over again.
+    pub fn starts(&self) -> u64 {
+        self.0.starts.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for Mixer {
@@ -246,10 +323,80 @@ impl Default for Mixer {
     }
 }
 
+impl Shared {
+    /// Take the `kind` output out, so nothing more goes to it. What is
+    /// returned still has to be closed.
+    fn take(&self, kind: Kind) -> Vec<Feed> {
+        let mut st = self.state.lock().unwrap();
+        let (gone, kept) = std::mem::take(&mut st.feeds).into_iter().partition(|f| f.kind == kind);
+        st.feeds = kept;
+        if !st.feeds.iter().any(|f| f.sound) {
+            bus::bus().set_on(false);
+        }
+        gone
+    }
+
+    /// Start `sink` as the `kind` output if `asked` is still the latest
+    /// asked of it (`None`: whatever was). Any it replaces is returned, to
+    /// be closed.
+    fn add(self: &Arc<Self>, kind: Kind, sink: Box<dyn Sink>, asked: Option<u64>) -> Vec<Feed> {
+        if asked.is_some_and(|n| self.state.lock().unwrap().asked.get(&kind) != Some(&n)) {
+            // Stopped, or started again, while this one waited its turn.
+            drop(sink);
+            return Vec::new();
+        }
+        let gone = self.take(kind);
+        let feed = Feed::start(kind, sink);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.feeds.push(feed);
+            bus::bus().set_on(st.feeds.iter().any(|f| f.sound));
+        }
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        let mut threads = self.threads.lock().unwrap();
+        if threads.mixer.is_none() {
+            let shared = self.clone();
+            threads.mixer = Some(std::thread::Builder::new().name("output-mixer".into()).spawn(move || mix(&shared)).expect("starting the output mixer"));
+        }
+        drop(threads);
+        self.wake.notify_all();
+        gone
+    }
+
+    /// Give the setup thread a job, starting the thread if need be.
+    fn later(self: &Arc<Self>, job: Job) {
+        let mut setup = self.setup.lock().unwrap();
+        setup.jobs.push_back(job);
+        setup.busy += 1;
+        drop(setup);
+        let mut threads = self.threads.lock().unwrap();
+        if threads.setup.is_none() {
+            let shared = self.clone();
+            threads.setup = Some(std::thread::Builder::new().name("output-setup".into()).spawn(move || set_up(&shared)).expect("starting the output setup thread"));
+        }
+        drop(threads);
+        self.setup_wake.notify_all();
+    }
+
+    /// Count one more start or stop asked of `kind`.
+    fn ask(&self, kind: Kind) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        let n = st.asked.entry(kind).or_insert(0);
+        *n += 1;
+        *n
+    }
+}
+
 impl Mixer {
     pub fn new() -> Self {
-        let shared = Arc::new(Shared { state: Mutex::new(State { scene: None, canvas: SIZES[1], feeds: Vec::new(), stop: false }), wake: Condvar::new() });
-        Mixer { shared, thread: None }
+        let state = State { scene: None, canvas: SIZES[1], feeds: Vec::new(), stop: false, asked: HashMap::new() };
+        let shared = Shared { state: Mutex::new(state), wake: Condvar::new(), starts: AtomicU64::new(0), setup: Mutex::default(), setup_wake: Condvar::new(), threads: Mutex::default() };
+        Mixer { shared: Arc::new(shared) }
+    }
+
+    /// Where another thread hands over scenes.
+    pub fn shower(&self) -> Shower {
+        Shower(self.shared.clone())
     }
 
     /// Whether any output is running.
@@ -264,30 +411,42 @@ impl Mixer {
 
     /// Start `sink` as the `kind` output, replacing any running.
     pub fn start(&mut self, kind: Kind, sink: Box<dyn Sink>) {
-        self.stop(kind);
-        let feed = Feed::start(kind, sink);
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.feeds.push(feed);
-            bus::bus().set_on(st.feeds.iter().any(|f| f.sound));
-        }
-        self.ensure_thread();
-        self.shared.wake.notify_all();
+        self.shared.ask(kind);
+        let gone = self.shared.add(kind, sink, None);
+        self.close(gone);
     }
 
-    /// Stop the `kind` output.
+    /// Open and start the `kind` output: now, unless an output is still
+    /// closing, when it waits its turn behind that. How it went is in
+    /// `opened` once it has been done.
+    pub fn open(&mut self, kind: Kind, open: Open) {
+        let asked = self.shared.ask(kind);
+        if self.shared.setup.lock().unwrap().busy > 0 {
+            self.shared.later(Job::Open(kind, asked, open));
+            return;
+        }
+        let gone = open_now(&self.shared, kind, asked, open);
+        self.close(gone);
+    }
+
+    /// How each output opened since this was last asked went: why it
+    /// could not start, or `None` if it did.
+    pub fn opened(&self) -> Vec<(Kind, Option<String>)> {
+        std::mem::take(&mut self.shared.setup.lock().unwrap().opened)
+    }
+
+    /// Stop the `kind` output: nothing more goes to it from now, and it
+    /// is closed on the setup thread, which this does not wait for.
     pub fn stop(&mut self, kind: Kind) {
-        let gone: Vec<Feed> = {
-            let mut st = self.shared.state.lock().unwrap();
-            let (gone, kept) = std::mem::take(&mut st.feeds).into_iter().partition(|f| f.kind == kind);
-            st.feeds = kept;
-            if !st.feeds.iter().any(|f| f.sound) {
-                bus::bus().set_on(false);
-            }
-            gone
-        };
-        // Joined outside the lock.
-        drop(gone);
+        self.shared.ask(kind);
+        let gone = self.shared.take(kind);
+        self.close(gone);
+    }
+
+    fn close(&self, gone: Vec<Feed>) {
+        if !gone.is_empty() {
+            self.shared.later(Job::Close(gone));
+        }
     }
 
     /// The canvas size outputs are composed at.
@@ -308,21 +467,53 @@ impl Mixer {
 
     /// Hand the mixer what is on screen now. Call it when that changes.
     pub fn show(&self, scene: Scene) {
-        let mut st = self.shared.state.lock().unwrap();
-        if st.feeds.is_empty() {
-            return;
-        }
-        st.scene = Some(scene);
-        drop(st);
-        self.shared.wake.notify_all();
+        self.shower().show(scene);
     }
 
-    fn ensure_thread(&mut self) {
-        if self.thread.is_some() {
-            return;
+    /// Wait until every output stopped has closed, and every one waiting
+    /// to start has.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        let setup = self.shared.setup.lock().unwrap();
+        drop(self.shared.setup_wake.wait_while(setup, |s| s.busy > 0).unwrap());
+    }
+}
+
+/// Open the `kind` output and start it, noting how it went. Any output it
+/// replaces is returned, to be closed.
+fn open_now(shared: &Arc<Shared>, kind: Kind, asked: u64, open: Open) -> Vec<Feed> {
+    // Stopped, or asked for again, while it waited its turn: not opened.
+    if shared.state.lock().unwrap().asked.get(&kind) != Some(&asked) {
+        return Vec::new();
+    }
+    let (gone, problem) = match open() {
+        Ok(sink) => (shared.add(kind, sink, Some(asked)), None),
+        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    };
+    shared.setup.lock().unwrap().opened.push((kind, problem));
+    gone
+}
+
+/// The setup thread: closes outputs that were stopped, and opens those
+/// that had to wait for that, in the order asked.
+fn set_up(shared: &Arc<Shared>) {
+    loop {
+        let (job, quitting) = {
+            let setup = shared.setup.lock().unwrap();
+            let mut setup = shared.setup_wake.wait_while(setup, |s| s.jobs.is_empty() && !s.quit).unwrap();
+            match setup.jobs.pop_front() {
+                Some(job) => (job, setup.quit),
+                None => return,
+            }
+        };
+        match job {
+            // Joins the output's thread, which closes its sink.
+            Job::Close(feeds) => drop(feeds),
+            Job::Open(kind, asked, open) if !quitting => drop(open_now(shared, kind, asked, open)),
+            Job::Open(..) => {}
         }
-        let shared = self.shared.clone();
-        self.thread = Some(std::thread::Builder::new().name("output-mixer".into()).spawn(move || mix(&shared)).expect("starting the output mixer"));
+        shared.setup.lock().unwrap().busy -= 1;
+        shared.setup_wake.notify_all();
     }
 }
 
@@ -334,10 +525,17 @@ impl Drop for Mixer {
             std::mem::take(&mut st.feeds)
         };
         self.shared.wake.notify_all();
-        if let Some(t) = self.thread.take() {
+        self.shared.setup.lock().unwrap().quit = true;
+        self.shared.setup_wake.notify_all();
+        let threads = std::mem::take(&mut *self.shared.threads.lock().unwrap());
+        if let Some(t) = threads.mixer {
             let _ = t.join();
         }
+        // Quitting waits for every output to close, so each says goodbye.
         drop(feeds);
+        if let Some(t) = threads.setup {
+            let _ = t.join();
+        }
         bus::bus().set_on(false);
     }
 }
@@ -425,6 +623,53 @@ mod tests {
         assert_eq!(outputs.running(), vec![Kind::Omt]);
         outputs.stop(Kind::Omt);
         assert!(!outputs.any());
+    }
+
+    /// An output whose sink takes a while to close, as OMT's does.
+    struct Slow(Arc<Mutex<Vec<&'static str>>>, &'static str);
+
+    impl Sink for Slow {
+        fn picture(&mut self, _: &Picture) {}
+    }
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(300));
+            self.0.lock().unwrap().push(self.1);
+        }
+    }
+
+    #[test]
+    fn stopping_an_output_does_not_wait_for_it_to_close() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Mixer::new();
+        outputs.start(Kind::Omt, Box::new(Slow(log.clone(), "first closed")));
+        let asked = Instant::now();
+        outputs.stop(Kind::Omt);
+        assert!(!outputs.any(), "nothing goes to it from the moment it is stopped");
+        // Started again at once (a new name): it waits for the old one to
+        // close, and whoever asked does not.
+        let opened = log.clone();
+        outputs.open(Kind::Omt, Box::new(move || {
+            opened.lock().unwrap().push("second opened");
+            Ok(Box::new(Slow(opened.clone(), "second closed")) as Box<dyn Sink>)
+        }));
+        assert!(asked.elapsed() < Duration::from_millis(200), "stopping and starting took {:?}", asked.elapsed());
+        assert!(!outputs.any() && outputs.opened().is_empty(), "still closing the first");
+        outputs.settle();
+        assert_eq!(*log.lock().unwrap(), ["first closed", "second opened"], "the old one let go before the new one started");
+        assert_eq!((outputs.running(), outputs.opened()), (vec![Kind::Omt], vec![(Kind::Omt, None)]));
+
+        // One stopped again while it waits its turn is never started.
+        outputs.stop(Kind::Omt);
+        outputs.open(Kind::Omt, Box::new(|| panic!("opened after it was switched off")));
+        outputs.stop(Kind::Omt);
+        outputs.settle();
+        assert!(!outputs.any());
+        // With nothing closing, an output opens there and then, and says
+        // why if it cannot.
+        outputs.open(Kind::Omt, Box::new(|| anyhow::bail!("Port in use")));
+        assert_eq!(outputs.opened(), vec![(Kind::Omt, Some("Port in use".into()))]);
     }
 
     /// Records pictures, and wants them only while `wanted` is set.
