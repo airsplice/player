@@ -7,8 +7,11 @@ fn removing_tracks_keeps_the_current_track_pointer_right(cx: &mut gpui::TestAppC
     cx.update(bind_keys);
     let files = vec![fixture("video_only.mp4"), fixture("video_only.mp4"), fixture("video_only.mp4")];
     let (view, cx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    // Removed while the entry asked for is still being opened: it keeps
+    // its place all the same.
     view.update_in(cx, |v, window, cx| v.play_index(2, window, cx));
     view.update_in(cx, |v, window, cx| v.remove_track(0, window, cx));
+    cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| (v.tabs.current, v.playlist.entries.len())), (Some(1), 2));
     view.update_in(cx, |v, window, cx| v.remove_track(1, window, cx));
     assert_eq!(view.read_with(cx, |v, _| (v.tabs.current, v.shown.player.is_some())), (None, false), "removing the playing track stops it");
@@ -150,10 +153,13 @@ fn a_playlist_file_sets_each_entrys_dissolve(cx: &mut gpui::TestAppContext) {
         v.set_dissolve(true, window, cx);
         assert_eq!((0..3).map(|ix| v.dissolve_into(ix)).collect::<Vec<_>>(), [Some(1.0), Some(0.5), None]);
         v.play_index(0, window, cx);
-        assert!(v.transitions.outgoing.is_some(), "picking slide 0 dissolves");
-        v.play_index(2, window, cx);
-        assert!(v.transitions.outgoing.is_none(), "picking slide 2 cuts");
     });
+    // Each is opened in the background and comes in once it has.
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |v, _| v.transitions.outgoing.is_some()), "picking slide 0 dissolves");
+    view.update_in(vcx, |v, window, cx| v.play_index(2, window, cx));
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |v, _| v.transitions.outgoing.is_none() && v.tabs.current == Some(2)), "picking slide 2 cuts");
 
     // Saving over the file keeps what the other tool wrote; the entry
     // that was not found is left out. The player's section gets its

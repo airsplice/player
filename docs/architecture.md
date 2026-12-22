@@ -43,7 +43,9 @@ and the OS or a bundled C library where it does not.
 
 | Thread | Started by | Does |
 |---|---|---|
-| UI (main) | GPUI | Runs every view and model. A ticker task on it wakes every few milliseconds (5 ms while video plays, 33 ms for sound only, 16 ms paused, 100 ms with nothing open, 8 ms during a dissolve) and calls `MediaPlayer::tick`. While video plays in a window the display is refreshing, frames are taken at each refresh instead (`MediaPlayer::refreshed`). |
+| UI (main) | GPUI | Runs every view and model. A ticker task on it wakes every few milliseconds (5 ms while video plays, 33 ms for sound only, 16 ms paused, 100 ms with nothing open, 8 ms during a dissolve) and calls `MediaPlayer::tick`, which hands the presenter what is on air and takes in what it has done. While video plays in a window the display is refreshing, the window picks its frame at each refresh (`MediaPlayer::refreshed`). Nothing sent to the outputs waits for this thread. |
+| presenter | `ui::presenter::Presenter` | While a file is on screen: takes each of its decoded frames as the file's clock says its time is coming (up to 24 ms ahead), starts the clock once the first frame is decoded, hands the mixer the scene stamped with the moment it is due, and steps a dissolve (the picture's opacity, and the equal-power crossfade of the two files' sound). Sleeps until the next frame's time is near: at most 4 ms while video plays, 5 ms paused, 8 ms during a dissolve. |
+| background executor | GPUI | Opens the entry a play command asked for, and the entry preloaded (`ui::app::opening`); probes new playlist entries; writes playlist files. |
 | demux | `Player::open_sized` | Reads packets from the file, decodes audio and queues it for the device, and forwards video packets to the video thread. Seeks happen here. |
 | audio callback | cpal (CoreAudio, WASAPI, PulseAudio or ALSA) | Drains the audio queue into the device and advances the playback clock from the samples actually played. |
 | video | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA (on Linux 4:2:0 video stays as it is, for the GPU to convert), upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
@@ -51,7 +53,8 @@ and the OS or a bundled C library where it does not.
 | remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and sends `Event`s down an async channel. |
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
 | upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
-| output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds pictures back to go with the sound, takes the sound from the bus, and passes both on. |
+| output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds each picture until 80 ms after it is due to go with the sound, takes the sound from the bus, and passes both on. |
+| output setup | `output::Mixer` | Closes outputs that were stopped (OMT says goodbye on the network and waits over a second to be heard), and opens one started while another was still closing, in the order asked. Whoever stopped or renamed an output does not wait. |
 | one per output | `output::Mixer::start` | Each output (Syphon, Spout, OMT) works on its own thread behind a short queue, dropping its own pictures when behind. |
 | syphon | `output::syphon` | The server's message port. Announce requests arrive on the main thread's run loop (GPUI's). One more thread per client sends it messages. |
 | omt | `output::omt` | Accepts receivers; each connection has a reader (commands) and a writer (frames, from a short queue). |
@@ -59,7 +62,29 @@ and the OS or a bundled C library where it does not.
 Seeking is driven by a generation counter: the UI bumps it and resets the
 clock at once; every sample and frame carries the generation it was
 decoded for and is dropped if stale. No thread has to acknowledge a seek,
-so a seek cannot deadlock against a full queue while paused.
+so a seek cannot deadlock against a full queue while paused. A seek (on
+the UI thread) and a take of a frame (on the presenter's) each run whole,
+under one lock, so a take never sees half a seek.
+
+### What waits for the window, and what does not
+
+The window's thread can stall: a slow draw, a dialog, a tab being opened.
+What is sent to the outputs is kept in time without it:
+
+- Sound for the outputs comes from the audio callback by way of the bus.
+- The picture comes from the presenter's thread. The window publishes what
+  is on air (`MediaPlayer::publish`: the file on screen, the one it is
+  dissolving from, intensity, volume) whenever that changes and at every
+  tick; from then on the presenter needs nothing from it.
+- A dissolve, once begun, runs to its end on the presenter's thread: the
+  opacity the outputs get and both files' sound levels.
+
+These still wait for the window's thread, so a stall delays them by its
+length: carrying out a key or a remote's command; noticing that an entry
+has ended and acting on it (moving on, a remote's Loop or Black, starting
+the dissolve one length before the end); closing the outgoing file after
+a dissolve (it is silent and off the outputs by then); and anything the
+window itself draws.
 
 ## How things reach the screen and speakers
 
@@ -70,35 +95,61 @@ crossfade are applied on the way out. The info panel's level meters read
 the peaks the callback records.
 
 **Pictures.** The video thread (or the picture thread) puts decoded
-frames in a queue ordered by presentation time. While video plays, a
-callback GPUI runs at each display refresh (`MediaPlayer::refreshed`)
-calls `Player::take_frame_due`, which returns the newest frame whose time
-has come by the clock and drops older ones; `ui::app::pacing` moves the
-cut-off so a frame due right at a refresh is not sometimes early and
-sometimes late. Paused, or in a window the display is not refreshing,
-`MediaPlayer::tick` takes the frame instead. The frame becomes a
-`ui::frame::Frame` (a GPUI `RenderImage`, or on Linux 4:2:0 planes the GPU
-converts as it draws), is stored in the on-screen `Loaded`, and the view
-is notified; the draw in the same refresh puts it on the stage. Output windows
-on other displays read the same images through `MediaPlayer::layers`, so
-every screen shows the same frame. During a dissolve there are two layers,
-the outgoing picture under the incoming one.
+frames in a queue ordered by presentation time. For the file on screen the
+presenter's thread takes them (`media::Source::take`): the newest whose
+time has come by the file's clock, older ones dropped, or else the next
+one once it is due within 24 ms. Each becomes a `ui::frame::Frame` (a GPUI
+`RenderImage`, or on Linux 4:2:0 planes the GPU converts as it draws) and
+is kept with the few before it. The window shows what was taken there:
+while video plays, a callback GPUI runs at each display refresh
+(`MediaPlayer::refreshed`) asks the presenter for the newest of those
+frames due by the window's cut-off (`Presenter::pull`), and
+`ui::app::pacing` moves that cut-off so a frame due right at a refresh is
+not sometimes early and sometimes late. Paused, or in a window the display
+is not refreshing, `MediaPlayer::tick` asks instead. The frame is stored
+in the on-screen `Loaded`, and the view is notified; the draw in the same
+refresh puts it on the stage. Output windows on other displays read the
+same images through `MediaPlayer::layers`, so every screen shows the same
+frame. During a dissolve there are two layers, the outgoing picture under
+the incoming one. A window that stops asking holds nothing up: the frames
+are taken all the same.
+
+Files that are not on screen (background tabs, the entry preloaded) are
+paused; the tick picks up the frame each is cued on.
 
 Video is decoded no larger than the biggest window showing it: the tick
 passes that size to the player, so decoders that convert on the CPU skip
 pixels nobody would see, and upscaling stops there.
 
-**Sharing.** Each tick, `MediaPlayer::share_picture` hands the mixer the
-layers on screen (and the intensity) when they have changed. The mixer
+**Opening.** An entry asked for (a key, a click, a remote's Play) is
+opened on GPUI's background executor from an `OpenSpec`
+(`ui::app::opening`): reading the container, setting up decoders, opening
+the sound device and reading an MP4's index all happen there, and the file
+comes back paused. What is on screen plays on until then, and is replaced
+(cut or dissolve) when the new file arrives. Each open has a number; if
+another entry is asked for meanwhile, the earlier file is dropped when it
+arrives, so two Plays in quick succession end on the later one. A pause or
+play that arrives while a file is on its way applies to that file. The
+upcoming entry is preloaded the same way 1.5 s into each entry, kept
+paused on its first frame, and taken over without opening again when the
+playlist moves on to it. Tabs (opening one in the background, restoring a
+session's, reopening after the sound device changes) are still opened on
+the UI thread: the window waits for those, the outputs do not.
+
+**Sharing.** The presenter hands the mixer the layers on air (and the
+intensity) when they change (`output::Shower::show`), each scene stamped
+with the time its newest frame is due rather than the time it was handed
+over. The mixer
 composes them on its thread, at the canvas size (a single picture that
-already fits is passed on uncopied), and holds the result back by
-`output::DELAY`. HD video that was decoded to planes (on Linux) stays in
+already fits is passed on uncopied), and holds the result until
+`output::DELAY` (80 ms) after it is due. HD video that was decoded to planes (on Linux) stays in
 them: `output::video` fits, dissolves and dims it as YUV, and OMT encodes
 the planes as they are, so nothing is converted to BGRA and back. Stills,
 smaller video and outputs that take BGRA go through `output::compose`. Every audio device stream adds what it plays to the sound
-bus while an output wants sound; the mixer takes the mix the same delay
+bus while an output wants sound, at the time it is heard; the mixer takes the mix the same delay
 behind real time, once every stream has added its part, so picture and
-sound leave together, timestamped on the same clock.
+sound leave together, timestamped on the same clock: a frame's time on
+that clock is when the sound that goes with it is heard.
 
 **Remote commands.** A listener thread parses a packet into an `Event` and
 sends it down an `async_channel`. A task on the UI thread receives it and
@@ -125,7 +176,8 @@ action touches several at once or needs the window.
 | `Tabs` | `app/tabs.rs` | Open tabs, each a file cued in the background, which is active, and the active tab's playlist entry. |
 | `Loaded` | `app/loaded.rs` | One file's playback state: its `Player`, current frame, cover art, error, whether it ended. The file on screen is `MediaPlayer::shown`; parked tabs and the preloaded next entry hold one each. |
 | `Outputs`, `AudioOutputs` | `app/outputs.rs` | Output windows and the displays chosen for them; the audio device chosen and those connected. |
-| `Transitions` | `app/dissolve.rs` | The dissolve setting and the dissolve under way. |
+| `Transitions` | `app/dissolve.rs` | The dissolve setting and the dissolve under way (stepped by the presenter). |
+| `Opening`, `OpenSpec` | `app/opening.rs` | The entry being opened in the background to play, and all that opening a file takes, so it can be done on any thread. |
 | `Picker` | `app/picker.rs` | The command palette and file finder: query, matches, selection. |
 | `Pointer` | `app/pointer.rs` | What the mouse is dragging and where the sliders are. |
 | `FrameStats` | `app/frame_stats.rs` | Frames shown and renders made, for the debug log and the status bar's performance warning. |
@@ -171,13 +223,15 @@ shared helpers in `tests/mod.rs`.
 | `src/ui/widgets.rs`, `src/ui/format.rs` | small widgets; formatting helpers |
 | `src/ui/` (other files) | theme, icons, session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
 | `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
-| `src/output/mod.rs` | the mixer, the `Sink` trait, and starting each output |
+| `src/output/mod.rs` | the mixer, the `Sink` trait, starting each output, and closing them on the setup thread |
 | `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
 | `src/output/video.rs` | the same for layers that are all video, kept as YUV planes |
 | `src/output/syphon.rs`, `omt.rs` | the Syphon and OMT outputs, on the shared crates |
 | `src/media/bus.rs` | the sound bus the device streams add to |
 | `crates/omt/`, `crates/syphon/`, `crates/spout/` | the protocols, sending and receiving |
-| `src/ui/app/sharing.rs` | the sharing settings and handing the mixer what is on screen |
+| `src/ui/app/sharing.rs` | the sharing settings and handing the presenter what is on air |
+| `src/ui/presenter.rs` | what is on air, on its own thread: taking frames in time, scenes for the mixer, the dissolve |
+| `src/ui/app/opening.rs` | opening files off the UI thread |
 | `src/ui/app/pacing.rs` | which frame each display refresh takes |
 | `src/ui/frame.rs` | a picture as the windows draw it: a BGRA image, or 4:2:0 video for the GPU |
 | `src/media/player/mod.rs` | the `Player` API and the state its threads share |

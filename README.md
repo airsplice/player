@@ -41,7 +41,9 @@ has not been tested.
   OMT. All three are written in Rust against their protocols.
 
 Seeks land on the exact time asked for. The next entry is cued in the
-background, so moving on is instant. Moving between entries can dissolve
+background, so moving on is instant. Files are opened off the window's
+thread, and what goes to the outputs is timed by a thread of its own, so a
+busy window does not hold up the picture on the network. Moving between entries can dissolve
 instead of cutting (off by default): both keep playing while the new one
 fades in and the sound crossfades, and autoplay starts it one dissolve
 before the current entry ends. If playback drops frames, freezes, or

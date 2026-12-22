@@ -13,6 +13,7 @@ fn a_folder_in_the_playlist_follows_files_added_and_deleted(cx: &mut gpui::TestA
         |window, cx| MediaPlayer::new(vec![dir], None, window, cx)
     });
     view.update_in(cx, |v, window, cx| v.play_index(1, window, cx));
+    cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| (names(v), v.tabs.current)), (vec!["b.mp4".into(), "d.mp4".into()], Some(1)));
 
     // A new file joins in name order; the playing entry keeps its file.

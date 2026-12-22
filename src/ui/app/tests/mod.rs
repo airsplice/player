@@ -9,6 +9,7 @@ use crate::ui::tree::{self, Row};
 use gpui::{MouseButton, px};
 
 mod displays;
+mod opening;
 mod performance;
 mod playback;
 mod playlist_pane;
@@ -25,11 +26,15 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Run the view's tick until `done` holds, within a bounded budget.
+/// Files being opened in the background are opened as it goes (on the
+/// test platform background work runs only when asked to).
 fn tick_until(view: &gpui::Entity<MediaPlayer>, cx: &mut gpui::VisualTestContext, what: &str, done: impl Fn(&MediaPlayer) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
+    cx.run_until_parked();
     while !view.read_with(cx, |v, _| done(v)) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         view.update_in(cx, |v, window, cx| v.tick(window, cx));
+        cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
 }

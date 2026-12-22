@@ -177,6 +177,7 @@ fn autoplay_decides_whether_the_playlist_moves_on(cx: &mut gpui::TestAppContext)
         v.repeat = Repeat::One;
         v.play_index(1, window, cx);
     });
+    vcx.run_until_parked();
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(1600) {
         view.update_in(vcx, |v, window, cx| v.tick(window, cx));
@@ -205,18 +206,24 @@ fn the_next_entry_is_preloaded_so_moving_on_is_instant(cx: &mut gpui::TestAppCon
     // Nothing comes after the last entry (repeat off), so nothing is
     // preloaded; with autoplay off neither.
     view.update_in(vcx, |v, window, cx| v.play_index(2, window, cx));
+    vcx.run_until_parked();
     view.update_in(vcx, |v, window, cx| {
         v.opened_at = Instant::now() - Duration::from_secs(5);
         v.tick(window, cx);
     });
-    assert!(view.read_with(vcx, |v, _| v.preloaded.is_none()));
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |v, _| v.preloaded.is_none() && v.preloading.is_none()));
     view.update_in(vcx, |v, window, cx| {
         v.autoplay = false;
         v.play_index(0, window, cx);
+    });
+    vcx.run_until_parked();
+    view.update_in(vcx, |v, window, cx| {
         v.opened_at = Instant::now() - Duration::from_secs(5);
         v.tick(window, cx);
     });
-    assert!(view.read_with(vcx, |v, _| v.preloaded.is_none()));
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |v, _| v.preloaded.is_none() && v.preloading.is_none()));
     let _ = std::fs::remove_dir_all(dir);
 }
 

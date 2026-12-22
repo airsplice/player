@@ -8,7 +8,12 @@ fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext)
     cx.update(bind_keys);
     let (dir, files) = slides("remote-commands");
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    let send = |vcx: &mut gpui::VisualTestContext, c: Command| view.update_in(vcx, |v, window, cx| v.remote_command(c, window, cx));
+    // A clip asked for is opened in the background: each command is
+    // followed here by letting that finish.
+    let send = |vcx: &mut gpui::VisualTestContext, c: Command| {
+        view.update_in(vcx, |v, window, cx| v.remote_command(c, window, cx));
+        vcx.run_until_parked();
+    };
     let playing = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.shown.player.as_ref().map(|p| !p.is_paused()));
 
     // As a listener sends them: carried out as they arrive.
@@ -61,7 +66,8 @@ fn a_remotes_play_mode_decides_how_a_clip_ends(cx: &mut gpui::TestAppContext) {
         view.update_in(vcx, |v, window, cx| {
             v.remote_command(crate::remote::Command::EndMode(mode), window, cx);
             v.play_index(0, window, cx);
-        })
+        });
+        vcx.run_until_parked();
     };
 
     // Hold: the slide ends and stays, autoplay or not.

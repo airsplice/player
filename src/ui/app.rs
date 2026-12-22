@@ -37,6 +37,7 @@ mod autosave;
 mod dissolve;
 mod frame_stats;
 mod loaded;
+mod opening;
 mod outputs;
 mod pacing;
 mod picker;
@@ -53,7 +54,8 @@ pub use actions::*;
 use autosave::Autosave;
 use dissolve::Transitions;
 use frame_stats::FrameStats;
-use loaded::{Loaded, image_to_render};
+use loaded::Loaded;
+use opening::{OpenSpec, Opening};
 use pacing::Pacing;
 use crate::ui::frame::Frame;
 use picker::{Picker, PickerItem, PickerKind, PickerTarget};
@@ -96,6 +98,15 @@ pub struct MediaPlayer {
     /// The entry the playlist will play next, already open in the
     /// background and cued, so moving on is instant.
     preloaded: Option<(PathBuf, Loaded)>,
+    /// The entry a play command asked for, while it is opened in the
+    /// background: what is on screen plays on until it is ready.
+    opening: Option<Opening>,
+    /// The upcoming entry while it is opened for `preloaded`, and which
+    /// open that was.
+    preloading: Option<(PathBuf, u64)>,
+    /// Counts the opens asked for, so one that comes back after another
+    /// was asked for is known and dropped.
+    opens: u64,
     /// When the entry on screen was opened: preloading waits a moment so
     /// it does not compete with that start.
     opened_at: Instant,
@@ -197,6 +208,9 @@ impl MediaPlayer {
             autoplay: session.autoplay,
             sidebar_width: pointer::sidebar_width(session.sidebar_width),
             preloaded: None,
+            opening: None,
+            preloading: None,
+            opens: 0,
             opened_at: Instant::now(),
             // Known before anything is opened, so the first file (from the
             // command line or a restored session) starts at the right size.
@@ -425,7 +439,7 @@ impl MediaPlayer {
         self.sync_remote();
         // Background tabs are paused; this picks up the frame each one is
         // cued on, so switching to it shows a picture at once.
-        self.preload_next(window);
+        self.preload_next(window, cx);
         let preloaded = self.preloaded.as_mut().map(|(_, l)| l);
         for loaded in self.tabs.open.iter_mut().filter_map(|t| t.parked.as_mut()).chain(preloaded) {
             loaded.pick_up_frame(window);
@@ -489,7 +503,9 @@ impl MediaPlayer {
             self.player_error = error;
             changed = true;
         }
-        if (!self.shown.ended && player.is_finished()) || self.dissolve_due() {
+        // Not while an entry asked for is being opened: that is what
+        // plays next, whatever the playlist would move on to.
+        if self.opening.is_none() && ((!self.shown.ended && player.is_finished()) || self.dissolve_due()) {
             self.on_track_end(window, cx);
             changed = true;
         }
@@ -555,21 +571,56 @@ impl MediaPlayer {
 
     /// Keep the upcoming entry open in the background, cued on its first
     /// frame, so the playlist moves on without a load (a large image takes
-    /// a while to decode). Dropped when the upcoming entry changes.
-    fn preload_next(&mut self, window: &mut Window) {
+    /// a while to decode). Dropped when the upcoming entry changes. It is
+    /// opened on a background thread and taken in when it is ready, so
+    /// neither the window nor what is playing waits for it.
+    fn preload_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let want = self.upcoming().and_then(|ix| self.playlist.entries.get(ix).cloned());
         if self.preloaded.as_ref().map(|(p, _)| p) == want.as_ref() {
             return;
         }
-        if want.is_some() && self.opened_at.elapsed() < Duration::from_millis(1500) {
+        // Not while it would compete with a start: of the entry on
+        // screen, or of one being opened to play.
+        if want.is_some() && (self.opened_at.elapsed() < Duration::from_millis(1500) || self.opening.is_some()) {
             return;
         }
         if let Some((_, l)) = self.preloaded.take() {
             l.release(window);
         }
-        if let Some(path) = want {
-            let loaded = self.load_in_background(&path, 0.0);
-            self.preloaded = Some((path, loaded));
+        let Some(path) = want else {
+            self.preloading = None;
+            return;
+        };
+        if self.preloading.as_ref().is_some_and(|(p, _)| *p == path) {
+            return;
+        }
+        self.opens += 1;
+        let seq = self.opens;
+        let spec = self.open_spec(&path, 0.0, true);
+        self.preloading = Some((path, seq));
+        let opened = cx.background_executor().spawn(async move { spec.open() });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = opened.await;
+            let _ = this.update_in(cx, |this, window, _| this.preload_opened(seq, loaded, window));
+        })
+        .detach();
+    }
+
+    /// The entry opened for `preloaded` is ready: kept if it is still the
+    /// one that comes next.
+    fn preload_opened(&mut self, seq: u64, mut loaded: Loaded, window: &mut Window) {
+        let Some((path, _)) = self.preloading.take_if(|(_, s)| *s == seq) else { return };
+        let want = self.upcoming().and_then(|ix| self.playlist.entries.get(ix));
+        if want != Some(&path) {
+            return;
+        }
+        // Settings changed while it opened.
+        if let Some(p) = loaded.player.as_mut() {
+            p.set_upscaling(self.upscaling);
+            p.set_still_duration(self.still_duration());
+        }
+        if let Some((_, old)) = self.preloaded.replace((path, loaded)) {
+            old.release(window);
         }
     }
 
@@ -628,39 +679,87 @@ impl MediaPlayer {
         }
     }
 
+    /// Play playlist entry `ix` from its start, dissolving into it if it
+    /// dissolves.
     fn play_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let from = self.dissolve_from(ix, window);
-        self.transitions.fading_in = from.is_some();
-        self.open_index(ix, true, 0.0, window, cx);
-        self.transitions.fading_in = false;
-        if let Some(from) = from {
-            self.begin_dissolve(from, window);
-        }
-        self.publish();
+        self.request(ix, true, 0.0, true, window, cx);
     }
 
     /// Open playlist entry `ix` in the active tab (a new one if none is
-    /// open), replacing what it showed.
+    /// open), replacing what it showed: a cut.
     fn open_index(&mut self, ix: usize, autoplay: bool, start_at: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(ix, autoplay, start_at, false, window, cx);
+    }
+
+    /// Put playlist entry `ix` on screen. The entry preloaded is taken
+    /// over there and then. Any other is opened on a background thread
+    /// (reading the container, setting up decoders and opening the sound
+    /// device can take a while), and what is on screen plays on until it
+    /// is ready. Asked again before then, the later entry is the one that
+    /// plays: the earlier one is dropped when it arrives.
+    fn request(&mut self, ix: usize, autoplay: bool, start_at: f64, dissolve: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.playlist.entries.get(ix).cloned() else { return };
+        // Now, not when the file arrives: a notice about what happens
+        // next must outlast it.
+        self.notice = None;
+        if start_at == 0.0
+            && let Some((_, loaded)) = self.preloaded.take_if(|(p, _)| *p == path)
+        {
+            // Already open and cued: taken over instead of opening again.
+            self.opening = None;
+            self.show_opened(ix, path, loaded, autoplay, dissolve, window, cx);
+            return;
+        }
+        // The same entry asked for twice: the open under way serves both.
+        if let Some(o) = self.opening.as_mut().filter(|o| o.ix == ix && o.path == path && o.start_at == start_at) {
+            (o.autoplay, o.dissolve) = (autoplay, dissolve);
+            return;
+        }
+        self.opens += 1;
+        let seq = self.opens;
+        let spec = self.open_spec(&path, start_at, false);
+        self.opening = Some(Opening { seq, ix, path, autoplay, start_at, dissolve });
+        let opened = cx.background_executor().spawn(async move { spec.open() });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = opened.await;
+            let _ = this.update_in(cx, |this, window, cx| this.opened(seq, loaded, window, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// An entry asked for has been opened. It goes on screen unless
+    /// another was asked for since, or it has left the playlist.
+    fn opened(&mut self, seq: u64, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(o) = self.opening.take_if(|o| o.seq == seq) else { return };
+        // The playlist may have changed while it opened; the entry kept
+        // its place in it (`entry_removed`, `entry_inserted`).
+        if self.playlist.entries.get(o.ix) != Some(&o.path) {
+            return;
+        }
+        self.show_opened(o.ix, o.path, loaded, o.autoplay, o.dissolve, window, cx);
+    }
+
+    /// Put `loaded`, playlist entry `ix` opened and paused, on screen in
+    /// the active tab (a new one if none is open) in place of what it
+    /// showed, dissolving from that if `dissolve` and the entry dissolves.
+    #[allow(clippy::too_many_arguments)]
+    fn show_opened(&mut self, ix: usize, path: PathBuf, mut loaded: Loaded, autoplay: bool, dissolve: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_dissolve(window);
+        // One change for the presenter, from the old file to the new.
+        self.presenter.hold();
+        let from = if dissolve { self.dissolve_from(ix, window) } else { None };
         self.unload(window);
-        let loaded = match self.preloaded.take() {
-            // Already open and cued: take it over instead of opening again.
-            Some((p, mut loaded)) if p == path && start_at == 0.0 => {
-                if let Some(player) = loaded.player.as_mut() {
-                    player.set_background(false);
-                    player.set_volume(self.entry_volume(), self.muted);
-                    player.set_paused(!autoplay);
-                }
-                loaded
-            }
-            other => {
-                if let Some((_, l)) = other {
-                    l.release(window);
-                }
-                self.load(&path, autoplay, start_at)
-            }
-        };
+        self.transitions.fading_in = from.is_some();
+        if let Some(player) = loaded.player.as_mut() {
+            // As the settings are now, whenever it was opened.
+            player.set_upscaling(self.upscaling);
+            player.set_still_duration(self.still_duration());
+            player.set_background(false);
+            player.set_volume(self.entry_volume(), self.muted);
+            player.set_paused(!autoplay);
+        }
+        self.transitions.fading_in = false;
         self.install(loaded);
         self.opened_at = Instant::now();
         // An entry played inside a collapsed folder (autoplay moving into
@@ -674,47 +773,45 @@ impl MediaPlayer {
                 self.tabs.active = Some(self.tabs.open.len() - 1);
             }
         }
-        self.notice = None;
         self.update_title(window);
-        // Inside `play_index` what is on air is not complete until the
-        // dissolve is set up.
-        if !self.transitions.fading_in {
-            self.publish();
+        if let Some(from) = from {
+            self.begin_dissolve(from, window);
         }
+        self.publish();
         cx.notify();
     }
 
-    fn load(&self, path: &Path, autoplay: bool, start_at: f64) -> Loaded {
-        // Opened at the current display size, so stills (preloaded ones too)
-        // are decoded no bigger than they are shown.
-        let limit = (self.limit.0 > 0 && self.limit.1 > 0).then_some(self.limit);
-        match Player::open_sized(path, self.audio.chosen.as_deref(), self.entry_volume(), self.muted, limit) {
-            Ok(mut player) => {
-                player.set_upscaling(self.upscaling);
-                player.set_still_duration(self.still_duration());
-                let cover = player.info.cover.as_ref().map(image_to_render);
-                let error = (player.info.video_unsupported.clone().map(|why| format!("Playing audio only: {why}")))
-                    .or_else(|| player.info.audio_unavailable.clone().map(|why| format!("Playing without sound: {why}")));
-                if !autoplay {
-                    player.set_paused(true);
-                }
-                if start_at > 0.0 {
-                    player.seek(start_at);
-                }
-                Loaded { player: Some(player), cover, error, ..Default::default() }
-            }
-            Err(e) => Loaded { error: Some(format!("Can't play {}: {e:#}", file_name(path))), ..Default::default() },
+    /// What opening `path` takes, as the settings are now.
+    fn open_spec(&self, path: &Path, start_at: f64, background: bool) -> OpenSpec {
+        OpenSpec {
+            path: path.to_path_buf(),
+            audio: self.audio.chosen.clone(),
+            volume: self.entry_volume(),
+            muted: self.muted,
+            // Opened at the current display size, so stills (preloaded
+            // ones too) are decoded no bigger than they are shown.
+            limit: (self.limit.0 > 0 && self.limit.1 > 0).then_some(self.limit),
+            upscaling: self.upscaling,
+            still: self.still_duration(),
+            start_at,
+            background,
         }
+    }
+
+    /// Open `path` here and now, on this thread: for tabs, which open in
+    /// the background of what is playing.
+    fn load(&self, path: &Path, autoplay: bool, start_at: f64) -> Loaded {
+        let mut loaded = self.open_spec(path, start_at, false).open();
+        if autoplay && let Some(p) = loaded.player.as_mut() {
+            p.set_paused(false);
+        }
+        loaded
     }
 
     /// Load a file for a tab that is not on screen: paused, keeping only the
     /// frame it is cued on (and one more) decoded.
     fn load_in_background(&self, path: &Path, start_at: f64) -> Loaded {
-        let mut loaded = self.load(path, false, start_at);
-        if let Some(p) = loaded.player.as_mut() {
-            p.set_background(true);
-        }
-        loaded
+        self.open_spec(path, start_at, true).open()
     }
 
     /// Make `loaded` the state on screen.
@@ -839,6 +936,7 @@ impl MediaPlayer {
     }
 
     fn close_all_tabs(&mut self, window: &mut Window) {
+        self.opening = None;
         self.unload(window);
         for loaded in self.tabs.open.drain(..).filter_map(|t| t.parked) {
             loaded.release(window);
@@ -879,7 +977,7 @@ impl MediaPlayer {
         let problems = self.playlist.add(paths);
         self.sync_share_name();
         self.probe_new(cx);
-        if self.shown.player.is_none() && self.playlist.entries.len() > first_new {
+        if self.shown.player.is_none() && self.opening.is_none() && self.playlist.entries.len() > first_new {
             self.play_index(first_new, window, cx);
         }
         // After playing, which clears the notice.
@@ -924,6 +1022,13 @@ impl MediaPlayer {
     /// Entry `ix` has left the playlist: tabs showing it close, and those
     /// on later entries follow theirs down.
     fn entry_removed(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // An entry being opened to play follows its file down too, and
+        // is dropped if it was the one removed.
+        match self.opening.as_mut() {
+            Some(o) if o.ix == ix => self.opening = None,
+            Some(o) if o.ix > ix => o.ix -= 1,
+            _ => {}
+        }
         // Tabs showing the removed entry close; later entries shift down.
         for t in (0..self.tabs.open.len()).rev() {
             match self.tabs.track(t) {
@@ -1021,6 +1126,9 @@ impl MediaPlayer {
     /// An entry was inserted at `ix`: every tab stays on its file.
     fn entry_inserted(&mut self, ix: usize) {
         self.tabs.entry_inserted(ix);
+        if let Some(o) = self.opening.as_mut().filter(|o| o.ix >= ix) {
+            o.ix += 1;
+        }
     }
 
     /// Bring the playlist in line with a rescan of the followed folders,

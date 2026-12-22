@@ -348,6 +348,11 @@ impl MediaPlayer {
             return;
         }
         self.audio.chosen = id;
+        // An entry being opened is opened again, on the new device.
+        if let Some(o) = self.opening.take() {
+            self.request(o.ix, o.autoplay, o.start_at, o.dissolve, window, cx);
+        }
+        self.preloading = None;
         self.end_dissolve(window);
         let installed = self.take_installed();
         let installed = if installed.has_sound() { self.reopen(installed, false, window) } else { installed };
