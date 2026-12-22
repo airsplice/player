@@ -224,6 +224,35 @@ const PLAYLIST_KEY: &str = "playlist";
 #[derive(Debug)]
 pub struct Lock(#[allow(dead_code)] std::fs::File);
 
+impl Drop for Lock {
+    /// A save is over when its lock is let go, and that is when what it
+    /// took is handed back (see [`give_back_memory`]).
+    fn drop(&mut self) {
+        give_back_memory();
+    }
+}
+
+/// Hand memory that has been freed back to the system.
+///
+/// A save reads the whole show, changes it and writes it out, on whichever
+/// background thread it is given. On Linux each thread that allocates has
+/// a heap of its own in glibc, and a heap keeps what is freed into it: so
+/// one background thread after another grows by a save's worth and stays
+/// that size, and a tool that saves now and then holds more memory with
+/// every thread a save has landed on. This trims every heap. It does
+/// nothing where the allocator is not glibc's.
+pub fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's own call to release free memory; it takes any
+        // value and may be called from any thread.
+        unsafe { malloc_trim(0) };
+    }
+}
+
 impl Lock {
     /// Wait up to `timeout` for the lock on the file at `path`, giving up
     /// with [`Error::Busy`] if another tool (or a process that hung while
