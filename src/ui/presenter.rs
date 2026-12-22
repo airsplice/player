@@ -45,8 +45,15 @@ const KEPT: usize = 8;
 /// How long the dissolve waits for the new entry's first picture (a large
 /// image can take a moment) before it starts anyway.
 const WAIT_FOR_PICTURE: Duration = Duration::from_secs(1);
-/// How often a dissolve's picture moves on when no new frame comes.
-const FADE_STEP: Duration = Duration::from_millis(8);
+/// How often a dissolve's picture moves on when no new frame comes (two
+/// stills, say): with frames coming it moves on with each of them.
+const FADE_STEP: Duration = Duration::from_millis(16);
+/// How long after a frame the dissolve still counts on another coming.
+const FRAMES_COMING: Duration = Duration::from_millis(50);
+/// The time between frames taken after their time, in seconds, when the
+/// film does not say (see `Deck::rest`), and the least and most it is.
+const OVERDUE_GAP: f64 = 1.0 / 60.0;
+const OVERDUE_GAPS: (f64, f64) = (1.0 / 120.0, 1.0 / 20.0);
 /// The longest the window may ask this thread to wait while it changes
 /// what is on air: its changes take microseconds, and a window that stalls
 /// in the middle of one must not hold the outputs.
@@ -119,11 +126,21 @@ struct Deck {
     seen: u64,
     /// The time of the next frame decoded but not yet taken.
     next: Option<f64>,
+    /// After a frame more than a frame overdue: when the next may be
+    /// taken. A frame on time is taken ahead and never waits for this,
+    /// nor does the newest one due after a stall. One this late has
+    /// others behind it that are due as well (a clock that ran on, a
+    /// decoder catching up): they are taken no faster than the film runs,
+    /// the newest that is due each time, and not every one as fast as it
+    /// is decoded, which is more than the outputs can send.
+    rest: Option<Instant>,
+    /// The time in the film of the last frame taken.
+    last_pts: Option<(u64, f64)>,
 }
 
 impl Deck {
     fn new(e: Entry) -> Deck {
-        Deck { source: e.source, upscale: e.upscale, cover: e.cover, alpha: e.alpha, shows_picture: e.shows_picture, on_air: e.frame, ring: VecDeque::new(), count: 0, seen: 0, next: None }
+        Deck { source: e.source, upscale: e.upscale, cover: e.cover, alpha: e.alpha, shows_picture: e.shows_picture, on_air: e.frame, ring: VecDeque::new(), count: 0, seen: 0, next: None, rest: None, last_pts: None }
     }
 
     /// Take the frame whose time is coming, if one is decoded. When it is
@@ -133,6 +150,9 @@ impl Deck {
         if !self.shows_picture {
             return (None, 0.03);
         }
+        if let Some(until) = self.rest.filter(|until| now < *until) {
+            return (None, until.duration_since(now).as_secs_f64().clamp(0.0005, 0.004));
+        }
         let taken = self.source.take(EARLY, AHEAD);
         self.next = taken.next;
         let mut due = None;
@@ -140,6 +160,10 @@ impl Deck {
             // Seconds until its time, when the running clock chose it.
             let ahead = taken.now.map(|clock| f.pts - clock).filter(|a| *a <= AHEAD + 0.001);
             due = Some(now + Duration::from_secs_f64(ahead.unwrap_or(0.0).max(0.0)));
+            let apart = self.last_pts.replace((f.generation, f.pts)).filter(|(g, pts)| *g == f.generation && *pts < f.pts).map(|(_, pts)| f.pts - pts);
+            let gap = apart.map_or(OVERDUE_GAP, |a| a.clamp(OVERDUE_GAPS.0, OVERDUE_GAPS.1));
+            let overdue = taken.now.is_some_and(|clock| clock - f.pts > gap);
+            self.rest = overdue.then(|| now + Duration::from_secs_f64(gap));
             if self.ring.back().is_some_and(|b| b.generation != f.generation) {
                 self.ring.clear();
             }
@@ -228,6 +252,8 @@ fn gains(progress: f32) -> (f32, f32) {
 }
 
 struct State {
+    /// When a frame was last taken from a file on air.
+    framed: Option<Instant>,
     incoming: Option<Deck>,
     outgoing: Option<Deck>,
     fade: Option<Fade>,
@@ -269,6 +295,7 @@ impl Presenter {
     /// Scenes go to `mixer`.
     pub fn new(mixer: Shower) -> Self {
         let state = State {
+            framed: None,
             incoming: None,
             outgoing: None,
             fade: None,
@@ -424,6 +451,9 @@ impl State {
             due = due.max(at);
             wait = wait.min(again);
         }
+        if due.is_some() {
+            self.framed = Some(now);
+        }
         if let Some(fade) = self.fade.as_mut().filter(|f| !f.done) {
             let ready = self.incoming.as_ref().is_none_or(|d| d.on_air.is_some() || !d.shows_picture);
             if fade.started.is_none() && (ready || now.saturating_duration_since(fade.since) >= WAIT_FOR_PICTURE) {
@@ -440,7 +470,8 @@ impl State {
             }
             // The picture moves on with each new frame, and otherwise at
             // a steady step.
-            if due.is_some() || fade.done || now.saturating_duration_since(fade.stepped) >= FADE_STEP {
+            let frames_coming = self.framed.is_some_and(|t| now.saturating_duration_since(t) < FRAMES_COMING);
+            if due.is_some() || fade.done || (!frames_coming && now.saturating_duration_since(fade.stepped) >= FADE_STEP) {
                 (fade.shown, fade.stepped) = (progress, now);
             }
             wait = wait.min(FADE_STEP.as_secs_f64());

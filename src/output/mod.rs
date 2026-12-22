@@ -185,6 +185,8 @@ struct Feed {
     sound: bool,
     demand: Demand,
     thread: Option<JoinHandle<()>>,
+    /// A picture the output had no room for: see `picture`.
+    waiting: Option<Picture>,
 }
 
 impl Feed {
@@ -205,15 +207,34 @@ impl Feed {
                 }
             })
             .expect("starting an output thread");
-        Feed { kind, tx: Some(tx), sound, demand, thread: Some(thread) }
+        Feed { kind, tx: Some(tx), sound, demand, thread: Some(thread), waiting: None }
     }
 
-    /// Pass an item on, dropping it when the output is behind.
+    /// Pass sound on, dropping it when the output is behind.
     fn send(&self, item: Item) {
         if let Some(tx) = &self.tx
             && let Err(TrySendError::Full(_)) = tx.try_send(item)
         {
             log::debug!("{:?} output is behind; dropped one", self.kind);
+        }
+    }
+
+    /// Pass a picture on. When the output is behind it waits here for
+    /// room, in place of any that waited before it: an output that is
+    /// behind misses pictures, but never the last one, which may be all
+    /// there is for a long while (a still's only picture).
+    fn picture(&mut self, p: Picture) {
+        if self.waiting.replace(p).is_some() {
+            log::debug!("{:?} output is behind; dropped one", self.kind);
+        }
+        self.pass_on();
+    }
+
+    /// Pass on the picture waiting for room, if there is room now.
+    fn pass_on(&mut self) {
+        let (Some(tx), Some(p)) = (&self.tx, self.waiting.take()) else { return };
+        if let Err(TrySendError::Full(Item::Picture(p))) = tx.try_send(Item::Picture(p)) {
+            self.waiting = Some(p);
         }
     }
 }
@@ -574,11 +595,14 @@ fn mix(shared: &Shared) {
             None => {}
         }
         let now = Instant::now();
-        let st = shared.state.lock().unwrap();
+        let mut st = shared.state.lock().unwrap();
+        for f in &mut st.feeds {
+            f.pass_on();
+        }
         while held.front().is_some_and(|p| p.at + DELAY <= now) {
             let p = held.pop_front().unwrap();
-            for f in &st.feeds {
-                f.send(Item::Picture(p.clone()));
+            for f in &mut st.feeds {
+                f.picture(p.clone());
             }
         }
         if st.feeds.iter().any(|f| f.sound)
@@ -623,6 +647,41 @@ mod tests {
         assert_eq!(outputs.running(), vec![Kind::Omt]);
         outputs.stop(Kind::Omt);
         assert!(!outputs.any());
+    }
+
+    /// An output that takes a while over each picture, and notes when
+    /// each was due.
+    struct Behind(Arc<Mutex<Vec<Instant>>>);
+
+    impl Sink for Behind {
+        fn picture(&mut self, p: &Picture) {
+            std::thread::sleep(Duration::from_millis(40));
+            self.0.lock().unwrap().push(p.at);
+        }
+    }
+
+    #[test]
+    fn an_output_that_is_behind_still_gets_the_last_picture() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Mixer::new();
+        outputs.start(Kind::Omt, Box::new(Behind(got.clone())));
+        outputs.set_canvas((64, 36));
+        // Far more pictures than it can take, then nothing: a film that
+        // cuts to a still.
+        let mut last = Instant::now();
+        for i in 0..120 {
+            last = Instant::now();
+            outputs.show(Scene { layers: Vec::new(), intensity: 1.0 - i as f32 / 200.0, fps: 30.0, at: last });
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got.lock().unwrap().last() != Some(&last) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = got.lock().unwrap();
+        assert!(got.len() < 120, "it did fall behind: {} of 120", got.len());
+        assert_eq!(got.last(), Some(&last), "the last picture is the one it ends on");
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "in order");
     }
 
     /// An output whose sink takes a while to close, as OMT's does.
