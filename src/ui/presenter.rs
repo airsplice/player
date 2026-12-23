@@ -54,6 +54,8 @@ const FRAMES_COMING: Duration = Duration::from_millis(50);
 /// film does not say (see `Deck::rest`), and the least and most it is.
 const OVERDUE_GAP: f64 = 1.0 / 60.0;
 const OVERDUE_GAPS: (f64, f64) = (1.0 / 120.0, 1.0 / 20.0);
+/// Frames closer together than this, in seconds, are at the same time.
+const SAME_TIME: f64 = 0.002;
 /// The longest the window may ask this thread to wait while it changes
 /// what is on air: its changes take microseconds, and a window that stalls
 /// in the middle of one must not hold the outputs.
@@ -134,13 +136,13 @@ struct Deck {
     /// the newest that is due each time, and not every one as fast as it
     /// is decoded, which is more than the outputs can send.
     rest: Option<Instant>,
-    /// The time in the film of the last frame taken.
-    last_pts: Option<(u64, f64)>,
+    /// The time from one of the film's frames to the next, in seconds.
+    spacing: Option<f64>,
 }
 
 impl Deck {
     fn new(e: Entry) -> Deck {
-        Deck { source: e.source, upscale: e.upscale, cover: e.cover, alpha: e.alpha, shows_picture: e.shows_picture, on_air: e.frame, ring: VecDeque::new(), count: 0, seen: 0, next: None, rest: None, last_pts: None }
+        Deck { source: e.source, upscale: e.upscale, cover: e.cover, alpha: e.alpha, shows_picture: e.shows_picture, on_air: e.frame, ring: VecDeque::new(), count: 0, seen: 0, next: None, rest: None, spacing: None }
     }
 
     /// Take the frame whose time is coming, if one is decoded. When it is
@@ -160,8 +162,11 @@ impl Deck {
             // Seconds until its time, when the running clock chose it.
             let ahead = taken.now.map(|clock| f.pts - clock).filter(|a| *a <= AHEAD + 0.001);
             due = Some(now + Duration::from_secs_f64(ahead.unwrap_or(0.0).max(0.0)));
-            let apart = self.last_pts.replace((f.generation, f.pts)).filter(|(g, pts)| *g == f.generation && *pts < f.pts).map(|(_, pts)| f.pts - pts);
-            let gap = apart.map_or(OVERDUE_GAP, |a| a.clamp(OVERDUE_GAPS.0, OVERDUE_GAPS.1));
+            // How far apart the film's frames are: the least seen between
+            // one and the next decoded (frames passed over do not count).
+            let apart = taken.next.map(|next| next - f.pts).filter(|a| *a > SAME_TIME);
+            self.spacing = [self.spacing, apart].into_iter().flatten().reduce(f64::min);
+            let gap = self.spacing.map_or(OVERDUE_GAP, |a| a.clamp(OVERDUE_GAPS.0, OVERDUE_GAPS.1));
             let overdue = taken.now.is_some_and(|clock| clock - f.pts > gap);
             self.rest = overdue.then(|| now + Duration::from_secs_f64(gap));
             if self.ring.back().is_some_and(|b| b.generation != f.generation) {
