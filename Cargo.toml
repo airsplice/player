@@ -35,6 +35,10 @@ gif = "0.14"
 airsplice-vp8 = { path = "crates/vp8" }
 # .airsplice playlist files (crates/file).
 airsplice-file = { path = "../common/crates/file" }
+# The palette, icons and small components the apps share, the macOS screen
+# covering, and the allocator setting.
+airsplice-ui = { path = "../common/crates/ui" }
+airsplice-memory = { path = "../common/crates/memory" }
 rayon = "1.10"
 anyhow = "1"
 log = "0.4"

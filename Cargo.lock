@@ -55,9 +55,14 @@ dependencies = [
 name = "airsplice-file"
 version = "0.1.0"
 dependencies = [
+ "airsplice-memory",
  "serde",
  "serde_norway",
 ]
+
+[[package]]
+name = "airsplice-memory"
+version = "0.1.0"
 
 [[package]]
 name = "airsplice-omt"
@@ -75,9 +80,11 @@ name = "airsplice-player"
 version = "0.7.0"
 dependencies = [
  "airsplice-file",
+ "airsplice-memory",
  "airsplice-omt",
  "airsplice-spout",
  "airsplice-syphon",
+ "airsplice-ui",
  "airsplice-vp8",
  "alsa",
  "anyhow",
@@ -138,6 +145,17 @@ dependencies = [
  "anyhow",
  "log",
  "objc2",
+]
+
+[[package]]
+name = "airsplice-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "objc2",
+ "objc2-core-foundation",
+ "raw-window-handle",
 ]
 
 [[package]]

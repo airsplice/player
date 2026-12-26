@@ -1,44 +1,18 @@
-//! The small widgets the window is built from: icons, buttons, sliders,
-//! level meters, a text caret, a tick box, and one-line text.
+//! The small widgets the window is built from. Icons, icon buttons and
+//! one-line text are the ones every Airsplice app shares; the slider, the
+//! level meter, the text caret and the tick box are Player's own.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, ClickEvent, Div, Pixels, Window, canvas, div, px, svg};
+use gpui::{Bounds, Div, Pixels, canvas, div, px};
 
 use super::icons::Icon;
 use super::theme::Theme;
 
-/// `text` on one line, filling the rest of its row and cut off at its edge
-/// when it does not fit: no ellipsis.
-pub(super) fn one_line(text: Div) -> Div {
-    text.flex_1().min_w_0().overflow_hidden().whitespace_nowrap()
-}
-
-pub(super) fn icon(icon: Icon, size: Pixels, color: gpui::Hsla) -> impl IntoElement {
-    svg().path(icon.path()).size(size).flex_none().text_color(color)
-}
-
-pub(super) fn icon_button(
-    id: impl Into<gpui::ElementId>,
-    glyph: Icon,
-    toggled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .size(px(24.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .when(toggled, |el| el.bg(Theme::selected()))
-        .hover(|s| s.bg(Theme::hover()))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(icon(glyph, px(14.), if toggled { Theme::accent() } else { Theme::text_muted() }))
-}
+// The ones every Airsplice app shares.
+pub(super) use airsplice_ui::widgets::{icon, icon_button, one_line};
 
 /// A horizontal slider. Its track bounds are recorded during
 /// layout so mouse positions can be mapped to a fraction.

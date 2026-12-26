@@ -203,9 +203,11 @@ transition button and its menu), `info`, `status_bar`, `picker`,
 `settings`, `remote_settings` and `sharing_settings`. `view/mod.rs` composes them and wires the
 actions. Views read the models and call back into `MediaPlayer`.
 
-Small reusable widgets (icon, icon button, slider, level meter, caret, tick
-box, one-line text) are in `src/ui/widgets.rs`; formatting of times, rates
-and file names is in `src/ui/format.rs`.
+The palette, the icons, and the icon, icon button and one-line text every
+Airsplice app shares come from `airsplice-ui` in the airsplice-common
+repository. Player's own small widgets (slider, level meter, caret, tick
+box) are in `src/ui/widgets.rs`; formatting of times, rates and file names
+is in `src/ui/format.rs`.
 
 The window's tests drive the real view through the real keymap on GPUI's
 test platform. They are in `src/ui/app/tests/`, one file per area, with
@@ -222,7 +224,7 @@ shared helpers in `tests/mod.rs`.
 | `src/ui/app/view/` | rendering, one file per region of the window |
 | `src/ui/app/tests/` | the window's tests on GPUI's test platform |
 | `src/ui/widgets.rs`, `src/ui/format.rs` | small widgets; formatting helpers |
-| `src/ui/` (other files) | theme, icons, session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
+| `src/ui/` (other files) | session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
 | `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
 | `src/output/mod.rs` | the mixer, the `Sink` trait, starting each output, and closing them on the setup thread |
 | `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
