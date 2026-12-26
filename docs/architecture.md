@@ -96,6 +96,17 @@ from that queue and moves the clock on. Volume, mute and the dissolve's
 crossfade are applied on the way out. The info panel's level meters read
 the peaks the callback records.
 
+The callback never sleeps on a lock. The queue's lock (`AudioState`) is
+shared with the window, the presenter and the demux and video threads, all
+of which hold it for a few assignments or one copy of a packet's samples
+into room reserved when the output opened. The callback tries it for at
+most a millisecond (`media::held_briefly`); if it is still held then (its
+holder was taken off its processor), that block is silence, the queue and
+the clock are left as they were, and it is counted with the dropouts. The
+sound bus is taken the same way, and a block that cannot be added is left
+out of what the outputs get. The mixer makes room for what it takes from
+the bus before it takes the lock.
+
 **Pictures.** The video thread (or the picture thread) puts decoded
 frames in a queue ordered by presentation time. For the file on screen the
 presenter's thread takes them (`media::Source::take`): the newest whose

@@ -13,7 +13,7 @@
 //! wall clock says only when it has drifted by more than a block (the
 //! first block, after a pause, or a device that stalled).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,10 @@ pub struct Sound {
 pub struct Bus {
     on: AtomicBool,
     state: Mutex<State>,
+    /// Times a stream found the bus held as it came to add a block, and
+    /// of those the times it left the block out rather than wait on.
+    waited: AtomicU64,
+    skipped: AtomicU64,
 }
 
 struct State {
@@ -60,7 +64,12 @@ pub fn bus() -> &'static Bus {
 
 impl Bus {
     fn new() -> Self {
-        Bus { on: AtomicBool::new(false), state: Mutex::new(State { epoch: Instant::now(), rate: 0, ring: Vec::new(), read: None }) }
+        Bus {
+            on: AtomicBool::new(false),
+            state: Mutex::new(State { epoch: Instant::now(), rate: 0, ring: Vec::new(), read: None }),
+            waited: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+        }
     }
 
     /// Whether streams add to it. Off, adding costs one atomic load.
@@ -72,10 +81,15 @@ impl Bus {
     pub fn set_on(&self, on: bool) {
         self.on.store(on, Ordering::Relaxed);
         if !on {
-            let mut st = self.state.lock().unwrap();
-            st.ring = Vec::new();
-            st.rate = 0;
-            st.read = None;
+            // The ring is freed once the lock is let go: streams add to
+            // the bus from their devices' threads, which do not wait long.
+            let ring = {
+                let mut st = super::held(&self.state);
+                st.rate = 0;
+                st.read = None;
+                std::mem::take(&mut st.ring)
+            };
+            drop(ring);
         }
     }
 
@@ -85,7 +99,19 @@ impl Bus {
         if !self.is_on() || channels == 0 || rate == 0 {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let frames = samples.len() / channels;
+        // Called on a device's thread, which must not sleep on a lock
+        // (see `audio::Feed::block`). The reader holds this one only to
+        // copy out what it takes, so it is waited for; held for longer,
+        // this block is left out of what the outputs get, and the next
+        // goes where it would have.
+        let Some(mut st) = super::held_briefly(&self.state, &self.waited) else {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            if let Some((at, _)) = cursor.0.as_mut() {
+                *at += frames as u64;
+            }
+            return;
+        };
         if st.rate != rate {
             // The first stream sets the rate. A stream at another rate (a
             // second device) is left out rather than played at the wrong
@@ -98,7 +124,6 @@ impl Bus {
             st.read = None;
             *cursor = Cursor::default();
         }
-        let frames = samples.len() / channels;
         let wall = st.frame_at(heard_at);
         let drift = (rate as f64 * DRIFT.as_secs_f64()) as u64;
         let at = match cursor.0 {
@@ -125,15 +150,30 @@ impl Bus {
     /// from `until` itself, the first time). `None` while no stream has
     /// set the rate.
     pub fn take(&self, until: Instant) -> Option<Sound> {
-        let mut st = self.state.lock().unwrap();
+        // Room for the sound is made before the lock is taken for the
+        // copy: streams add to the bus from their devices' threads, which
+        // give a block up rather than wait while this asks for memory.
+        let span = |st: &State| {
+            let end = st.frame_at(until);
+            let cap = (st.ring.len() / CHANNELS) as u64;
+            // Never further back than the ring holds.
+            (st.read.unwrap_or(end).max(end.saturating_sub(cap / 2)), end, cap)
+        };
+        let room = {
+            let st = super::held(&self.state);
+            if st.rate == 0 {
+                return None;
+            }
+            let (start, end, _) = span(&st);
+            end.saturating_sub(start) as usize * CHANNELS
+        };
+        let mut samples = Vec::with_capacity(room);
+        let mut st = super::held(&self.state);
+        // Switched off in between.
         if st.rate == 0 {
             return None;
         }
-        let end = st.frame_at(until);
-        let cap = (st.ring.len() / CHANNELS) as u64;
-        // Never further back than the ring holds.
-        let start = st.read.unwrap_or(end).max(end.saturating_sub(cap / 2));
-        let mut samples = Vec::with_capacity((end.saturating_sub(start) as usize) * CHANNELS);
+        let (start, end, cap) = span(&st);
         for pos in start..end {
             let slot = (pos % cap) as usize * CHANNELS;
             samples.extend_from_slice(&st.ring[slot..slot + CHANNELS]);
@@ -142,6 +182,11 @@ impl Bus {
         st.read = Some(end.max(start));
         let at = st.epoch + Duration::from_secs_f64(start as f64 / st.rate as f64);
         Some(Sound { at, rate: st.rate, samples })
+    }
+
+    /// Blocks left out because the bus was held (see [`Self::add`]).
+    pub fn skipped(&self) -> u64 {
+        self.skipped.load(Ordering::Relaxed)
     }
 }
 
@@ -177,6 +222,37 @@ mod tests {
         let s = b.take(t0 + ms(20)).unwrap();
         assert_eq!(s.samples, vec![1.0; 40], "twenty frames, no gap and no overlap");
         assert_eq!(s.at, t0);
+    }
+
+    /// A device's thread does not wait on a bus that stays held: the
+    /// block is left out, and the next goes where it would have gone.
+    #[test]
+    fn a_block_added_while_the_bus_is_held_is_left_out_without_waiting() {
+        let b = std::sync::Arc::new(on());
+        let t0 = b.state.lock().unwrap().epoch + ms(100);
+        let mut c = Cursor::default();
+        b.add(&mut c, 1000, 2, &[1.0; 20], t0);
+        assert!(b.take(t0).unwrap().samples.is_empty(), "the first take starts the reader");
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn({
+            let b = b.clone();
+            move || {
+                let _st = b.state.lock().unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(ms(300));
+            }
+        });
+        is_locked.recv().unwrap();
+        let began = Instant::now();
+        b.add(&mut c, 1000, 2, &[1.0; 20], t0 + ms(10));
+        assert!(began.elapsed() < ms(100), "waited {:?} for the bus", began.elapsed());
+        assert_eq!(b.skipped(), 1);
+        holder.join().unwrap();
+        b.add(&mut c, 1000, 2, &[1.0; 20], t0 + ms(20));
+        let s = b.take(t0 + ms(30)).unwrap();
+        assert_eq!(s.samples[..20], [1.0; 20], "the first block");
+        assert_eq!(s.samples[20..40], [0.0; 20], "the one left out");
+        assert_eq!(s.samples[40..], [1.0; 20], "the third, in its place");
     }
 
     #[test]

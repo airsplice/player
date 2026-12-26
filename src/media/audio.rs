@@ -12,7 +12,7 @@ use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConf
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 
-use super::held;
+use super::{held, held_briefly};
 
 /// Shared between the decode thread (producer), the device callback
 /// (consumer) and the UI (clock reader, seek, volume).
@@ -124,6 +124,10 @@ pub struct AudioOutput {
 impl Drop for AudioOutput {
     fn drop(&mut self) {
         self.health.stop.store(true, Ordering::Relaxed);
+        let (waited, skipped) = (self.health.waited.load(Ordering::Relaxed), self.health.skipped.load(Ordering::Relaxed));
+        if waited > 0 {
+            log::debug!("audio output: its thread found the queue held {waited} times, and played {skipped} blocks as silence for it");
+        }
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.thread().unpark();
             let _ = supervisor.join();
@@ -149,6 +153,11 @@ struct Health {
     first_lost: AtomicBool,
     /// The output is being dropped.
     stop: AtomicBool,
+    /// Times a stream's thread found the queue's lock held, and of those
+    /// the times it was still held a millisecond on, so the block was
+    /// played as silence (see [`Feed::block`]).
+    waited: AtomicU64,
+    skipped: AtomicU64,
     /// No device is playing the queue: it went away, and the stand-in
     /// plays until one is open again. For whoever tells the operator.
     standing: AtomicBool,
@@ -238,7 +247,14 @@ impl AudioOutput {
         let state = Arc::new(Mutex::new(AudioState::new(volume, muted, VecDeque::new())));
         let health = Arc::new(Health::default());
         let (stream, rate, channels) = start(device, None, &state, &health, 0)?;
-        held(&state).buf.reserve(rate as usize * channels);
+        {
+            // Room for all the queue and a block ever hold, so that
+            // neither the stream's thread nor whoever fills the queue has
+            // to ask for memory while holding the lock.
+            let mut st = held(&state);
+            st.buf.reserve(rate as usize * channels);
+            st.tapped.reserve(rate as usize * channels / 2);
+        }
         let supervisor = {
             let (state, health, device) = (state.clone(), health.clone(), device.map(str::to_owned));
             std::thread::Builder::new()
@@ -247,6 +263,12 @@ impl AudioOutput {
                 .context("starting the audio supervisor")?
         };
         Ok(Self { stream: Some(stream), state, rate, channels, health, supervisor: Some(supervisor) })
+    }
+
+    /// Blocks played as silence because the queue could not be had in
+    /// time (see [`Feed::block`]): each a gap the listener hears.
+    pub fn skipped(&self) -> u64 {
+        self.health.skipped.load(Ordering::Relaxed)
     }
 
     /// Whether the device has gone away and none has taken its place yet.
@@ -368,33 +390,17 @@ where
 {
     let channels = config.channels as usize;
     let rate = config.sample_rate;
-    let mut adapter = match queue {
+    let adapter = match queue {
         Some((queue_rate, queue_channels)) => Some(Adapter::new(queue_rate, queue_channels, rate, channels)?),
         None => None,
     };
     let errors = (state.clone(), health.clone());
-    let mut asked = 0u32;
+    let mut feed = Feed { state, health, serial, asked: 0, adapter, channels, rate };
     let stream = device.build_output_stream(
         *config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
-            let latency = ts.playback.duration_since(ts.callback);
-            let mut st = held(&state);
-            // A sound server can ask for one block as a stream opens and
-            // the next a second or two later, when it starts for real.
-            if st.heir == Some(serial) && asked > 0 {
-                (st.stream, st.heir) = (serial, None);
-            }
-            asked = asked.saturating_add(1);
-            if st.stream != serial {
-                out.fill(T::from_sample(0.0f32));
-                return;
-            }
-            health.errored.store(false, Ordering::Relaxed);
-            match &mut adapter {
-                Some(adapter) => adapter.play(&mut st, out, latency),
-                None => play(&mut st, out, channels, rate, latency),
-            }
+            feed.block(out, ts.playback.duration_since(ts.callback));
         },
         move |err| {
             log::error!("audio stream error: {err}");
@@ -414,6 +420,59 @@ where
         None,
     )?;
     Ok(stream)
+}
+
+/// What a stream's thread plays from: the queue, and what it needs to
+/// know of the stream.
+struct Feed {
+    state: Arc<Mutex<AudioState>>,
+    health: Arc<Health>,
+    serial: u64,
+    /// Blocks asked for so far.
+    asked: u32,
+    adapter: Option<Adapter>,
+    channels: usize,
+    rate: u32,
+}
+
+impl Feed {
+    /// One block for the device, on its thread. That thread makes the
+    /// sound and moves the clock, and it must never sleep on a lock: the
+    /// queue's is shared with the window, the presenter, and the demux and
+    /// video threads, any of which can be taken off its processor while
+    /// holding it. All of them hold it for a few assignments or one copy
+    /// of a packet's samples into room already there, so it is nearly
+    /// always free, or free within microseconds, and that is waited for
+    /// ([`held_briefly`]). Held for longer, the block is played as
+    /// silence and nothing else changes: the queue keeps its samples and
+    /// the clock holds for that block, so picture and sound stay together
+    /// and the sound carries on a block later. It is counted, and shows
+    /// with the dropouts.
+    fn block<T>(&mut self, out: &mut [T], latency: Duration)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let Some(mut st) = held_briefly(&self.state, &self.health.waited) else {
+            self.health.skipped.fetch_add(1, Ordering::Relaxed);
+            out.fill(T::from_sample(0.0f32));
+            return;
+        };
+        // A sound server can ask for one block as a stream opens and
+        // the next a second or two later, when it starts for real.
+        if st.heir == Some(self.serial) && self.asked > 0 {
+            (st.stream, st.heir) = (self.serial, None);
+        }
+        self.asked = self.asked.saturating_add(1);
+        if st.stream != self.serial {
+            out.fill(T::from_sample(0.0f32));
+            return;
+        }
+        self.health.errored.store(false, Ordering::Relaxed);
+        match &mut self.adapter {
+            Some(adapter) => adapter.play(&mut st, out, latency),
+            None => play(&mut st, out, self.channels, self.rate, latency),
+        }
+    }
 }
 
 /// One block for the device, or for nothing at all while the device is
@@ -452,7 +511,20 @@ struct Adapter {
 impl Adapter {
     fn new(queue_rate: u32, queue_channels: usize, rate: u32, channels: usize) -> Result<Self> {
         let converter = Converter::new(queue_rate, queue_channels, rate, channels)?;
-        Ok(Adapter { converter, queue_rate, queue_channels, rate, channels, block: Vec::new(), converted: Vec::new(), ready: VecDeque::new() })
+        // Room for what each holds at most, so the device's thread does
+        // not ask for memory as it plays: a block of the queue, that block
+        // converted, and half a second waiting for the device.
+        let converted = CHUNK * channels * (rate as usize / queue_rate.max(1) as usize + 2);
+        Ok(Adapter {
+            converter,
+            queue_rate,
+            queue_channels,
+            rate,
+            channels,
+            block: Vec::with_capacity(CHUNK * queue_channels),
+            converted: Vec::with_capacity(converted),
+            ready: VecDeque::with_capacity(rate as usize * channels / 2 + converted),
+        })
     }
 
     fn play<T>(&mut self, st: &mut AudioState, out: &mut [T], latency: Duration)
@@ -940,6 +1012,77 @@ mod alsa_list_tests {
         ];
         let kept: Vec<_> = listed.into_iter().filter(|id| is_alsa_output(id)).collect();
         assert_eq!(kept, ["plughw:CARD=vc4hdmi0,DEV=0", "plughw:CARD=vc4hdmi1,DEV=0"]);
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    fn feed(queued: usize) -> Feed {
+        let state = Arc::new(Mutex::new(AudioState::new(1.0, false, std::iter::repeat_n(0.5, queued).collect())));
+        Feed { state, health: Arc::default(), serial: 0, asked: 0, adapter: None, channels: 2, rate: 48_000 }
+    }
+
+    /// The device's thread does not wait on a lock that stays held: that
+    /// block is silence, counted, and the queue and clock are as they were.
+    #[test]
+    fn a_block_asked_for_while_the_queue_is_held_is_silence_and_nothing_is_lost() {
+        let mut feed = feed(960 * 2 * 2);
+        let (locked, is_locked) = mpsc::channel();
+        let holder = std::thread::spawn({
+            let state = feed.state.clone();
+            move || {
+                let _st = state.lock().unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        is_locked.recv().unwrap();
+        let mut out = [1.0f32; 960 * 2];
+        let began = Instant::now();
+        feed.block(&mut out, Duration::ZERO);
+        assert!(began.elapsed() < Duration::from_millis(100), "waited {:?} for the lock", began.elapsed());
+        assert!(out.iter().all(|s| *s == 0.0), "silence");
+        assert_eq!((feed.health.waited.load(Ordering::Relaxed), feed.health.skipped.load(Ordering::Relaxed)), (1, 1));
+        holder.join().unwrap();
+        {
+            let st = feed.state.lock().unwrap();
+            assert_eq!((st.buf.len(), st.consumed_frames, st.dropouts), (960 * 2 * 2, 0, 0), "nothing played, nothing dropped");
+        }
+
+        // Free again, the sound carries on from where it was.
+        feed.block(&mut out, Duration::ZERO);
+        assert!(out.iter().all(|s| *s == 0.5), "{:?}", &out[..4]);
+        let st = feed.state.lock().unwrap();
+        assert_eq!((st.buf.len(), st.consumed_frames), (960 * 2, 960));
+        assert_eq!(feed.health.skipped.load(Ordering::Relaxed), 1);
+    }
+
+    /// Playing a block asks for no memory once the output is open: the
+    /// queue and the block kept for the sound bus have their room already.
+    #[test]
+    fn a_block_fits_the_room_made_when_the_output_opened() {
+        let feed = feed(0);
+        {
+            // As `AudioOutput::open` does.
+            let mut st = feed.state.lock().unwrap();
+            st.buf.reserve(48_000 * 2);
+            st.tapped.reserve(48_000);
+            st.buf.extend(std::iter::repeat_n(0.5, 48_000));
+        }
+        let room = |feed: &Feed| {
+            let st = feed.state.lock().unwrap();
+            (st.buf.capacity(), st.tapped.capacity())
+        };
+        let before = room(&feed);
+        let mut out = [0.0f32; 960 * 2];
+        for _ in 0..10 {
+            let mut st = feed.state.lock().unwrap();
+            fill(&mut st, &mut out, 2, true);
+            assert_eq!(st.tapped.len(), out.len());
+        }
+        assert_eq!(room(&feed), before);
     }
 }
 

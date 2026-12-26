@@ -660,9 +660,10 @@ impl Player {
         self.audio.as_ref().is_some_and(AudioOutput::lost)
     }
 
-    /// Times the audio ran dry mid-stream so far.
+    /// Times the audio ran dry mid-stream so far, or a block was played
+    /// as silence because the device's thread could not have the queue.
     pub fn audio_dropouts(&self) -> u64 {
-        self.audio.as_ref().map_or(0, |o| held(&o.state).dropouts)
+        self.audio.as_ref().map_or(0, |o| held(&o.state).dropouts + o.skipped())
     }
 
     pub fn levels(&self) -> [f32; 2] {
