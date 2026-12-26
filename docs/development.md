@@ -64,7 +64,7 @@ Model tests sit beside each model in `src/ui/app/` and need no window.
 
 Outputs to other apps:
 
-- **Syphon** (`crates/syphon/tests/protocol.rs`) is a Syphon client
+- **Syphon** (`crates/syphon/tests/protocol.rs` in airsplice-common) is a Syphon client
   written against the protocol. It has its own `main` (`harness = false`) because distributed
   notifications arrive only on the main thread's run loop, which libtest
   does not run tests on. It checks the announce and re-announce, joining,
@@ -74,7 +74,7 @@ Outputs to other apps:
   encoder was checked once against the reference decoder, libvmx, built
   from source: every pattern decoded, with sizes and PSNR within a
   percent of libvmx's own encoder at the same quality. Do that again after
-  changing `crates/omt/src/vmx.rs`: build libvmx, decode the encoder's
+  changing airsplice-common's `crates/omt/src/vmx.rs`: build libvmx, decode the encoder's
   frames with `VMX_LoadFrom` and `VMX_DecodeUYVY`, and compare. The
   decoder was checked the other way, on frames libvmx encoded, with the
   same PSNR libvmx's own decoder gets. The
@@ -96,7 +96,7 @@ Tools in `examples/`:
 | `bench_seek` | how quickly playback resumes after a click or drag on the seek bar |
 | `bench_upscale` | time per frame for each upscaler the machine has |
 | `bench_output` | what an OMT output costs per frame of video, as planes and by way of BGRA |
-| `bench_vmx` (in `crates/omt`) | the VMX encoder alone: time, frame size and quality on raw frames |
+| `bench_vmx` (in airsplice-common's `crates/omt`) | the VMX encoder alone: time, frame size and quality on raw frames |
 | `cmp_decoders` | software against hardware output, frame by frame |
 | `dump_frames` | raw decoded frames to a file, for comparing across machines |
 
@@ -165,7 +165,7 @@ with `[patch.crates-io]` in `Cargo.toml`.
 - The published rav1d 1.1.0 crate lacks a header its ARM assembly needs.
   Patched in `vendor/rav1d`.
 - xattr 0.2.3 (via GPUI) does not build against current libc on Linux.
-  Patched in `vendor/xattr`.
+  Patched in airsplice-common's `vendor/xattr`.
 - OpenH264's threaded mode deadlocks on streams with B-frames, so each
   decoder runs on one thread. `src/media/video/sections.rs` runs two of
   them, one per section between IDR pictures, where there are cores to

@@ -274,7 +274,7 @@ under `display`. Each tool opens its own section and keeps the others
 whole show and can be opened in every tool. The file and each section
 have a `version`; a section from a newer version is refused rather than
 misread, and a file without a playlist in it is not opened. The format is
-described in [`crates/file`](crates/file/README.md).
+described in [airsplice-common's `crates/file`](https://github.com/airsplice/common/blob/main/crates/file/README.md).
 
 ### Remote control
 
@@ -413,7 +413,7 @@ timing, reordering and colour conversion are under its control.
 | Media keys, Now Playing | [souvlaki](https://github.com/Sinono3/souvlaki) |
 | Upscaling | MetalFX through objc2; [wgpu](https://github.com/gfx-rs/wgpu) running a WGSL port of FSR 1 |
 | Syphon | own server on CoreFoundation and IOSurface, following the [Syphon framework](https://github.com/Syphon/Syphon-Framework) (BSD) |
-| Spout | own sender on Direct3D 11 through [windows](https://github.com/microsoft/windows-rs) (`crates/spout`), following the [Spout SDK](https://github.com/leadedge/Spout2) by Lynn Jarvis (BSD 2-Clause) |
+| Spout | own sender on Direct3D 11 through [windows](https://github.com/microsoft/windows-rs) (`crates/spout` in [airsplice-common](https://github.com/airsplice/common)), following the [Spout SDK](https://github.com/leadedge/Spout2) by Lynn Jarvis (BSD 2-Clause) |
 | OMT | own sender and VMX encoder, ported from [libomtnet and libvmx](https://github.com/openmediatransport) (MIT, Copyright (c) 2025 Open Media Transport Contributors); DNS-SD through [mdns-sd](https://github.com/keepsimple1/mdns-sd) |
 
 Two parts are not Rust: software H.264 uses Cisco's

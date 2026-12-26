@@ -6,10 +6,10 @@ description = "A cross-platform media player built on GPUI and pure-Rust decoder
 license = "Apache-2.0"
 
 [workspace]
-members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crates/syphon", "xtask"]
+members = [".", "crates/vp8", "xtask"]
 # Plain `cargo test` (local, Docker, the Pi test bundle) also checks the
 # decoders. xtask is the build tool, run with `cargo xtask`.
-default-members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crates/syphon"]
+default-members = [".", "crates/vp8"]
 
 [dependencies]
 # UI: GPUI, a GPU-accelerated UI framework.
@@ -34,7 +34,7 @@ gif = "0.14"
 # VP8 video: our own decoder (crates/vp8).
 airsplice-vp8 = { path = "crates/vp8" }
 # .airsplice playlist files (crates/file).
-airsplice-file = { path = "crates/file" }
+airsplice-file = { path = "../common/crates/file" }
 rayon = "1.10"
 anyhow = "1"
 log = "0.4"
@@ -63,7 +63,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 if-addrs = "0.15.0"
 async-channel = "2.5.0"
 # OMT output (crates/omt).
-airsplice-omt = { path = "crates/omt" }
+airsplice-omt = { path = "../common/crates/omt" }
 
 [profile.dev]
 # This crate too: per-pixel work and the image crate's generic code (built
@@ -107,7 +107,7 @@ raw-window-handle = "0.6"
 # MIDI Show Control input through WinMM.
 windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_Media_Audio"] }
 # Spout output (crates/spout).
-airsplice-spout = { path = "crates/spout" }
+airsplice-spout = { path = "../common/crates/spout" }
 
 # The Windows exe's icon and title: see build.rs.
 [target.'cfg(windows)'.build-dependencies]
@@ -125,7 +125,7 @@ objc2-core-foundation = "0.3.2"
 # The output windows' native window, to place them over the menu bar.
 raw-window-handle = "0.6"
 # Syphon output (crates/syphon).
-airsplice-syphon = { path = "crates/syphon" }
+airsplice-syphon = { path = "../common/crates/syphon" }
 # Real-time upscaling with MetalFX, the system's GPU upscaler.
 objc2 = "0.6"
 objc2-metal = "0.3.2"
@@ -146,7 +146,7 @@ symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }
 # Decodes 5.1 and 7.1 AAC-LC; see vendor/symphonia-codec-aac/PATCHED.md.
 symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
 # Builds on Linux with current libc; see vendor/xattr/PATCHED.md.
-xattr = { path = "vendor/xattr" }
+xattr = { path = "../common/vendor/xattr" }
 # Parses 4K wavefront HEVC streams; see vendor/cros-codecs/PATCHED.md.
 cros-codecs = { path = "vendor/cros-codecs" }
 # Draws 4:2:0 video on the GPU on Linux; see vendor/gpui/PATCHED.md.
