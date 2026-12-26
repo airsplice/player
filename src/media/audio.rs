@@ -12,6 +12,8 @@ use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConf
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 
+use super::held;
+
 /// Shared between the decode thread (producer), the device callback
 /// (consumer) and the UI (clock reader, seek, volume).
 pub struct AudioState {
@@ -236,7 +238,7 @@ impl AudioOutput {
         let state = Arc::new(Mutex::new(AudioState::new(volume, muted, VecDeque::new())));
         let health = Arc::new(Health::default());
         let (stream, rate, channels) = start(device, None, &state, &health, 0)?;
-        state.lock().unwrap().buf.reserve(rate as usize * channels);
+        held(&state).buf.reserve(rate as usize * channels);
         let supervisor = {
             let (state, health, device) = (state.clone(), health.clone(), device.map(str::to_owned));
             std::thread::Builder::new()
@@ -377,7 +379,7 @@ where
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
             let latency = ts.playback.duration_since(ts.callback);
-            let mut st = state.lock().unwrap();
+            let mut st = held(&state);
             // A sound server can ask for one block as a stream opens and
             // the next a second or two later, when it starts for real.
             if st.heir == Some(serial) && asked > 0 {
@@ -397,7 +399,7 @@ where
         move |err| {
             log::error!("audio stream error: {err}");
             let (state, health) = &errors;
-            if state.lock().unwrap().stream != serial {
+            if held(state).stream != serial {
                 return;
             }
             use cpal::ErrorKind::{DeviceChanged, DeviceNotAvailable, HostUnavailable, RealtimeDenied, StreamInvalidated, Xrun};
@@ -558,14 +560,14 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
         last_tick = now;
         let Some(stand_in) = &mut standing else {
             let (playing, last_fill) = {
-                let st = state.lock().unwrap();
+                let st = held(state);
                 (st.stream, st.last_fill)
             };
             let silent = || last_fill.is_some_and(|at| now.saturating_duration_since(at) > SILENT);
             if health.lost.swap(0, Ordering::Relaxed) == playing + 1 || (awake && health.errored.load(Ordering::Relaxed) && silent()) {
                 log::warn!("audio output lost; playing on without it until it can be opened again");
                 serials += 1;
-                state.lock().unwrap().stream = serials;
+                held(state).stream = serials;
                 health.errored.store(false, Ordering::Relaxed);
                 match reopened.take() {
                     Some(stream) => discard(stream),
@@ -593,7 +595,7 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
                 let (state, health, device) = (state.clone(), health.clone(), device.map(str::to_owned));
                 serials += 1;
                 let serial = serials;
-                state.lock().unwrap().heir = Some(serial);
+                held(&state).heir = Some(serial);
                 let spawned = std::thread::Builder::new().name("audio-reopen".into()).spawn(move || {
                     let opened = start(device.as_deref(), Some((rate, channels)), &state, &health, serial);
                     let _ = tx.send(opened.map(|(stream, ..)| stream));
@@ -605,7 +607,7 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
             }
             None => {}
         }
-        let mut st = state.lock().unwrap();
+        let mut st = held(state);
         if st.stream == stand_in.serial {
             stand_in.play(&mut st, now, rate, channels);
             drop(st);
@@ -711,9 +713,9 @@ impl Clock {
     pub fn now(&self) -> f64 {
         match self {
             // Frames still in the device buffer have not been heard yet.
-            Clock::Audio { state, rate, .. } => state.lock().unwrap().now_at(*rate, Instant::now()),
+            Clock::Audio { state, rate, .. } => held(state).now_at(*rate, Instant::now()),
             Clock::Wall(w) => {
-                let w = w.lock().unwrap();
+                let w = held(w);
                 w.base_secs + w.started.map_or(0.0, |s| s.elapsed().as_secs_f64())
             }
         }
@@ -724,11 +726,11 @@ impl Clock {
     pub fn running(&self) -> Option<f64> {
         let running = match self {
             Clock::Audio { state, .. } => {
-                let st = state.lock().unwrap();
+                let st = held(state);
                 st.primed && !st.paused
             }
             Clock::Wall(w) => {
-                let w = w.lock().unwrap();
+                let w = held(w);
                 w.primed && !w.paused
             }
         };
@@ -737,9 +739,9 @@ impl Clock {
 
     pub fn set_paused(&self, paused: bool) {
         match self {
-            Clock::Audio { state, .. } => state.lock().unwrap().paused = paused,
+            Clock::Audio { state, .. } => held(state).paused = paused,
             Clock::Wall(w) => {
-                let mut w = w.lock().unwrap();
+                let mut w = held(w);
                 w.paused = paused;
                 if let Some(s) = w.started.take() {
                     w.base_secs += s.elapsed().as_secs_f64();
@@ -756,7 +758,7 @@ impl Clock {
     pub fn seek(&self, secs: f64, generation: u64) {
         match self {
             Clock::Audio { state, preroll, .. } => {
-                let mut st = state.lock().unwrap();
+                let mut st = held(state);
                 st.primed = !*preroll;
                 st.ended = false;
                 st.buf.clear();
@@ -767,7 +769,7 @@ impl Clock {
                 st.generation = generation;
             }
             Clock::Wall(w) => {
-                let mut w = w.lock().unwrap();
+                let mut w = held(w);
                 w.base_secs = secs;
                 w.started = None;
                 w.primed = false;
@@ -778,17 +780,17 @@ impl Clock {
     /// Start a wall clock that is waiting for its first frame.
     pub fn is_primed(&self) -> bool {
         match self {
-            Clock::Audio { state, .. } => state.lock().unwrap().primed,
-            Clock::Wall(w) => w.lock().unwrap().primed,
+            Clock::Audio { state, .. } => held(state).primed,
+            Clock::Wall(w) => held(w).primed,
         }
     }
 
     /// Let a clock held for pre-roll run.
     pub fn prime(&self) {
         match self {
-            Clock::Audio { state, .. } => state.lock().unwrap().primed = true,
+            Clock::Audio { state, .. } => held(state).primed = true,
             Clock::Wall(w) => {
-                let mut w = w.lock().unwrap();
+                let mut w = held(w);
                 if !w.primed {
                     w.primed = true;
                     if !w.paused {

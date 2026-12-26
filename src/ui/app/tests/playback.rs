@@ -321,3 +321,26 @@ fn an_entry_that_breaks_off_is_held_with_its_error(cx: &mut gpui::TestAppContext
     assert_eq!(view.read_with(vcx, |v, _| v.shown.error.clone()), None);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A thread of the player on screen dies: the window says so and holds
+/// the entry, and goes on ticking.
+#[gpui::test]
+fn a_player_whose_thread_dies_is_held_with_its_error(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let files = vec![fixture("video_only.mp4"), fixture("bframes_h264.mp4")];
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    tick_until(&view, vcx, "playback", |v| v.shown.player.is_some());
+    view.update_in(vcx, |v, _, _| {
+        let p = v.shown.player.as_mut().unwrap();
+        p.trip(1);
+        p.seek(0.1);
+    });
+    tick_until(&view, vcx, "the death to be noticed", |v| v.shown.ended);
+    for _ in 0..20 {
+        view.update_in(vcx, |v, window, cx| v.tick(window, cx));
+    }
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.tabs.current, Some(0), "the playlist did not move on");
+        assert_eq!(v.shown.error.as_deref(), Some("Playback stopped: the demux thread failed"));
+    });
+}

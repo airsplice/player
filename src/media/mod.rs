@@ -13,6 +13,14 @@ pub mod video;
 pub use player::{EARLY, Image, MediaInfo, Player, Source, Summary, Taken, VideoFrame, probe};
 pub use video::Picture;
 
+/// Lock `mutex` whether or not a thread panicked while it held it. The
+/// engine's locks guard plain values that are whole after any statement,
+/// so what a dead thread left is as good as any other state, and the
+/// threads that live on (the window's above all) must not die of it too.
+pub(crate) fn held<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// File extensions offered in the open dialog and accepted from folders.
 pub const MEDIA_EXTENSIONS: &[&str] = &[
     "mp3", "m4a", "m4b", "aac", "flac", "ogg", "oga", "opus", "wav", "wave", "aif", "aiff", "caf", "mka",

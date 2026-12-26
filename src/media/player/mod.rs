@@ -40,6 +40,7 @@ use symphonia::core::formats::TrackType;
 use symphonia::core::units::TimeBase;
 
 use super::audio::{AudioOutput, Clock, Converter};
+use super::held;
 pub use super::video::Picture;
 use super::picture::{self, Outline};
 use super::upscale;
@@ -157,6 +158,12 @@ struct Shared {
     /// read to its end), so whoever plays it should not carry on as if it
     /// had simply ended.
     failed: AtomicBool,
+    /// One of the player's threads died (a panic): nothing more will be
+    /// decoded, so the player counts as finished, with `error` set.
+    dead: AtomicBool,
+    /// Makes a thread panic, for tests: 1 the demux thread, 2 video, 3 picture.
+    #[cfg(test)]
+    trip: std::sync::atomic::AtomicU8,
     stop: AtomicBool,
     /// Largest size video can be shown at, `width << 32 | height`; 0 = unknown.
     output_limit: AtomicU64,
@@ -202,8 +209,21 @@ impl Shared {
     /// what follows it is usually its consequence.
     fn fail(&self, why: String) {
         if !self.failed.swap(true, Ordering::AcqRel) {
-            *self.error.lock().unwrap() = Some(why);
-            *self.error_until.lock().unwrap() = None;
+            *held(&self.error) = Some(why);
+            *held(&self.error_until) = None;
+        }
+    }
+    /// A guard for one of the player's threads to hold for as long as it
+    /// runs: if the thread dies of a panic, the player says so and counts
+    /// as finished, instead of waiting for ever for frames or an end that
+    /// will not come.
+    fn watch(&self, thread: &'static str) -> Watch<'_> {
+        Watch { shared: self, thread }
+    }
+    #[cfg(test)]
+    fn trip(&self, thread: u8) {
+        if self.trip.load(Ordering::Relaxed) == thread {
+            panic!("tripped by a test");
         }
     }
     fn current(&self) -> u64 {
@@ -211,6 +231,24 @@ impl Shared {
     }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// See `Shared::watch`.
+struct Watch<'a> {
+    shared: &'a Shared,
+    thread: &'static str,
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        log::error!("the {} thread died", self.thread);
+        self.shared.fail(format!("Playback stopped: the {} thread failed", self.thread));
+        self.shared.dead.store(true, Ordering::Release);
+        self.shared.frames_cv.notify_all();
     }
 }
 
@@ -258,6 +296,9 @@ impl Shared {
             error: Mutex::new(None),
             error_until: Mutex::new(None),
             failed: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            #[cfg(test)]
+            trip: std::sync::atomic::AtomicU8::new(0),
             stop: AtomicBool::new(false),
             output_limit: AtomicU64::new(0),
             max_frames: std::sync::atomic::AtomicUsize::new(MAX_QUEUED_FRAMES),
@@ -396,7 +437,7 @@ impl Player {
         let clock = Arc::new(match &audio_out {
             Some(out) => {
                 let preroll = video_track.is_some();
-                out.state.lock().unwrap().primed = !preroll;
+                held(&out.state).primed = !preroll;
                 Clock::Audio { state: out.state.clone(), rate: out.rate, preroll }
             }
             None => Clock::wall(),
@@ -500,14 +541,14 @@ impl Player {
             None => secs.max(0.0),
         };
         // Whatever takes frames waits until all of this is done.
-        let mut take = self.shared.take.lock().unwrap();
+        let mut take = held(&self.shared.take);
         let generation = self.shared.current() + 1;
         take.preroll_since = std::time::Instant::now();
         // Order matters: invalidate queued audio and frames under their
         // locks before publishing the new generation.
         self.clock.seek(secs, generation);
-        *self.shared.seek_target.lock().unwrap() = secs;
-        self.shared.frames.lock().unwrap().clear();
+        *held(&self.shared.seek_target) = secs;
+        held(&self.shared.frames).clear();
         self.shared.settled.store(false, Ordering::Relaxed);
         self.shared.generation.store(generation, Ordering::Release);
         self.shared.frames_cv.notify_all();
@@ -516,12 +557,12 @@ impl Player {
     /// The volume set last, when the file has sound playing to a device.
     #[cfg(test)]
     pub(crate) fn volume(&self) -> Option<f32> {
-        self.audio.as_ref().map(|out| out.state.lock().unwrap().volume)
+        self.audio.as_ref().map(|out| held(&out.state).volume)
     }
 
     pub fn set_volume(&self, volume: f32, muted: bool) {
         if let Some(out) = &self.audio {
-            let mut st = out.state.lock().unwrap();
+            let mut st = held(&out.state);
             st.volume = volume;
             st.muted = muted;
         }
@@ -541,7 +582,7 @@ impl Player {
         }
         // A decoder that was working ahead holds frames this would leave
         // in memory: re-cueing drops those too.
-        if background && self.paused && (self.read_ahead.is_some() || self.shared.frames.lock().unwrap().len() > limit) {
+        if background && self.paused && (self.read_ahead.is_some() || held(&self.shared.frames).len() > limit) {
             self.seek(self.position());
         }
         self.shared.frames_cv.notify_all();
@@ -565,7 +606,7 @@ impl Player {
         if self.shared.drawn_upscaling.load(Ordering::Relaxed) {
             return self.shared.draw_upscale.status();
         }
-        self.shared.upscale_status.lock().unwrap().clone()
+        held(&self.shared.upscale_status).clone()
     }
 
     /// Upscaling for frames upscaled where they are drawn (YUV video the
@@ -594,10 +635,10 @@ impl Player {
         {
             return None;
         }
-        let queued = self.shared.frames.lock().unwrap().iter().rev().find(|f| f.generation == generation).map(|f| f.pts);
-        let shown = self.shared.take.lock().unwrap().last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
+        let queued = held(&self.shared.frames).iter().rev().find(|f| f.generation == generation).map(|f| f.pts);
+        let shown = held(&self.shared.take).last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
         // Nothing decoded since the seek: the picture is held at the target.
-        let target = *self.shared.seek_target.lock().unwrap();
+        let target = *held(&self.shared.seek_target);
         let newest = queued.into_iter().chain(shown).fold(target, f64::max);
         (now - newest > FROZEN).then_some(now - newest)
     }
@@ -621,11 +662,11 @@ impl Player {
 
     /// Times the audio ran dry mid-stream so far.
     pub fn audio_dropouts(&self) -> u64 {
-        self.audio.as_ref().map_or(0, |o| o.state.lock().unwrap().dropouts)
+        self.audio.as_ref().map_or(0, |o| held(&o.state).dropouts)
     }
 
     pub fn levels(&self) -> [f32; 2] {
-        self.audio.as_ref().map_or([0.0; 2], |o| o.state.lock().unwrap().peak)
+        self.audio.as_ref().map_or([0.0; 2], |o| held(&o.state).peak)
     }
 
     /// The newest decoded frame whose time has come, dropping any older ones.
@@ -652,8 +693,8 @@ impl Player {
     }
 
     pub fn error(&self) -> Option<String> {
-        let error = self.shared.error.lock().unwrap().clone()?;
-        let until = *self.shared.error_until.lock().unwrap();
+        let error = held(&self.shared.error).clone()?;
+        let until = *held(&self.shared.error_until);
         if !self.failed() && until.is_some_and(|t| self.clock.now() >= t - SAME_TIME) {
             return None;
         }
@@ -661,13 +702,25 @@ impl Player {
     }
 
     /// Whether `error` is a failure playback did not get over: the file
-    /// could not be read to its end. What was read still plays out, and
-    /// the player then counts as finished, but it did not simply end.
+    /// could not be read to its end (what was read still plays out), or
+    /// one of the player's threads died. The player then counts as
+    /// finished, but it did not simply end.
     pub fn failed(&self) -> bool {
         self.shared.failed.load(Ordering::Acquire)
     }
 
+    /// Make one of the player's threads panic: 1 the demux thread, 2 video, 3 picture.
+    #[cfg(test)]
+    pub(crate) fn trip(&self, thread: u8) {
+        self.shared.trip.store(thread, Ordering::Relaxed);
+        self.shared.frames_cv.notify_all();
+    }
+
     pub fn is_finished(&self) -> bool {
+        // Nothing more will come from a thread that died.
+        if self.shared.dead.load(Ordering::Acquire) {
+            return true;
+        }
         match &self.picture {
             // A still shows for its set duration, or until the user moves on.
             Some(p) if p.is_still() => return self.still_secs.is_some_and(|d| self.clock.now() >= d - SAME_TIME),
@@ -679,10 +732,10 @@ impl Player {
         if self.shared.demux_done.load(Ordering::Acquire) != generation {
             return false;
         }
-        let audio_drained = self.audio.as_ref().is_none_or(|o| o.state.lock().unwrap().buf.is_empty());
+        let audio_drained = self.audio.as_ref().is_none_or(|o| held(&o.state).buf.is_empty());
         let video_drained = self.info.video.is_none()
             || (self.shared.video_done.load(Ordering::Acquire) == generation
-                && self.shared.frames.lock().unwrap().is_empty()
+                && held(&self.shared.frames).is_empty()
                 && self.last_frame_due());
         audio_drained && video_drained
     }
@@ -719,7 +772,7 @@ impl Source {
 
     pub fn set_volume(&self, volume: f32, muted: bool) {
         if let Some(state) = &self.audio {
-            let mut st = state.lock().unwrap();
+            let mut st = held(state);
             st.volume = volume;
             st.muted = muted;
         }
@@ -730,13 +783,13 @@ impl Source {
 /// ones; failing one, while the clock runs, the next frame if it is due
 /// within `ahead`.
 fn take_due(shared: &Shared, clock: &Clock, early: f64, ahead: f64) -> Taken {
-    let mut take = shared.take.lock().unwrap();
+    let mut take = held(&shared.take);
     let generation = shared.current();
-    let target = *shared.seek_target.lock().unwrap();
+    let target = *held(&shared.seek_target);
     if !clock.is_primed() {
         // Pre-roll: hold the clock until the frame for the start point
         // is decoded (bounded, so a broken stream cannot hang playback).
-        let ready = shared.frames.lock().unwrap().iter().any(|f| f.generation == generation && f.pts >= target - PREROLL_TOLERANCE);
+        let ready = held(&shared.frames).iter().any(|f| f.generation == generation && f.pts >= target - PREROLL_TOLERANCE);
         let gave_up = take.preroll_since.elapsed() > MAX_PREROLL || shared.video_done.load(Ordering::Acquire) == generation;
         if ready || gave_up {
             clock.prime();
@@ -748,7 +801,7 @@ fn take_due(shared: &Shared, clock: &Clock, early: f64, ahead: f64) -> Taken {
     // target are passed over by design and do not count.
     let running = clock.running().is_some();
     let mut lost = 0;
-    let mut frames = shared.frames.lock().unwrap();
+    let mut frames = held(&shared.frames);
     let mut best: Option<VideoFrame> = None;
     let last_shown = take.last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
     while let Some(front) = frames.front() {
@@ -813,7 +866,7 @@ impl Player {
     /// of its time (`Source::take`) has not been shown until then.
     fn last_frame_due(&self) -> bool {
         let generation = self.shared.current();
-        let last = self.shared.take.lock().unwrap().last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
+        let last = held(&self.shared.take).last_shown.filter(|(g, _)| *g == generation).map(|(_, pts)| pts);
         last.is_none_or(|pts| pts <= self.clock.now() + EARLY)
     }
 }
@@ -870,6 +923,40 @@ mod tests {
         assert!(!p.failed() && p.error().is_none(), "{:?}", p.error());
     }
 
+    fn within(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(secs);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(StdDuration::from_millis(5));
+        }
+    }
+
+    /// A panic on any of the player's threads ends playback with an error,
+    /// and whoever holds the player can still ask it anything.
+    #[test]
+    fn a_thread_that_dies_is_reported_and_the_player_counts_as_finished() {
+        for (file, thread, name) in [("video_only.mp4", 1, "demux"), ("video_only.mp4", 2, "video"), ("anim.gif", 3, "picture")] {
+            let path = if thread == 3 { picture::tests::animated_gif(&picture::tests::temp_dir("dies")) } else { fixture(file) };
+            let mut p = Player::open(&path, 0.0, true).unwrap();
+            assert!(!p.is_finished() && !p.failed(), "{name}: alive at first");
+            p.trip(thread);
+            // Something for the thread to do, so it comes round to dying.
+            p.seek(0.1);
+            within(name, 5, || {
+                p.take_frame();
+                p.is_finished()
+            });
+            assert!(p.failed(), "{name}");
+            assert_eq!(p.error(), Some(format!("Playback stopped: the {name} thread failed")));
+            // All that the window asks of a player still answers.
+            p.seek(0.2);
+            p.set_paused(true);
+            p.set_background(true);
+            let _ = (p.position(), p.take_frame(), p.video_behind(), p.upscale_status(), p.levels(), p.audio_dropouts(), p.lost_frames());
+            assert!(p.is_finished());
+        }
+    }
+
     /// The end of a file is not a read error in any container played.
     #[test]
     fn every_fixture_reads_to_its_end_without_an_error() {
@@ -891,7 +978,7 @@ mod tests {
 
     #[test]
     fn a_background_player_keeps_one_frame_queued_and_stays_cued() {
-        let queued = |p: &Player| p.shared.frames.lock().unwrap().len();
+        let queued = |p: &Player| held(&p.shared.frames).len();
         let within = |what: &str, budget_ms: u64, mut done: Box<dyn FnMut() -> bool + '_>| {
             let deadline = std::time::Instant::now() + StdDuration::from_millis(budget_ms);
             while !done() {

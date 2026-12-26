@@ -210,11 +210,14 @@ pub(super) fn video_thread(mut decoder: Box<dyn VideoDecoder>, rx: Receiver<Vide
     let ahead = decoder.read_ahead().is_some();
     // A message taken while giving packets ahead that was not one to give.
     let mut waiting: Option<VideoMsg> = None;
+    let _watch = shared.watch("video");
     loop {
         let Some(msg) = waiting.take().or_else(|| rx.recv().ok()) else { return };
         if shared.stopped() {
             return;
         }
+        #[cfg(test)]
+        shared.trip(2);
         match msg {
             VideoMsg::Packet { generation, pts, data } => {
                 if generation != shared.current() {
