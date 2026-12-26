@@ -114,6 +114,7 @@ fn a_playlists_name_is_what_its_outputs_share_as(cx: &mut gpui::TestAppContext) 
     view.update_in(vcx, |v, window, cx| v.clear_playlist(&ClearPlaylist, window, cx));
     assert_eq!(view.read_with(vcx, |v, _| (v.playlist.name.clone(), v.sharing.name.name.clone())), (None, "Airsplice Player".into()), "a cleared playlist has no name");
     view.update_in(vcx, |v, window, cx| v.add_paths(std::slice::from_ref(&file), window, cx));
+    vcx.run_until_parked();
     assert_eq!(view.read_with(vcx, |v, _| (v.playlist.name.clone(), v.sharing.name.name.clone())), (Some("stage".into()), "stage".into()));
     let _ = std::fs::remove_dir_all(dir);
 }

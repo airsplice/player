@@ -51,7 +51,11 @@ fn a_folder_in_the_playlist_follows_files_added_and_deleted(cx: &mut gpui::TestA
     });
 
     // Adding the folder again brings back what was removed, once.
-    view.update_in(cx, |v, window, cx| v.add_paths(std::slice::from_ref(&dir), window, cx));
+    view.update_in(cx, |v, window, cx| {
+        v.add_paths(std::slice::from_ref(&dir), window, cx);
+        assert_eq!(v.playlist.entries.len(), 3, "the folder is walked in the background, not here");
+    });
+    cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| names(v)), ["a.mp4", "d.mp4", "e.mp3", "c.mp4"]);
     let _ = std::fs::remove_dir_all(dir);
 }

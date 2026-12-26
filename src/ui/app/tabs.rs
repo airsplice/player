@@ -18,6 +18,22 @@ pub(super) struct Tab {
     /// Playback state of every tab except the active one, whose state lives
     /// in `MediaPlayer::shown`, which the rest of the UI reads.
     pub(super) parked: Option<Loaded>,
+    /// The open under way that fills this tab, while there is one: its
+    /// file is opened on a background thread and arrives when it is ready.
+    pub(super) opening: Option<TabOpening>,
+}
+
+/// A tab's file on its way (see `MediaPlayer::open_tab`).
+pub(super) struct TabOpening {
+    /// Which open this is (`MediaPlayer::opens` when it was asked for).
+    pub(super) seq: u64,
+    /// Where it starts: what the session saves for the tab until then.
+    pub(super) start_at: f64,
+    /// It replaces a file already open in the tab (the sound device
+    /// changed), and takes over where that one is when it arrives.
+    pub(super) reopen: bool,
+    /// Whether it plays when it arrives, if it is on screen by then.
+    pub(super) play: bool,
 }
 
 #[derive(Default)]
@@ -85,7 +101,7 @@ mod tests {
     use super::*;
 
     fn tabs(tracks: &[Option<usize>], active: usize) -> Tabs {
-        let open = tracks.iter().map(|&track| Tab { path: PathBuf::from("/a.mp4"), track, parked: None }).collect();
+        let open = tracks.iter().map(|&track| Tab { path: PathBuf::from("/a.mp4"), track, parked: None, opening: None }).collect();
         Tabs { open, active: Some(active), current: tracks[active] }
     }
 

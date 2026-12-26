@@ -62,6 +62,9 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
     view.update_in(vcx, |v, window, cx| {
         v.shown.player.as_mut().unwrap().seek(1.5);
         v.open_in_new_tab(1, window, cx);
+    });
+    vcx.run_until_parked();
+    view.update_in(vcx, |v, window, cx| {
         v.activate_tab(1, window, cx);
         v.shown.player.as_mut().unwrap().seek(0.8);
         v.save_session(true);
@@ -78,6 +81,21 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
         assert!((p.position() - 0.8).abs() < 0.01, "active tab at {}", p.position());
         let other = parked(v, 0).player.as_ref().unwrap();
         assert!((other.position() - 1.5).abs() < 0.01, "background tab at {}", other.position());
+    });
+    // Tabs are restored without waiting for their files. Saved again
+    // before a file has arrived (a quit straight after launch), a tab is
+    // where it was left, not at the start.
+    view.update_in(vcx, |v, window, cx| {
+        v.close_all_tabs(window);
+        v.restore_tabs(&[TabState { path: fixture("video_only.mp4"), position: 1.25 }], Some(0), window, cx);
+        assert!(v.shown.player.is_none(), "not opened on this thread");
+        let saved = v.snapshot(true);
+        assert_eq!((saved.position, saved.tabs[0].position, saved.active_tab), (1.25, 1.25, Some(0)));
+    });
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        let p = v.shown.player.as_ref().expect("on screen once it arrived");
+        assert!(p.is_paused() && (p.position() - 1.25).abs() < 0.01, "paused at {}", p.position());
     });
     let _ = std::fs::remove_dir_all(dir);
 }

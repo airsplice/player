@@ -47,7 +47,7 @@ and the OS or a bundled C library where it does not.
 |---|---|---|
 | UI (main) | GPUI | Runs every view and model. A ticker task on it wakes every few milliseconds (5 ms while video plays, 33 ms for sound only, 16 ms paused, 100 ms with nothing open, 8 ms during a dissolve) and calls `MediaPlayer::tick`, which hands the presenter what is on air and takes in what it has done. While video plays in a window the display is refreshing, the window picks its frame at each refresh (`MediaPlayer::refreshed`). Nothing sent to the outputs waits for this thread. |
 | presenter | `ui::presenter::Presenter` | While a file is on screen: takes each of its decoded frames as the file's clock says its time is coming (up to 24 ms ahead), starts the clock once the first frame is decoded, hands the mixer the scene stamped with the moment it is due, and steps a dissolve (the picture's opacity, and the equal-power crossfade of the two files' sound). Sleeps until the next frame's time is near: at most 4 ms while video plays, 5 ms paused. A dissolve's picture moves on with each frame, or every 16 ms between two stills; its sound is stepped every time the thread wakes. Frames more than a frame overdue (a clock that ran on, a decoder catching up) are taken no faster than the film runs, the newest that is due each time. |
-| background executor | GPUI | Opens the entry a play command asked for, and the entry preloaded (`ui::app::opening`); probes new playlist entries; writes playlist files. |
+| background executor | GPUI | Opens the entry a play command asked for, the entry preloaded and every tab's file (`ui::app::opening`); probes new playlist entries; reads what is added to the playlist (playlist files, folders); writes playlist files and the session; lists the sound devices for the settings. |
 | demux | `Player::open_sized` | Reads packets from the file, decodes audio and queues it for the device, and forwards video packets to the video thread. Seeks happen here. |
 | audio callback | cpal (CoreAudio, WASAPI, PulseAudio or ALSA) | Drains the audio queue into the device and advances the playback clock from the samples actually played. |
 | video | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA (on Linux 4:2:0 video stays as it is, for the GPU to convert), upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
@@ -145,9 +145,21 @@ arrives, so two Plays in quick succession end on the later one. A pause or
 play that arrives while a file is on its way applies to that file. The
 upcoming entry is preloaded the same way 1.5 s into each entry, kept
 paused on its first frame, and taken over without opening again when the
-playlist moves on to it. Tabs (opening one in the background, restoring a
-session's, reopening after the sound device changes) are still opened on
-the UI thread: the window waits for those, the outputs do not.
+playlist moves on to it. Tabs are opened the same way
+(`MediaPlayer::open_tab`): a tab opened in the background, the tabs of a
+restored session, and every tab with sound when the sound device changes.
+The tab is there at once and its file arrives when it is ready; one
+switched to meanwhile shows the file when it arrives, one closed or played
+into meanwhile drops it. On a device change the file plays on, on the old
+device, until the one opened on the new device takes over where it is.
+
+**Other work kept off the window's thread.** Adding to the playlist reads
+playlist files and walks folders on the background executor
+(`playlist::gather`), one lot at a time, and the entries join when that is
+done. The session is written there too (`Autosave::begin`), every two
+seconds at most; quitting writes it on the window's thread, after any
+write under way, and an older write that runs later does nothing. The
+sound devices are listed there while the settings are open.
 
 **Sharing.** The presenter hands the mixer the layers on air (and the
 intensity) when they change (`output::Shower::show`), each scene stamped

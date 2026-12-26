@@ -38,6 +38,39 @@ pub(super) struct Playlist {
     pub(super) collapsed: BTreeSet<PathBuf>,
 }
 
+/// What adding paths to the playlist takes from the disk, read off the
+/// window's thread (see [`gather`]).
+pub(super) struct Gathered {
+    /// Each path, absolute, with its dissolve length, and for a folder
+    /// the media files in it.
+    items: Vec<(PathBuf, Option<f32>, Option<folders::Listing>)>,
+    problems: Vec<String>,
+    /// The last playlist file's name, if one was opened.
+    name: Option<Option<String>>,
+    /// The playlist file opened last, if one was.
+    file: Option<Option<PathBuf>>,
+}
+
+/// Read what adding `paths` needs from the disk: playlist files are read
+/// for their entries, paths are made absolute, and folders are walked for
+/// the media in them. A folder can hold thousands of files on a slow
+/// drive, so this is for a background thread; [`Playlist::take_in`] then
+/// adds what it found.
+pub(super) fn gather(paths: &[PathBuf]) -> Gathered {
+    let playlist_file::Expanded { items, problems, name } = playlist_file::expand(paths);
+    let file = paths.iter().rev().find(|p| airsplice_file::is_airsplice_file(p) && p.is_file()).map(|file| std::fs::canonicalize(file).ok());
+    let items = items
+        .into_iter()
+        .map(|(p, dissolve)| {
+            // Absolute paths, so the saved session works from any directory.
+            let path = std::fs::canonicalize(&p).or_else(|_| std::path::absolute(&p)).unwrap_or(p);
+            let listing = path.is_dir().then(|| folders::list(&path));
+            (path, dissolve, listing)
+        })
+        .collect();
+    Gathered { items, problems, name, file }
+}
+
 /// A change a rescan made to the entries, in the order it made them, so
 /// whatever points at entries by number can follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,32 +80,26 @@ pub(super) enum Change {
 }
 
 impl Playlist {
-    /// Add `paths`: files, folders (followed from then on) and playlist
-    /// files (their entries, each with its dissolve length). What went
-    /// wrong reading playlist files, for the status bar.
-    pub(super) fn add(&mut self, paths: &[PathBuf]) -> Vec<String> {
-        let playlist_file::Expanded { items, problems, name } = playlist_file::expand(paths);
-        if let Some(file) = paths.iter().rev().find(|p| airsplice_file::is_airsplice_file(p) && p.is_file()) {
-            self.file = std::fs::canonicalize(file).ok();
+    /// Add what [`gather`] found: files, folders (followed from then on)
+    /// and the entries of playlist files, each with its dissolve length.
+    /// What went wrong reading playlist files, for the status bar.
+    pub(super) fn take_in(&mut self, gathered: Gathered) -> Vec<String> {
+        if let Some(file) = gathered.file {
+            self.file = file;
         }
         // Opening a playlist file brings its name.
-        if let Some(name) = name {
+        if let Some(name) = gathered.name {
             self.name = name;
         }
-        // Absolute paths, so the saved session works from any directory.
-        let absolute: Vec<(PathBuf, Option<f32>)> = items
-            .into_iter()
-            .map(|(p, d)| (std::fs::canonicalize(&p).or_else(|_| std::path::absolute(&p)).unwrap_or(p), d))
-            .collect();
         // A folder's files already listed (the folder added twice) are not
         // added again.
         let mut present: HashSet<PathBuf> = self.entries.iter().cloned().collect();
-        for (path, dissolve) in &absolute {
-            if path.is_dir() {
+        for (path, dissolve, listing) in gathered.items {
+            if let Some(listing) = listing {
                 // Adding a folder again brings back files removed from it.
-                self.removed_from_folders.retain(|p| !p.starts_with(path));
-                self.folders.add(path.clone());
-                for (file, stamp) in folders::list(path).unwrap_or_default() {
+                self.removed_from_folders.retain(|p| !p.starts_with(&path));
+                self.folders.add(path);
+                for (file, stamp) in listing.unwrap_or_default() {
                     // Still being written: the rescan this schedules adds it.
                     if !folders::settled(&stamp) {
                         self.folders.rescan_after(folders::SETTLE);
@@ -81,18 +108,18 @@ impl Playlist {
                     self.stamps.insert(file.clone(), stamp);
                     if present.insert(file.clone()) {
                         self.entries.push(file);
-                        self.entry_dissolve.push(*dissolve);
+                        self.entry_dissolve.push(dissolve);
                     }
                 }
             } else {
                 // A file named on its own is added even if already listed.
-                self.removed_from_folders.remove(path);
+                self.removed_from_folders.remove(&path);
                 present.insert(path.clone());
-                self.entries.push(path.clone());
-                self.entry_dissolve.push(*dissolve);
+                self.entries.push(path);
+                self.entry_dissolve.push(dissolve);
             }
         }
-        problems
+        gathered.problems
     }
 
     /// Insert an entry at `ix`, following the setting for its dissolve.
