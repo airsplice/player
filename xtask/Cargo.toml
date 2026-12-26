@@ -11,10 +11,10 @@ resvg = { version = "0.45", default-features = false }
 
 # `cargo xtask remote` writes OSC as Lighting does, and sends MIDI Show
 # Control through a virtual CoreMIDI port.
-airsplice-remote = { path = "../../common/crates/remote" }
-airsplice-midi = { path = "../../common/crates/midi" }
+airsplice-remote = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
+airsplice-midi = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 # and DMX as a desk does.
-airsplice-dmx = { path = "../../common/crates/dmx" }
+airsplice-dmx = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 
 [dev-dependencies]
 # The tests read the packets back with the player's own parsers.
