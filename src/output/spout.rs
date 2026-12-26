@@ -1,5 +1,5 @@
 //! Spout: the picture shared with other apps on this PC (see
-//! `crates/spout`).
+//! airsplice-spout).
 
 use super::{Picture, Sink};
 

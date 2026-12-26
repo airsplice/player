@@ -1,5 +1,5 @@
 //! Syphon: the picture shared with other apps on this Mac (see
-//! `crates/syphon`).
+//! airsplice-syphon).
 
 use super::{Picture, Sink};
 

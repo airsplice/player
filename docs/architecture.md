@@ -11,12 +11,13 @@ and the OS or a bundled C library where it does not.
 |---|---|---|
 | media | `src/media/` | The playback engine: demuxing, decoding, audio output and the clock, A/V sync, stills, upscaling. Knows nothing of windows. |
 | remote | `src/remote/` | Remote control: OSC, Art-Net and sACN (DMX), and MIDI Show Control listeners that turn packets into commands. |
+| remote messages | airsplice-common | OSC read and written, and MIDI Show Control read (`crates/remote`); MIDI inputs through CoreMIDI, the ALSA sequencer and WinMM (`crates/midi`). |
 | output | `src/output/` | Sharing: the mixer that composes what is on screen at a fixed size, and the Syphon, Spout and OMT outputs it feeds. |
-| omt | `crates/omt/` | OMT: sending, receiving, DNS-SD discovery, and the VMX encoder and decoder. Shared with airsplice-display. |
-| syphon | `crates/syphon/` | Syphon (macOS): a server, a client and the directory of servers, on CoreFoundation and IOSurface alone. Shared with airsplice-display. |
-| spout | `crates/spout/` | Spout (Windows): a sender and a receiver, on Direct3D 11 and Win32 alone. Shared with airsplice-display. |
+| omt | airsplice-common | OMT: sending, receiving, DNS-SD discovery, and the VMX encoder and decoder. |
+| syphon | airsplice-common | Syphon (macOS): a server, a client and the directory of servers, on CoreFoundation and IOSurface alone. |
+| spout | airsplice-common | Spout (Windows): a sender and a receiver, on Direct3D 11 and Win32 alone. |
 | ui | `src/ui/` | The window: views, models, key bindings, the session file, OS media controls, output windows. |
-| file | `crates/file/` | `.airsplice` files, the YAML documents Airsplice tools share. |
+| file | airsplice-common | `.airsplice` files, the YAML documents Airsplice tools share. |
 | vp8 | `crates/vp8/` | A pure-Rust VP8 decoder, bit-exact with libvpx. |
 | vendor | `vendor/` | Patched copies of upstream crates, wired in with `[patch.crates-io]`; each has a `PATCHED.md` saying what changed and why. |
 | xtask | `xtask/` | `cargo xtask`: the Docker builds and tests for Linux and the Raspberry Pi, and a tool that sends remote control to a running player. |
@@ -32,9 +33,10 @@ and the OS or a bundled C library where it does not.
 - `media` and `remote` do not depend on each other.
 - `output` depends on `media` for the sound bus (`media::bus`) only, and
   never on `ui`. The UI hands it pictures as `output::Pixels`.
-- `crates/file`, `crates/vp8`, `crates/omt`, `crates/syphon` and
-  `crates/spout` stand alone: they depend on nothing in this repository,
-  so other Airsplice tools can use them.
+- The file format, OMT, Syphon and Spout are crates of
+  [airsplice-common](https://github.com/airsplice/common), taken by tag, as the other Airsplice tools
+  take them. `crates/vp8` stands alone: it depends on nothing in this
+  repository.
 - `xtask` is not a default workspace member; plain `cargo test` does not
   build it. Its tests that read remote packets back use the player's own
   parsers from `airsplice_player::remote`.
@@ -202,9 +204,11 @@ transition button and its menu), `info`, `status_bar`, `picker`,
 `settings`, `remote_settings` and `sharing_settings`. `view/mod.rs` composes them and wires the
 actions. Views read the models and call back into `MediaPlayer`.
 
-Small reusable widgets (icon, icon button, slider, level meter, caret, tick
-box, one-line text) are in `src/ui/widgets.rs`; formatting of times, rates
-and file names is in `src/ui/format.rs`.
+The palette, the icons, and the icon, icon button and one-line text every
+Airsplice app shares come from `airsplice-ui` in the airsplice-common
+repository. Player's own small widgets (slider, level meter, caret, tick
+box) are in `src/ui/widgets.rs`; formatting of times, rates and file names
+is in `src/ui/format.rs`.
 
 The window's tests drive the real view through the real keymap on GPUI's
 test platform. They are in `src/ui/app/tests/`, one file per area, with
@@ -221,14 +225,15 @@ shared helpers in `tests/mod.rs`.
 | `src/ui/app/view/` | rendering, one file per region of the window |
 | `src/ui/app/tests/` | the window's tests on GPUI's test platform |
 | `src/ui/widgets.rs`, `src/ui/format.rs` | small widgets; formatting helpers |
-| `src/ui/` (other files) | theme, icons, session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
-| `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
+| `src/ui/` (other files) | session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
+| `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, what each OSC address and MSC command does, and the DMX channels |
+| airsplice-common's `crates/remote/`, `crates/midi/` | OSC and MSC messages read, and the MIDI inputs |
 | `src/output/mod.rs` | the mixer, the `Sink` trait, starting each output, and closing them on the setup thread |
 | `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
 | `src/output/video.rs` | the same for layers that are all video, kept as YUV planes |
 | `src/output/syphon.rs`, `omt.rs` | the Syphon and OMT outputs, on the shared crates |
 | `src/media/bus.rs` | the sound bus the device streams add to |
-| `crates/omt/`, `crates/syphon/`, `crates/spout/` | the protocols, sending and receiving |
+| airsplice-common's `crates/omt/`, `crates/syphon/`, `crates/spout/` | the protocols, sending and receiving |
 | `src/ui/app/sharing.rs` | the sharing settings and handing the presenter what is on air |
 | `src/ui/presenter.rs` | what is on air, on its own thread: taking frames in time, scenes for the mixer, the dissolve |
 | `src/ui/app/opening.rs` | opening files off the UI thread |
@@ -249,7 +254,7 @@ shared helpers in `tests/mod.rs`.
 | `src/media/mp4_timing.rs` | MP4 composition offsets and edit lists |
 | `src/media/picture.rs` | stills and animations: outlines, frame timing, decoding |
 | `src/media/upscale/` | MetalFX, and the FSR 1 compute shaders (`fsr1.wgsl`) |
-| `crates/file/` | `.airsplice` files, shared with other Airsplice tools |
+| airsplice-common's `crates/file/` | `.airsplice` files, shared with other Airsplice tools |
 | `crates/vp8/` | the VP8 decoder |
 | `vendor/` | patched upstream crates, each with a `PATCHED.md` |
 | `xtask/` | `cargo xtask`: the Docker builds for Linux and the Pi, and remote control for testing |

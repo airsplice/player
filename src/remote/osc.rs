@@ -14,47 +14,17 @@
 //!
 //! Buttons on control surfaces send 1 when pressed and 0 when released, so
 //! a lone 0 (or false) does nothing. Bundles run at once; their time tags
-//! are not waited for.
+//! are not waited for. Packets are read as `airsplice_remote::osc` reads
+//! them.
 
-use rosc::{OscPacket, OscType};
+use airsplice_remote::osc::{self, OscType, number, pressed};
 
 use super::{Command, EndMode};
 
 /// The commands in an OSC packet, in order; none if it is not OSC or not
 /// for us.
 pub fn commands(packet: &[u8]) -> Vec<Command> {
-    let mut out = Vec::new();
-    if let Ok((_, packet)) = rosc::decoder::decode_udp(packet) {
-        collect(packet, &mut out);
-    }
-    out
-}
-
-fn collect(packet: OscPacket, out: &mut Vec<Command>) {
-    match packet {
-        OscPacket::Message(m) => out.extend(command(&m.addr, &m.args)),
-        OscPacket::Bundle(b) => {
-            for p in b.content {
-                collect(p, out);
-            }
-        }
-    }
-}
-
-fn number(arg: Option<&OscType>) -> Option<f64> {
-    match arg? {
-        OscType::Int(v) => Some(*v as f64),
-        OscType::Long(v) => Some(*v as f64),
-        OscType::Float(v) => Some(*v as f64),
-        OscType::Double(v) => Some(*v),
-        OscType::Bool(v) => Some(*v as u8 as f64),
-        _ => None,
-    }
-}
-
-/// A trigger: no arguments, or a button's press (anything but 0).
-fn pressed(args: &[OscType]) -> bool {
-    args.is_empty() || number(args.first()).is_some_and(|v| v != 0.0)
+    osc::messages(packet).iter().filter_map(|m| command(&m.addr, &m.args)).collect()
 }
 
 /// A playlist entry number: a whole number from 1.
@@ -95,10 +65,10 @@ fn command(addr: &str, args: &[OscType]) -> Option<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rosc::{OscBundle, OscMessage, OscTime, encoder};
+    use airsplice_remote::osc::{OscBundle, OscMessage, OscPacket, OscTime};
 
     fn msg(addr: &str, args: Vec<OscType>) -> Vec<u8> {
-        encoder::encode(&OscPacket::Message(OscMessage { addr: addr.into(), args })).unwrap()
+        osc::message(addr, &args)
     }
 
     #[test]
@@ -153,7 +123,7 @@ mod tests {
                 OscPacket::Message(OscMessage { addr: "/airsplice/pause".into(), args: vec![] }),
             ],
         });
-        assert_eq!(commands(&encoder::encode(&bundle).unwrap()), vec![Command::Play(2), Command::Pause]);
+        assert_eq!(commands(&osc::encode(&bundle)), vec![Command::Play(2), Command::Pause]);
         assert_eq!(commands(b"not osc"), vec![]);
         assert_eq!(commands(&msg("/airsplice", vec![])), vec![]);
     }

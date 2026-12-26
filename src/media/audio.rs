@@ -2,8 +2,9 @@
 //! device's channel layout and sample rate.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -54,6 +55,14 @@ pub struct AudioState {
     /// outputs that carry sound (see `bus`).
     tap: super::bus::Cursor,
     tapped: Vec<f32>,
+    /// Which stream's callbacks count. A stream that was given up on plays
+    /// silence if its device comes back, so the queue is never drained
+    /// twice over.
+    stream: u64,
+    /// The stream being opened in place of a lost one. It takes over with
+    /// the second block it is asked for: a stream can open a second or two
+    /// before it plays, and the stand-in plays until then.
+    heir: Option<u64>,
 }
 
 impl AudioState {
@@ -77,6 +86,8 @@ impl AudioState {
             last_now: f64::NEG_INFINITY,
             tap: super::bus::Cursor::default(),
             tapped: Vec::new(),
+            stream: 0,
+            heir: None,
         }
     }
 
@@ -99,10 +110,51 @@ impl AudioState {
 }
 
 pub struct AudioOutput {
-    _stream: Stream,
+    /// The stream first opened; always there until this is dropped.
+    stream: Option<Stream>,
     pub state: Arc<Mutex<AudioState>>,
     pub rate: u32,
     pub channels: usize,
+    health: Arc<Health>,
+    supervisor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for AudioOutput {
+    fn drop(&mut self) {
+        self.health.stop.store(true, Ordering::Relaxed);
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.thread().unpark();
+            let _ = supervisor.join();
+        }
+        if self.health.first_lost.load(Ordering::Relaxed)
+            && let Some(stream) = self.stream.take()
+        {
+            discard(stream);
+        }
+    }
+}
+
+/// What the streams' callbacks tell the supervisor (see [`supervise`]).
+#[derive(Default)]
+struct Health {
+    /// One more than the serial of a stream that reported its device or
+    /// sound server gone; 0 when none has. Named, because the report can
+    /// land after that stream has already been given up on.
+    lost: AtomicU64,
+    /// It reported some other error and has not played a block since.
+    errored: AtomicBool,
+    /// The stream the output was first opened with has been given up on.
+    first_lost: AtomicBool,
+    /// The output is being dropped.
+    stop: AtomicBool,
+}
+
+/// Closes a stream whose device went away, out of everyone's way: closing
+/// one can wait for ever on a sound server that no longer answers for it
+/// (PulseAudio, after its sink is removed), and whoever closes it is about
+/// to open the next film.
+fn discard(stream: Stream) {
+    let _ = std::thread::Builder::new().name("audio-close".into()).spawn(move || drop(stream));
 }
 
 /// An audio output device the user can choose.
@@ -178,48 +230,18 @@ impl AudioOutput {
     /// [`output_devices`]), or the system default when that is `None` or
     /// not connected.
     pub fn open(device: Option<&str>, volume: f32, muted: bool) -> Result<Self> {
-        let host = cpal::default_host();
-        let device = output_device(&host, device)?;
-        let supported = device
-            .default_output_config()
-            .context("querying the default audio output config")?;
-        let format = supported.sample_format();
-        let buffer_range = *supported.buffer_size();
-        let mut config: StreamConfig = supported.into();
-        let rate = config.sample_rate;
-        let channels = config.channels as usize;
-        // Ask for ~20 ms device buffers. Some backends default to seconds
-        // (ALSA through PulseAudio: ~2 s), which delays the start and, if
-        // uncompensated, desyncs video.
-        let small = match buffer_range {
-            SupportedBufferSize::Range { min, max } => Some(BufferSize::Fixed((rate / 50).clamp(min, max))),
-            SupportedBufferSize::Unknown => None,
+        let state = Arc::new(Mutex::new(AudioState::new(volume, muted, VecDeque::new())));
+        let health = Arc::new(Health::default());
+        let (stream, rate, channels) = start(device, None, &state, &health, 0)?;
+        state.lock().unwrap().buf.reserve(rate as usize * channels);
+        let supervisor = {
+            let (state, health, device) = (state.clone(), health.clone(), device.map(str::to_owned));
+            std::thread::Builder::new()
+                .name("audio-supervisor".into())
+                .spawn(move || supervise(&state, &health, device.as_deref(), rate, channels))
+                .context("starting the audio supervisor")?
         };
-
-        let state = Arc::new(Mutex::new(AudioState::new(volume, muted, VecDeque::with_capacity(rate as usize * channels))));
-
-        let build_with = |config: &StreamConfig| match format {
-            SampleFormat::F32 => build::<f32>(&device, config, state.clone()),
-            SampleFormat::I16 => build::<i16>(&device, config, state.clone()),
-            SampleFormat::I32 => build::<i32>(&device, config, state.clone()),
-            SampleFormat::U16 => build::<u16>(&device, config, state.clone()),
-            SampleFormat::F64 => build::<f64>(&device, config, state.clone()),
-            other => Err(anyhow!("unsupported audio device sample format {other:?}")),
-        };
-        let stream = match small {
-            Some(size) => {
-                let default_size = std::mem::replace(&mut config.buffer_size, size);
-                build_with(&config).or_else(|e| {
-                    log::info!("audio device refused a small buffer ({e:#}); using its default");
-                    config.buffer_size = default_size;
-                    build_with(&config)
-                })
-            }
-            None => build_with(&config),
-        }?;
-        stream.play().context("starting audio output")?;
-
-        Ok(Self { _stream: stream, state, rate, channels })
+        Ok(Self { stream: Some(stream), state, rate, channels, health, supervisor: Some(supervisor) })
     }
 
     /// Seconds of audio the producer may keep queued ahead of the device.
@@ -228,30 +250,372 @@ impl AudioOutput {
     }
 }
 
-fn build<T>(device: &cpal::Device, config: &StreamConfig, state: Arc<Mutex<AudioState>>) -> Result<Stream>
+/// Open the output `device` names (see [`output_device`]) and start a
+/// stream on it that plays `state`'s queue while `state.stream` is
+/// `serial`. `queue` is the sample rate and channel count of a queue
+/// already being filled, for a stream that takes it over: the device is
+/// opened so if it can be, and as it likes with the sound converted on its
+/// way out if not (a 44.1 kHz interface in place of a 48 kHz one). Without
+/// `queue` the device's own rate and layout are used. Returns the stream
+/// with the rate and channel count its queue is in.
+fn start(
+    device: Option<&str>,
+    queue: Option<(u32, usize)>,
+    state: &Arc<Mutex<AudioState>>,
+    health: &Arc<Health>,
+    serial: u64,
+) -> Result<(Stream, u32, usize)> {
+    let host = cpal::default_host();
+    let device = output_device(&host, device)?;
+    let own = device
+        .default_output_config()
+        .context("querying the default audio output config")?;
+    let Some((rate, channels)) = queue else {
+        return start_as(&device, own, None, state, health, serial);
+    };
+    if let Some(same) = as_queue(&device, &own, rate, channels) {
+        match start_as(&device, same, None, state, health, serial) {
+            Ok(started) => return Ok(started),
+            Err(e) => log::info!("audio output does not open at {rate} Hz with {channels} channels ({e:#})"),
+        }
+    }
+    log::warn!("audio output plays at {} Hz with {} channels; converting from {rate} Hz with {channels}", own.sample_rate(), own.channels());
+    let (stream, ..) = start_as(&device, own, Some((rate, channels)), state, health, serial)?;
+    Ok((stream, rate, channels))
+}
+
+/// How `device` is opened at `rate` with `channels`, if it says it can be:
+/// in the sample format it prefers, if it has the choice.
+fn as_queue(device: &cpal::Device, own: &cpal::SupportedStreamConfig, rate: u32, channels: usize) -> Option<cpal::SupportedStreamConfig> {
+    if own.sample_rate() == rate && own.channels() as usize == channels {
+        return Some(*own);
+    }
+    let able: Vec<_> = device
+        .supported_output_configs()
+        .ok()?
+        .filter(|range| range.channels() as usize == channels)
+        .filter_map(|range| range.try_with_sample_rate(rate))
+        .collect();
+    able.iter().find(|config| config.sample_format() == own.sample_format()).or(able.first()).copied()
+}
+
+/// Start a stream on `device` as `supported` describes. `queue`, when the
+/// queue it plays is in another rate or layout than that.
+fn start_as(
+    device: &cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    queue: Option<(u32, usize)>,
+    state: &Arc<Mutex<AudioState>>,
+    health: &Arc<Health>,
+    serial: u64,
+) -> Result<(Stream, u32, usize)> {
+    let format = supported.sample_format();
+    let buffer_range = *supported.buffer_size();
+    let mut config: StreamConfig = supported.into();
+    let rate = config.sample_rate;
+    let channels = config.channels as usize;
+    // Ask for ~20 ms device buffers. Some backends default to seconds
+    // (ALSA through PulseAudio: ~2 s), which delays the start and, if
+    // uncompensated, desyncs video.
+    let small = match buffer_range {
+        SupportedBufferSize::Range { min, max } => Some(BufferSize::Fixed((rate / 50).clamp(min, max))),
+        SupportedBufferSize::Unknown => None,
+    };
+
+    let build_with = |config: &StreamConfig| match format {
+        SampleFormat::F32 => build::<f32>(device, config, queue, state.clone(), health.clone(), serial),
+        SampleFormat::I16 => build::<i16>(device, config, queue, state.clone(), health.clone(), serial),
+        SampleFormat::I32 => build::<i32>(device, config, queue, state.clone(), health.clone(), serial),
+        SampleFormat::U16 => build::<u16>(device, config, queue, state.clone(), health.clone(), serial),
+        SampleFormat::F64 => build::<f64>(device, config, queue, state.clone(), health.clone(), serial),
+        other => Err(anyhow!("unsupported audio device sample format {other:?}")),
+    };
+    let stream = match small {
+        Some(size) => {
+            let default_size = std::mem::replace(&mut config.buffer_size, size);
+            build_with(&config).or_else(|e| {
+                log::info!("audio device refused a small buffer ({e:#}); using its default");
+                config.buffer_size = default_size;
+                build_with(&config)
+            })
+        }
+        None => build_with(&config),
+    }?;
+    stream.play().context("starting audio output")?;
+    Ok((stream, rate, channels))
+}
+
+fn build<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    queue: Option<(u32, usize)>,
+    state: Arc<Mutex<AudioState>>,
+    health: Arc<Health>,
+    serial: u64,
+) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let rate = config.sample_rate as f64;
-    let bus = super::bus::bus();
+    let rate = config.sample_rate;
+    let mut adapter = match queue {
+        Some((queue_rate, queue_channels)) => Some(Adapter::new(queue_rate, queue_channels, rate, channels)?),
+        None => None,
+    };
+    let errors = (state.clone(), health.clone());
+    let mut asked = 0u32;
     let stream = device.build_output_stream(
         *config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
             let latency = ts.playback.duration_since(ts.callback);
             let mut st = state.lock().unwrap();
-            st.latency_frames = (latency.as_secs_f64() * rate) as u64;
-            fill(&mut st, out, channels, bus.is_on());
-            if bus.is_on() {
-                let st = &mut *st;
-                bus.add(&mut st.tap, rate as u32, channels, &st.tapped, Instant::now() + latency);
+            // A sound server can ask for one block as a stream opens and
+            // the next a second or two later, when it starts for real.
+            if st.heir == Some(serial) && asked > 0 {
+                (st.stream, st.heir) = (serial, None);
+            }
+            asked = asked.saturating_add(1);
+            if st.stream != serial {
+                out.fill(T::from_sample(0.0f32));
+                return;
+            }
+            health.errored.store(false, Ordering::Relaxed);
+            match &mut adapter {
+                Some(adapter) => adapter.play(&mut st, out, latency),
+                None => play(&mut st, out, channels, rate, latency),
             }
         },
-        |err| log::error!("audio stream error: {err}"),
+        move |err| {
+            log::error!("audio stream error: {err}");
+            let (state, health) = &errors;
+            if state.lock().unwrap().stream != serial {
+                return;
+            }
+            use cpal::ErrorKind::{DeviceChanged, DeviceNotAvailable, HostUnavailable, RealtimeDenied, StreamInvalidated, Xrun};
+            match err.kind() {
+                // Heard as a gap at worst; the stream carries on.
+                Xrun | RealtimeDenied => {}
+                DeviceNotAvailable | StreamInvalidated | HostUnavailable | DeviceChanged => health.lost.store(serial + 1, Ordering::Relaxed),
+                // Lost only if it then plays nothing more.
+                _ => health.errored.store(true, Ordering::Relaxed),
+            }
+        },
         None,
     )?;
     Ok(stream)
+}
+
+/// One block for the device, or for nothing at all while the device is
+/// lost: plays the queue into `out`, moves the clock, and puts what was
+/// played on the sound bus for outputs that carry sound.
+fn play<T>(st: &mut AudioState, out: &mut [T], channels: usize, rate: u32, latency: Duration)
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let bus = super::bus::bus();
+    st.latency_frames = (latency.as_secs_f64() * rate as f64) as u64;
+    fill(st, out, channels, bus.is_on());
+    if bus.is_on() {
+        bus.add(&mut st.tap, rate, channels, &st.tapped, Instant::now() + latency);
+    }
+}
+
+/// Plays a queue that is in one sample rate and layout through a device
+/// that takes another: the device a lost output is opened on again need
+/// not be like the one the film was opened for. The queue is played a
+/// block at a time, as a device like the first would, so the clock and the
+/// sound bus see no difference; the blocks are converted and handed out as
+/// the device asks.
+struct Adapter {
+    converter: Converter,
+    queue_rate: u32,
+    queue_channels: usize,
+    rate: u32,
+    channels: usize,
+    block: Vec<f32>,
+    converted: Vec<f32>,
+    /// Converted sound the device has not asked for yet.
+    ready: VecDeque<f32>,
+}
+
+impl Adapter {
+    fn new(queue_rate: u32, queue_channels: usize, rate: u32, channels: usize) -> Result<Self> {
+        let converter = Converter::new(queue_rate, queue_channels, rate, channels)?;
+        Ok(Adapter { converter, queue_rate, queue_channels, rate, channels, block: Vec::new(), converted: Vec::new(), ready: VecDeque::new() })
+    }
+
+    fn play<T>(&mut self, st: &mut AudioState, out: &mut [T], latency: Duration)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        // Enough blocks for any ratio of rates; a converter that gives
+        // nothing back must not hold the device's thread.
+        let mut blocks = 8 + out.len() / self.channels / 32;
+        while self.ready.len() < out.len() && blocks > 0 {
+            blocks -= 1;
+            self.block.clear();
+            self.block.resize(CHUNK * self.queue_channels, 0.0);
+            let waiting = Duration::from_secs_f64((self.ready.len() / self.channels) as f64 / self.rate as f64);
+            play(st, &mut self.block, self.queue_channels, self.queue_rate, latency + waiting);
+            self.converted.clear();
+            self.converter.push(&self.block, &mut self.converted);
+            self.ready.extend(&self.converted);
+        }
+        for slot in out {
+            *slot = T::from_sample(self.ready.pop_front().unwrap_or(0.0));
+        }
+    }
+}
+
+/// How often a lost output is tried again.
+const RETRY: Duration = Duration::from_secs(1);
+/// How often the queue is played to nothing while the output is lost. The
+/// clock runs on between blocks, so this need only be shorter than a
+/// device's own blocks.
+const STAND_IN_BLOCK: Duration = Duration::from_millis(10);
+/// The most time one stand-in block makes up for, so a stall here (the
+/// whole process stopped, say) is not played back as a burst.
+const STAND_IN_MOST: Duration = Duration::from_millis(100);
+/// A stream that reported an error and has played nothing for this long
+/// counts as lost.
+const SILENT: Duration = Duration::from_secs(1);
+/// How long a stream opened in place of a lost one has to start playing
+/// before another is tried.
+const SLOW_START: Duration = Duration::from_secs(5);
+
+/// Plays the queue to nothing, at the device's rate, while there is no
+/// device: the clock, the meters and the sound bus all carry on, so the
+/// picture keeps moving and outputs that carry sound still have it.
+struct StandIn {
+    /// What `AudioState::stream` is while this plays.
+    serial: u64,
+    last: Instant,
+    /// The part of a frame the last block left over.
+    carry: f64,
+    scratch: Vec<f32>,
+    next_try: Instant,
+    /// A reopening under way, on its own thread: finding a device can take
+    /// a while, and the queue must be played meanwhile.
+    attempt: Option<mpsc::Receiver<Result<Stream>>>,
+    /// The stream that opened, and when, until it takes over.
+    opened: Option<(Stream, Instant)>,
+    /// The last reason reopening failed, so it is logged once, not every second.
+    why: String,
+}
+
+impl StandIn {
+    fn new(serial: u64, now: Instant) -> Self {
+        StandIn { serial, last: now, carry: 0.0, scratch: Vec::new(), next_try: now, attempt: None, opened: None, why: String::new() }
+    }
+
+    fn play(&mut self, st: &mut AudioState, now: Instant, rate: u32, channels: usize) {
+        let elapsed = now.saturating_duration_since(self.last).min(STAND_IN_MOST);
+        self.last = now;
+        let frames = elapsed.as_secs_f64() * rate as f64 + self.carry;
+        self.carry = frames.fract();
+        self.scratch.clear();
+        self.scratch.resize(frames as usize * channels, 0.0);
+        if !self.scratch.is_empty() {
+            play(st, &mut self.scratch, channels, rate, Duration::ZERO);
+        }
+    }
+}
+
+/// Watches over an output for as long as it is open. When its device or
+/// sound server goes away (an interface unplugged, a sound server
+/// restarted, a client dropped for being slow), the stream stops asking
+/// for sound, and with it the clock everything is timed by would stop. So
+/// from then on the queue is played to nothing here, in real time, and
+/// once a second the output is opened again: the device asked for if it is
+/// back, else the system's default, at the rate and layout the queue is
+/// already in. When that works the new stream takes over where the
+/// stand-in was, once it is being asked for sound steadily.
+fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Option<&str>, rate: u32, channels: usize) {
+    // A stream opened here, in place of the first, which its owner keeps.
+    let mut reopened: Option<Stream> = None;
+    let mut standing: Option<StandIn> = None;
+    // Every stream and stand-in has its own; the first stream's is 0.
+    let mut serials = 0u64;
+    let mut last_tick = Instant::now();
+    loop {
+        std::thread::park_timeout(if standing.is_some() { STAND_IN_BLOCK } else { STAND_IN_MOST });
+        if health.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        // Not just woken from a stall of its own, in which the stream
+        // will have played nothing either.
+        let awake = now.saturating_duration_since(last_tick) < SILENT / 2;
+        last_tick = now;
+        let Some(stand_in) = &mut standing else {
+            let (playing, last_fill) = {
+                let st = state.lock().unwrap();
+                (st.stream, st.last_fill)
+            };
+            let silent = || last_fill.is_some_and(|at| now.saturating_duration_since(at) > SILENT);
+            if health.lost.swap(0, Ordering::Relaxed) == playing + 1 || (awake && health.errored.load(Ordering::Relaxed) && silent()) {
+                log::warn!("audio output lost; playing on without it until it can be opened again");
+                serials += 1;
+                state.lock().unwrap().stream = serials;
+                health.errored.store(false, Ordering::Relaxed);
+                match reopened.take() {
+                    Some(stream) => discard(stream),
+                    None => health.first_lost.store(true, Ordering::Relaxed),
+                }
+                standing = Some(StandIn::new(serials, now));
+            }
+            continue;
+        };
+        match stand_in.attempt.as_ref().map(|result| result.try_recv()) {
+            Some(Ok(Ok(stream))) => (stand_in.attempt, stand_in.opened) = (None, Some((stream, now))),
+            Some(Ok(Err(e))) => {
+                let why = format!("{e:#}");
+                if why != stand_in.why {
+                    log::warn!("audio output not opened again yet: {why}");
+                    stand_in.why = why;
+                }
+                (stand_in.attempt, stand_in.next_try) = (None, now + RETRY);
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => (stand_in.attempt, stand_in.next_try) = (None, now + RETRY),
+            Some(Err(mpsc::TryRecvError::Empty)) => {}
+            None if stand_in.opened.is_none() && now >= stand_in.next_try => {
+                let (tx, rx) = mpsc::channel();
+                let (state, health, device) = (state.clone(), health.clone(), device.map(str::to_owned));
+                serials += 1;
+                let serial = serials;
+                state.lock().unwrap().heir = Some(serial);
+                let spawned = std::thread::Builder::new().name("audio-reopen".into()).spawn(move || {
+                    let opened = start(device.as_deref(), Some((rate, channels)), &state, &health, serial);
+                    let _ = tx.send(opened.map(|(stream, ..)| stream));
+                });
+                match spawned {
+                    Ok(_) => stand_in.attempt = Some(rx),
+                    Err(_) => stand_in.next_try = now + RETRY,
+                }
+            }
+            None => {}
+        }
+        let mut st = state.lock().unwrap();
+        if st.stream == stand_in.serial {
+            stand_in.play(&mut st, now, rate, channels);
+            drop(st);
+            // Opened, yet it asks for nothing: try another.
+            if stand_in.opened.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) > SLOW_START) {
+                log::warn!("audio output opened again but does not play; trying once more");
+                if let Some((stream, _)) = stand_in.opened.take() {
+                    discard(stream);
+                }
+                stand_in.next_try = now + RETRY;
+            }
+        } else if let Some((stream, _)) = stand_in.opened.take() {
+            // It has taken over.
+            drop(st);
+            log::warn!("audio output opened again");
+            drop(reopened.replace(stream));
+            standing = None;
+        }
+    }
 }
 
 /// One device callback's worth of samples: drains the queue into `out`,
@@ -564,6 +928,106 @@ mod alsa_list_tests {
         ];
         let kept: Vec<_> = listed.into_iter().filter(|id| is_alsa_output(id)).collect();
         assert_eq!(kept, ["plughw:CARD=vc4hdmi0,DEV=0", "plughw:CARD=vc4hdmi1,DEV=0"]);
+    }
+}
+
+#[cfg(test)]
+mod lost_output_tests {
+    use super::*;
+
+    /// With no device asking for sound, the stand-in plays the queue in
+    /// real time: the clock runs and the decoder's queue drains.
+    #[test]
+    fn the_clock_runs_on_while_the_output_is_lost() {
+        let ms = Duration::from_millis;
+        let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.1, 48_000 * 2).collect());
+        let t0 = Instant::now();
+        let mut stand_in = StandIn::new(1, t0);
+        for tick in 1..=50 {
+            stand_in.play(&mut st, t0 + ms(10 * tick), 48_000, 2);
+        }
+        assert_eq!(st.consumed_frames, 24_000, "half a second played");
+        assert_eq!(st.buf.len(), 48_000);
+        assert_eq!(st.latency_frames, 0, "nothing waits in a device");
+        // Between blocks the clock runs on by at most the last one.
+        let now = st.now_at(48_000, t0 + ms(500));
+        assert!((0.5..=0.5101).contains(&now), "{now}");
+        assert_eq!(st.dropouts, 0);
+    }
+
+    /// Odd tick lengths lose no part of a frame, and a stall is not made
+    /// up for in one burst.
+    #[test]
+    fn the_stand_in_keeps_time_across_uneven_ticks() {
+        let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.1, 44_100 * 4).collect());
+        let t0 = Instant::now();
+        let mut stand_in = StandIn::new(1, t0);
+        for tick in 1..=300u64 {
+            stand_in.play(&mut st, t0 + Duration::from_micros(3_333 * tick), 44_100, 2);
+        }
+        let expected = 44_100.0 * 0.9999;
+        assert!((st.consumed_frames as f64 - expected).abs() <= 1.0, "{}", st.consumed_frames);
+        let before = st.consumed_frames;
+        stand_in.play(&mut st, t0 + Duration::from_secs(10), 44_100, 2);
+        assert_eq!(st.consumed_frames - before, 4_410, "at most a tenth of a second at once");
+    }
+
+    /// The pause and the wait for a first picture hold the stand-in's
+    /// clock as they hold a device's.
+    #[test]
+    fn the_stand_in_holds_while_paused() {
+        let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.1, 9_600).collect());
+        st.paused = true;
+        let t0 = Instant::now();
+        let mut stand_in = StandIn::new(1, t0);
+        stand_in.play(&mut st, t0 + Duration::from_millis(50), 48_000, 2);
+        assert_eq!((st.consumed_frames, st.buf.len()), (0, 9_600));
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+
+    /// A queue filled for a 48 kHz stereo device plays through a 44.1 kHz
+    /// mono one: the same sound, with the clock moving at the queue's rate.
+    #[test]
+    fn a_queue_plays_through_a_device_of_another_rate_and_layout() {
+        let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.5, 48_000 * 2 * 2).collect());
+        let mut adapter = Adapter::new(48_000, 2, 44_100, 1).unwrap();
+        let mut out = [0.0f32; 441];
+        for _ in 0..100 {
+            adapter.play(&mut st, &mut out, Duration::ZERO);
+        }
+        // A second of the device's time is a second of the queue's, give
+        // or take the blocks converted ahead.
+        let played = st.consumed_frames as f64;
+        assert!((48_000.0..48_000.0 + 4.0 * CHUNK as f64).contains(&played), "{played}");
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 0.01), "{out:?}");
+        assert_eq!(st.dropouts, 0);
+    }
+
+    /// The same rate with more channels needs no resampling.
+    #[test]
+    fn a_stereo_queue_plays_through_a_surround_device() {
+        let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.5, 48_000 * 2).collect());
+        let mut adapter = Adapter::new(48_000, 2, 48_000, 6).unwrap();
+        let mut out = [1.0f32; 480 * 6];
+        adapter.play(&mut st, &mut out, Duration::ZERO);
+        assert_eq!(out[..6], [0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(st.consumed_frames, CHUNK as u64, "a block of the queue");
+    }
+
+    /// Paused, the device gets silence and the clock holds.
+    #[test]
+    fn a_pause_reaches_the_device() {
+        let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.5, 48_000 * 2).collect());
+        st.paused = true;
+        let mut adapter = Adapter::new(48_000, 2, 44_100, 2).unwrap();
+        let mut out = [1.0f32; 882];
+        adapter.play(&mut st, &mut out, Duration::ZERO);
+        assert!(out.iter().all(|s| *s == 0.0));
+        assert_eq!(st.consumed_frames, 0);
     }
 }
 

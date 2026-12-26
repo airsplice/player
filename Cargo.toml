@@ -6,10 +6,10 @@ description = "A cross-platform media player built on GPUI and pure-Rust decoder
 license = "Apache-2.0"
 
 [workspace]
-members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crates/syphon", "xtask"]
+members = [".", "crates/vp8", "xtask"]
 # Plain `cargo test` (local, Docker, the Pi test bundle) also checks the
 # decoders. xtask is the build tool, run with `cargo xtask`.
-default-members = [".", "crates/vp8", "crates/file", "crates/spout", "crates/omt", "crates/syphon"]
+default-members = [".", "crates/vp8"]
 
 [dependencies]
 # UI: GPUI, a GPU-accelerated UI framework.
@@ -33,8 +33,14 @@ image = { version = "0.25.1", default-features = false, features = ["png", "jpeg
 gif = "0.14"
 # VP8 video: our own decoder (crates/vp8).
 airsplice-vp8 = { path = "crates/vp8" }
-# .airsplice playlist files (crates/file).
-airsplice-file = { path = "crates/file" }
+# Art-Net and sACN packets (airsplice-common).
+airsplice-dmx = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
+# .airsplice playlist files (airsplice-common).
+airsplice-file = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
+# The palette, icons and small components the apps share, the macOS screen
+# covering, and the allocator setting.
+airsplice-ui = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
+airsplice-memory = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 rayon = "1.10"
 anyhow = "1"
 log = "0.4"
@@ -54,16 +60,19 @@ notify = "8"
 # Direct3D 12 backend does not compile; CI's Windows job catches it.
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
 pollster = "1"
-# Remote control: OSC messages, and DMX over Art-Net and sACN (parsed in
-# src/remote). socket2 shares the listening ports with other show software
-# on the same machine; if-addrs lists the network interfaces, so sACN's
-# multicast is joined on each one and not just the default.
-rosc = "0.11.4"
+# Remote control: OSC messages and MIDI Show Control (read in
+# airsplice-remote, mapped in src/remote), MIDI in (airsplice-midi), and
+# DMX over Art-Net and sACN (parsed in src/remote). socket2 shares the
+# listening ports with other show software on the same machine; if-addrs
+# lists the network interfaces, so sACN's multicast is joined on each one
+# and not just the default.
+airsplice-remote = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
+airsplice-midi = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 socket2 = { version = "0.6.5", features = ["all"] }
 if-addrs = "0.15.0"
 async-channel = "2.5.0"
-# OMT output (crates/omt).
-airsplice-omt = { path = "crates/omt" }
+# OMT output (airsplice-common).
+airsplice-omt = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 
 [profile.dev]
 # This crate too: per-pixel work and the image crate's generic code (built
@@ -95,19 +104,12 @@ nix = { version = "0.28", features = ["ioctl"] }
 # protocol), pure Rust: its outputs are the user's real sinks, one per HDMI
 # port, where raw ALSA lists a dozen aliases. ALSA remains the fallback.
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
-# MIDI Show Control input through the ALSA sequencer. The alsa crate cpal
-# already links: midir, the usual MIDI crate, wants an older one on Linux
-# and a newer core-foundation than GPUI's on macOS, so src/remote/midi
-# talks to each OS directly.
-alsa = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # The window handle souvlaki needs for Windows media controls.
 raw-window-handle = "0.6"
-# MIDI Show Control input through WinMM.
-windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_Media_Audio"] }
-# Spout output (crates/spout).
-airsplice-spout = { path = "crates/spout" }
+# Spout output (airsplice-common).
+airsplice-spout = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 
 # The Windows exe's icon and title: see build.rs.
 [target.'cfg(windows)'.build-dependencies]
@@ -124,17 +126,17 @@ objc2-core-video = "0.3.2"
 objc2-core-foundation = "0.3.2"
 # The output windows' native window, to place them over the menu bar.
 raw-window-handle = "0.6"
-# Syphon output (crates/syphon).
-airsplice-syphon = { path = "crates/syphon" }
+# Syphon output (airsplice-common).
+airsplice-syphon = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 # Real-time upscaling with MetalFX, the system's GPU upscaler.
 objc2 = "0.6"
 objc2-metal = "0.3.2"
 objc2-metal-fx = "0.3.2"
-# MIDI Show Control input through CoreMIDI (0.8: 0.9 needs a newer
-# core-foundation than GPUI's).
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# A MIDI desk on a virtual CoreMIDI source, for src/remote's tests (0.8:
+# 0.9 needs a newer core-foundation than GPUI's).
 coremidi = "0.8"
-# Runs the MIDI thread's run loop, so CoreMIDI notices new sources.
-core-foundation-sys = "0.8"
 
 [dev-dependencies]
 gpui = { version = "0.2.2", features = ["test-support"] }
@@ -145,8 +147,9 @@ usvg = "0.45"
 symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }
 # Decodes 5.1 and 7.1 AAC-LC; see vendor/symphonia-codec-aac/PATCHED.md.
 symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
-# Builds on Linux with current libc; see vendor/xattr/PATCHED.md.
-xattr = { path = "vendor/xattr" }
+# Builds on Linux with current libc; see vendor/xattr/PATCHED.md in
+# airsplice-common.
+xattr = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
 # Parses 4K wavefront HEVC streams; see vendor/cros-codecs/PATCHED.md.
 cros-codecs = { path = "vendor/cros-codecs" }
 # Draws 4:2:0 video on the GPU on Linux; see vendor/gpui/PATCHED.md.

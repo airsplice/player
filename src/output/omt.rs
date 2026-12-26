@@ -1,4 +1,4 @@
-//! OMT: the picture and sound over the network (see `crates/omt`).
+//! OMT: the picture and sound over the network (see airsplice-omt).
 
 use airsplice_omt::vmx;
 

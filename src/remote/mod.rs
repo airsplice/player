@@ -5,8 +5,6 @@
 //! sends them to the app, which carries them out as soon as they arrive.
 //! Nothing listens until the app switches a listener on.
 
-pub mod dmx;
-pub mod midi;
 pub mod msc;
 pub mod osc;
 pub mod personality;
@@ -18,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use airsplice_midi as midi;
 use async_channel::Sender;
 use socket2::{Domain, Socket, Type};
 
@@ -100,8 +99,8 @@ impl Protocol {
 
     pub fn port(self) -> u16 {
         match self {
-            Protocol::ArtNet => dmx::ARTNET_PORT,
-            Protocol::Sacn => dmx::SACN_PORT,
+            Protocol::ArtNet => airsplice_dmx::ARTNET_PORT,
+            Protocol::Sacn => airsplice_dmx::SACN_PORT,
         }
     }
 
@@ -178,13 +177,13 @@ impl Remote {
                         remote.problems.push((Source::Dmx, format!("{e}. Unicast still works.")));
                     }
                     let mut decoder = personality::Decoder::new(dmx.personality, dmx.address);
-                    let mut sources = dmx::Sources::default();
+                    let mut sources = airsplice_dmx::Sources::default();
                     let mut last = None;
                     let (protocol, universe) = (dmx.protocol, dmx.universe);
                     remote.spawn("remote-dmx", socket, Source::Dmx, events, move |packet| {
                         let u = match protocol {
-                            Protocol::ArtNet => dmx::parse_artnet(packet),
-                            Protocol::Sacn => dmx::parse_sacn(packet),
+                            Protocol::ArtNet => airsplice_dmx::parse_artnet(packet),
+                            Protocol::Sacn => airsplice_dmx::parse_sacn(packet),
                         }
                         .filter(|u| u.number == universe)?;
                         if let Some((cid, priority)) = u.source
@@ -296,6 +295,10 @@ struct Midi {
     turns: std::sync::atomic::AtomicU64,
 }
 
+/// What the player shows other MIDI software: its client, and on Linux
+/// the port every input is connected to.
+const MIDI_NAMES: midi::Names = midi::Names { client: "Airsplice Player", port: "MIDI Show Control" };
+
 /// The MIDI thread, once started; retried if it could not open MIDI.
 static MIDI: std::sync::Mutex<Option<Arc<Midi>>> = std::sync::Mutex::new(None);
 
@@ -353,7 +356,7 @@ impl Midi {
                 }
             }
         });
-        let mut inputs = match midi::Inputs::new(on) {
+        let mut inputs = match midi::Inputs::new(MIDI_NAMES, midi::Messages::SysEx, on) {
             Ok(inputs) => inputs,
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -414,7 +417,7 @@ fn bind_problem(port: u16, e: &io::Error) -> String {
 /// arrives on the lighting network even when that is not the default
 /// route.
 fn join_sacn(socket: &UdpSocket, universe: u16) -> Result<(), String> {
-    let group = dmx::sacn_group(universe);
+    let group = airsplice_dmx::sacn_group(universe);
     let interfaces: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
         .map_err(|e| format!("Can't list network interfaces ({e})"))?
         .into_iter()
@@ -470,11 +473,24 @@ mod tests {
         let port = free_port();
         let remote = Remote::start(&Config { osc: Some(port), dmx: None, msc: None }, tx);
         assert!(remote.problems().is_empty(), "{:?}", remote.problems());
-        send(port, &rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage { addr: "/airsplice/clip/4".into(), args: vec![] })).unwrap());
+        send(port, &airsplice_remote::osc::message("/airsplice/clip/4", &[]));
         assert_eq!(next(&rx), Event::Receiving(Source::Osc, true));
         assert_eq!(next(&rx), Event::Command(Command::Play(4)));
         drop(remote);
         assert!(rx.try_recv().is_err(), "nothing after stopping");
+    }
+
+    /// A packet for `universe` with `slots` from the first, the rest 0.
+    fn artnet(universe: u16, slots: &[u8]) -> Vec<u8> {
+        let mut all = [0u8; 512];
+        all[..slots.len()].copy_from_slice(slots);
+        airsplice_dmx::artnet(universe, 0, &all)
+    }
+
+    fn sacn(universe: u16, cid: u8, priority: u8, slots: &[u8]) -> Vec<u8> {
+        let mut all = [0u8; 512];
+        all[..slots.len()].copy_from_slice(slots);
+        airsplice_dmx::sacn(&airsplice_dmx::SacnSource { cid: [cid; 16], name: "test", priority }, universe, 0, &all, false)
     }
 
     #[test]
@@ -482,8 +498,8 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         let port = free_port();
         let _remote = Remote::start(&Config { osc: None, dmx: Some(dmx(Protocol::ArtNet, 2, port)), msc: None }, tx);
-        send(port, &dmx::tests::artnet(3, &[9, 0, 255]));
-        send(port, &dmx::tests::artnet(2, &[1, 0, 255]));
+        send(port, &artnet(3, &[9, 0, 255]));
+        send(port, &artnet(2, &[1, 0, 255]));
         assert_eq!(next(&rx), Event::Receiving(Source::Dmx, true), "the first packet for universe 2");
         assert_eq!(next(&rx), Event::Levels([1, 0, 255, 0, 0]));
         assert_eq!(next(&rx), Event::Command(Command::Play(1)));
@@ -495,15 +511,15 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         let port = free_port();
         let _remote = Remote::start(&Config { osc: None, dmx: Some(dmx(Protocol::Sacn, 5, port)), msc: None }, tx);
-        send(port, &dmx::tests::sacn(6, 1, 100, 0, &[9]));
-        send(port, &dmx::tests::sacn(5, 1, 100, 0, &[2, 0, 0]));
+        send(port, &sacn(6, 1, 100, &[9]));
+        send(port, &sacn(5, 1, 100, &[2, 0, 0]));
         assert_eq!(next(&rx), Event::Receiving(Source::Dmx, true));
         assert_eq!(next(&rx), Event::Levels([2, 0, 0, 0, 0]));
         assert_eq!(next(&rx), Event::Command(Command::Play(2)));
         assert_eq!(next(&rx), Event::Command(Command::Intensity(0.0)));
         // The same levels again: no news.
-        send(port, &dmx::tests::sacn(5, 1, 100, 0, &[2, 0, 0]));
-        send(port, &dmx::tests::sacn(5, 1, 100, 0, &[2, 0, 128]));
+        send(port, &sacn(5, 1, 100, &[2, 0, 0]));
+        send(port, &sacn(5, 1, 100, &[2, 0, 128]));
         assert_eq!(next(&rx), Event::Levels([2, 0, 128, 0, 0]));
     }
 
