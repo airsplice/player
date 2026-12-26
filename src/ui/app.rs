@@ -187,10 +187,18 @@ impl MediaPlayer {
             }
         });
         // What remotes send is carried out as soon as it arrives.
-        let (remote_tx, remote_rx) = async_channel::unbounded();
+        // The queue is bounded, and a Play takes the place of any Play
+        // still waiting in it, so however much arrived while this thread
+        // was busy, only the last clip asked for is opened.
+        let (remote_tx, remote_rx) = crate::remote::events();
         let remote_events = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = remote_rx.recv().await {
-                if this.update_in(cx, |this, window, cx| this.remote_event(event, window, cx)).is_err() {
+            while let Some(events) = remote_rx.recv().await {
+                let carried_out = this.update_in(cx, |this, window, cx| {
+                    for event in events {
+                        this.remote_event(event, window, cx);
+                    }
+                });
+                if carried_out.is_err() {
                     break;
                 }
             }

@@ -52,7 +52,7 @@ and the OS or a bundled C library where it does not.
 | audio callback | cpal (CoreAudio, WASAPI, PulseAudio or ALSA) | Drains the audio queue into the device and advances the playback clock from the samples actually played. |
 | video | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA (on Linux 4:2:0 video stays as it is, for the GPU to convert), upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
 | picture | `Player::open_picture` | For stills and animated GIFs, in place of the demux and video threads: decodes the picture at the size it is shown and feeds its frames into the same queue, timed by the wall clock. |
-| remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and sends `Event`s down an async channel. |
+| remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and puts `Event`s in the bounded queue to the app (`remote::Events`). |
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
 | upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
 | output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds each picture until 80 ms after it is due to go with the sound, takes the sound from the bus, and passes both on. |
@@ -178,8 +178,12 @@ sound leave together, timestamped on the same clock: a frame's time on
 that clock is when the sound that goes with it is heard.
 
 **Remote commands.** A listener thread parses a packet into an `Event` and
-sends it down an `async_channel`. A task on the UI thread receives it and
-calls `MediaPlayer::remote_event`: events about the remotes (levels,
+puts it in the queue to the app (`remote::Events`). The queue holds at
+most 256 events and never turns the newest away: a `Play` takes the place
+of any `Play` still waiting, so a fader swept across the clip channel or a
+burst of OSC opens only the clip it ends on, and when the queue is full
+the oldest event makes room. A task on the UI thread takes all that is
+waiting and calls `MediaPlayer::remote_event` for each: events about the remotes (levels,
 which inputs are live) are noted in `RemoteState`; a `Command` is carried
 out at once, through the same methods the keyboard uses.
 

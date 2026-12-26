@@ -11,13 +11,13 @@ pub mod personality;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use airsplice_midi as midi;
-use async_channel::Sender;
 use socket2::{Domain, Socket, Type};
 
 pub use personality::Personality;
@@ -77,6 +77,87 @@ pub enum Event {
     /// An MSC message for us, as the settings show it ("GO 3"), before
     /// its commands.
     Msc(String),
+}
+
+/// The most events that wait for the app. A desk or show program sends
+/// far fewer than this between two turns of the window's thread; it is
+/// there so that one which sends without end while the window is stuck
+/// cannot fill memory.
+pub const QUEUED: usize = 256;
+
+/// Where the listeners put what they hear, for the app to take. It holds
+/// at most [`QUEUED`] events, and the newest is never the one turned
+/// away: a `Play` takes the place of any `Play` still waiting (a fader
+/// swept across the clip channel, or a burst of OSC, opens only the clip
+/// it ends on), and when it is full the oldest event makes room.
+#[derive(Clone)]
+pub struct Events {
+    queue: Arc<Mutex<VecDeque<Event>>>,
+    /// Holds one token while there is something to take; closed once
+    /// the app has gone.
+    wake: async_channel::Sender<()>,
+}
+
+/// The app's end of [`Events`].
+pub struct Received {
+    queue: Arc<Mutex<VecDeque<Event>>>,
+    wake: async_channel::Receiver<()>,
+}
+
+/// A queue from the listeners to the app.
+pub fn events() -> (Events, Received) {
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let (wake, woken) = async_channel::bounded(1);
+    (Events { queue: queue.clone(), wake }, Received { queue, wake: woken })
+}
+
+impl Events {
+    /// Queue `event` for the app. False when the app has gone.
+    pub fn send(&self, event: Event) -> bool {
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(event, Event::Command(Command::Play(_))) {
+                queue.retain(|e| !matches!(e, Event::Command(Command::Play(_))));
+            }
+            if queue.len() >= QUEUED {
+                queue.pop_front();
+                // Said as it starts and ever more rarely, not per event.
+                static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let dropped = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped.is_power_of_two() {
+                    log::warn!("remote: more than {QUEUED} events waiting for the window; {dropped} of the oldest dropped so far");
+                }
+            }
+            queue.push_back(event);
+        }
+        !matches!(self.wake.try_send(()), Err(async_channel::TrySendError::Closed(_)))
+    }
+}
+
+impl Received {
+    /// Everything queued, in order, waiting until there is something.
+    /// `None` once every listener and its [`Events`] have gone.
+    pub async fn recv(&self) -> Option<Vec<Event>> {
+        loop {
+            let batch = self.take();
+            if !batch.is_empty() {
+                return Some(batch);
+            }
+            if self.wake.recv().await.is_err() {
+                let last = self.take();
+                return (!last.is_empty()).then_some(last);
+            }
+        }
+    }
+
+    fn take(&self) -> Vec<Event> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+    }
+
+    /// The oldest event queued, if there is one.
+    pub fn try_recv(&self) -> Result<Event, &'static str> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front().ok_or("nothing queued")
+    }
 }
 
 /// How long without a packet before a source counts as not sending. Desks
@@ -147,7 +228,7 @@ pub struct Remote {
 const POLL: Duration = Duration::from_millis(50);
 
 impl Remote {
-    pub fn start(config: &Config, events: Sender<Event>) -> Self {
+    pub fn start(config: &Config, events: Events) -> Self {
         let mut remote = Self { stop: Arc::default(), threads: Vec::new(), problems: Vec::new(), midi: None };
         if let Some(filter) = config.msc {
             match Midi::get() {
@@ -216,7 +297,7 @@ impl Remote {
         name: &str,
         socket: UdpSocket,
         source: Source,
-        events: Sender<Event>,
+        events: Events,
         mut handle: impl FnMut(&[u8]) -> Option<Vec<Event>> + Send + 'static,
     ) {
         let stop = self.stop.clone();
@@ -243,12 +324,11 @@ impl Remote {
                     Some(got) => {
                         let first = heard.is_none();
                         heard = Some(Instant::now());
-                        (!first || events.try_send(Event::Receiving(source, true)).is_ok())
-                            && got.into_iter().all(|e| events.try_send(e).is_ok())
+                        (!first || events.send(Event::Receiving(source, true))) && got.into_iter().all(|e| events.send(e))
                     }
                     None if heard.is_some_and(|at| at.elapsed() >= QUIET) => {
                         heard = None;
-                        events.try_send(Event::Receiving(source, false)).is_ok()
+                        events.send(Event::Receiving(source, false))
                     }
                     None => true,
                 };
@@ -283,7 +363,7 @@ impl Drop for Remote {
 
 /// Who the MIDI thread is listening for: a turn number, the messages to
 /// answer, and where to send what they mean.
-type Listener = (u64, msc::Filter, Sender<Event>);
+type Listener = (u64, msc::Filter, Events);
 
 /// The one MIDI thread, for MSC. It lives as long as the app: CoreMIDI
 /// tells a process about inputs plugged in on the run loop of the thread
@@ -327,7 +407,7 @@ impl Midi {
 
     /// Listen for `filter`'s messages, sending events to `events`, in
     /// place of whoever was listening; the turn, to stop with.
-    fn listen(&self, filter: msc::Filter, events: Sender<Event>) -> u64 {
+    fn listen(&self, filter: msc::Filter, events: Events) -> u64 {
         let turn = self.turns.fetch_add(1, Ordering::Relaxed) + 1;
         *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some((turn, filter, events));
         turn
@@ -350,9 +430,9 @@ impl Midi {
         let on: midi::Handler = Arc::new(move |message: &[u8]| {
             let Some((_, filter, events)) = me.current() else { return };
             if let Some((commands, label)) = msc::commands(message, filter) {
-                let _ = events.try_send(Event::Msc(label));
+                let _ = events.send(Event::Msc(label));
                 for c in commands {
-                    let _ = events.try_send(Event::Command(c));
+                    let _ = events.send(Event::Command(c));
                 }
             }
         });
@@ -375,7 +455,7 @@ impl Midi {
             };
             let names = inputs.refresh();
             if told.as_ref() != Some(&(turn, names.clone())) {
-                let _ = events.try_send(Event::MidiInputs(names.clone()));
+                let _ = events.send(Event::MidiInputs(names.clone()));
                 told = Some((turn, names));
             }
             // New inputs are looked for every second; a new turn at once.
@@ -451,7 +531,7 @@ mod tests {
     }
 
     /// The next event, within a few seconds.
-    fn next(rx: &async_channel::Receiver<Event>) -> Event {
+    fn next(rx: &Received) -> Event {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match rx.try_recv() {
@@ -469,7 +549,7 @@ mod tests {
 
     #[test]
     fn osc_messages_arrive_as_commands() {
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = events();
         let port = free_port();
         let remote = Remote::start(&Config { osc: Some(port), dmx: None, msc: None }, tx);
         assert!(remote.problems().is_empty(), "{:?}", remote.problems());
@@ -495,7 +575,7 @@ mod tests {
 
     #[test]
     fn artnet_for_our_universe_arrives_and_others_are_ignored() {
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = events();
         let port = free_port();
         let _remote = Remote::start(&Config { osc: None, dmx: Some(dmx(Protocol::ArtNet, 2, port)), msc: None }, tx);
         send(port, &artnet(3, &[9, 0, 255]));
@@ -508,7 +588,7 @@ mod tests {
 
     #[test]
     fn sacn_for_our_universe_arrives() {
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = events();
         let port = free_port();
         let _remote = Remote::start(&Config { osc: None, dmx: Some(dmx(Protocol::Sacn, 5, port)), msc: None }, tx);
         send(port, &sacn(6, 1, 100, &[9]));
@@ -534,7 +614,7 @@ mod tests {
     fn msc_arrives_from_a_midi_input_plugged_in_after_a_restart() {
         let filter = msc::Filter { device: 1, any_format: true };
         let start = || {
-            let (tx, rx) = async_channel::unbounded();
+            let (tx, rx) = events();
             let remote = Remote::start(&Config { msc: Some(filter), ..Default::default() }, tx);
             assert!(remote.problems().is_empty(), "{:?}", remote.problems());
             (remote, rx)
@@ -583,9 +663,43 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
     }
 
+    /// A fader swept across the clip channel, or a burst of OSC, while
+    /// the app is busy: only the clip it ends on is still waiting, behind
+    /// whatever else was sent, in order.
+    #[test]
+    fn a_play_takes_the_place_of_plays_still_waiting() {
+        let (tx, rx) = events();
+        assert!(tx.send(Event::Command(Command::Pause)));
+        for clip in 1..=40 {
+            assert!(tx.send(Event::Command(Command::Play(clip))));
+            if clip == 20 {
+                tx.send(Event::Command(Command::Volume(0.5)));
+            }
+        }
+        let waiting: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(waiting, [Event::Command(Command::Pause), Event::Command(Command::Volume(0.5)), Event::Command(Command::Play(40))]);
+    }
+
+    /// The queue is bounded, and it is the oldest event that makes room:
+    /// what was sent last is always there.
+    #[test]
+    fn a_full_queue_drops_the_oldest_event_never_the_newest() {
+        let (tx, rx) = events();
+        for n in 0..QUEUED + 10 {
+            assert!(tx.send(Event::Msc(n.to_string())));
+        }
+        let waiting: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(waiting.len(), QUEUED);
+        assert_eq!(waiting.first(), Some(&Event::Msc("10".into())), "the ten oldest made room");
+        assert_eq!(waiting.last(), Some(&Event::Msc((QUEUED + 9).to_string())), "the newest is there");
+        // With the app gone, sending says so.
+        drop(rx);
+        assert!(!tx.send(Event::Command(Command::Stop)));
+    }
+
     #[test]
     fn a_port_in_use_is_reported() {
-        let (tx, _rx) = async_channel::unbounded();
+        let (tx, _rx) = events();
         let taken = UdpSocket::bind("0.0.0.0:0").unwrap();
         let port = taken.local_addr().unwrap().port();
         let remote = Remote::start(&Config { osc: Some(port), dmx: None, msc: None }, tx);

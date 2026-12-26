@@ -1,12 +1,10 @@
 //! Remote control (see `crate::remote`) in the app: its settings, carrying
 //! out what remotes send, and its rows in the settings.
 
-use async_channel::Sender;
-
 use super::*;
 use crate::remote::personality::Levels;
 use crate::remote::msc::{self, Filter};
-use crate::remote::{Command, Config, DmxConfig, EndMode, Event, Personality, Protocol, Remote, Source};
+use crate::remote::{Command, Config, DmxConfig, EndMode, Event, Events, Personality, Protocol, Remote, Source};
 use crate::ui::session::RemoteSession;
 
 /// The remote control settings, checked.
@@ -140,7 +138,7 @@ pub(super) struct RemoteState {
     /// The listeners being started on the `remote-setup` thread, once it
     /// has stopped those before them, and the settings they are for.
     starting: Option<(Config, std::sync::mpsc::Receiver<Remote>)>,
-    pub(super) events: Sender<Event>,
+    pub(super) events: Events,
     pub(super) receiving_osc: bool,
     pub(super) receiving_dmx: bool,
     /// How entries end, as a remote last set it.
@@ -157,7 +155,7 @@ pub(super) struct RemoteState {
 }
 
 impl RemoteState {
-    pub(super) fn new(session: &RemoteSession, events: Sender<Event>) -> Self {
+    pub(super) fn new(session: &RemoteSession, events: Events) -> Self {
         Self {
             settings: RemoteSettings::from_session(session),
             enabled: false,
@@ -523,7 +521,7 @@ mod tests {
 
     #[test]
     fn what_listeners_say_is_noted_and_commands_are_passed_on() {
-        let (tx, _rx) = async_channel::unbounded();
+        let (tx, _rx) = crate::remote::events();
         let mut r = RemoteState::new(&RemoteSession::default(), tx);
         assert!(r.receive(Event::Levels([1, 2, 3, 4, 5])).is_none());
         assert_eq!(r.levels, Some([1, 2, 3, 4, 5]));
@@ -549,7 +547,7 @@ mod tests {
                 r.sync(false);
             }
         };
-        let (tx, _rx) = async_channel::unbounded();
+        let (tx, _rx) = crate::remote::events();
         let mut r = RemoteState::new(&RemoteSession::default(), tx);
         r.enabled = true;
         // Any free port.
