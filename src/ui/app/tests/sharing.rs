@@ -98,12 +98,19 @@ fn a_playlists_name_is_what_its_outputs_share_as(cx: &mut gpui::TestAppContext) 
     vcx.run_until_parked();
     assert_eq!(view.read_with(vcx, |v, _| v.playlist.name.clone()), Some("stage".into()));
     assert_eq!(view.read_with(vcx, |v, _| v.sharing.name.name.clone()), "stage");
-    assert_eq!(STARTED.lock().unwrap().last().map(String::as_str), Some("stage"), "the running output started again under it");
+    // It starts again once the old one has closed, which the window does
+    // not wait for.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while STARTED.lock().unwrap().last().map(String::as_str) != Some("stage") {
+        assert!(Instant::now() < deadline, "the running output did not start again under the new name");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(view.read_with(vcx, |v, _| v.snapshot(false).playlist_name), Some("stage".into()), "kept in the session");
 
     // Saved with the playlist, and back when it is opened again.
     let file = dir.join("named.airsplice");
-    view.update_in(vcx, |v, _, _| v.save_playlist_to(&file));
+    view.update_in(vcx, |v, _, cx| v.save_playlist_to(&file, cx));
+    vcx.run_until_parked();
     view.update_in(vcx, |v, window, cx| v.clear_playlist(&ClearPlaylist, window, cx));
     assert_eq!(view.read_with(vcx, |v, _| (v.playlist.name.clone(), v.sharing.name.name.clone())), (None, "Airsplice Player".into()), "a cleared playlist has no name");
     view.update_in(vcx, |v, window, cx| v.add_paths(std::slice::from_ref(&file), window, cx));
@@ -165,4 +172,43 @@ fn hd_video_reaches_an_output_in_its_colours_at_any_canvas_size(cx: &mut gpui::T
 
     view.update_in(vcx, |v, _, _| v.sharing.toggle(Kind::Omt));
     assert!(view.read_with(vcx, |v, _| !v.sharing.running()));
+}
+
+/// When each picture the unticked test's output was given was due, and
+/// its middle pixel (BGR).
+static GOT_UNTICKED: std::sync::Mutex<Vec<(Instant, [u8; 3])>> = std::sync::Mutex::new(Vec::new());
+
+struct Unticked;
+
+impl Sink for Unticked {
+    fn picture(&mut self, p: &Picture) {
+        let (w, h) = p.image.size();
+        let middle = ((h / 2 * w + w / 2) * 4) as usize;
+        let b = p.image.bgra();
+        GOT_UNTICKED.lock().unwrap().push((p.at, [b[middle], b[middle + 1], b[middle + 2]]));
+    }
+}
+
+/// The window is never ticked and never drawn here, as when its thread is
+/// stuck: the video's frames still reach the output, in time order.
+#[gpui::test]
+fn a_window_that_never_ticks_still_feeds_its_outputs(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![fixture("hd_h264.mp4")], None, window, cx));
+    view.update_in(vcx, |v, _, _| {
+        v.sharing.enable(|_, _| Ok(Box::new(Unticked)), None);
+        v.sharing.toggle(Kind::Omt);
+    });
+    // The fixture is RGB (32, 96, 192) throughout.
+    let video = || GOT_UNTICKED.lock().unwrap().iter().filter(|(_, bgr)| bgr[0].abs_diff(192) <= 6 && bgr[2].abs_diff(32) <= 6).map(|(at, _)| *at).collect::<Vec<_>>();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while video().len() < 5 {
+        assert!(Instant::now() < deadline, "{} of the video's frames reached the output with the window stuck", video().len());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let due = video();
+    assert!(due.windows(2).all(|w| w[0] < w[1]), "each frame due after the one before");
+    // The window took no part: it has not even picked up a frame.
+    assert!(view.read_with(vcx, |v, _| v.shown.frame.is_none() && v.shown.player.is_some()));
+    view.update_in(vcx, |v, _, _| v.sharing.toggle(Kind::Omt));
 }

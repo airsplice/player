@@ -308,10 +308,18 @@ impl MediaPlayer {
                     log::info!(target: "airsplice_player::remote", "no clip {n}: the playlist has {has}");
                 }
             }
+            // An entry on its way comes in as last asked: Play then Pause
+            // ends on it paused, whether or not it had opened yet.
+            Command::Pause | Command::Resume if self.opening.is_some() => {
+                if let Some(o) = self.opening.as_mut() {
+                    o.autoplay = command == Command::Resume;
+                }
+            }
             Command::Pause if playing => self.play_pause(&PlayPause, window, cx),
             Command::Resume if !playing => self.play_pause(&PlayPause, window, cx),
             Command::Pause | Command::Resume => {}
             Command::Stop => {
+                self.opening = None;
                 if self.tabs.active.is_some() {
                     self.stop(&Stop, window, cx);
                 }
@@ -322,6 +330,8 @@ impl MediaPlayer {
             Command::Intensity(level) => self.remote.intensity = level.clamp(0.0, 1.0),
             Command::Volume(level) => self.set_volume(level, cx),
         }
+        // The outputs follow at once, not at the window's next tick.
+        self.publish();
         cx.notify();
     }
 

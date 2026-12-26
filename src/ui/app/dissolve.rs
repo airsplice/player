@@ -32,18 +32,16 @@ pub(super) fn dissolve_label(secs: f32) -> String {
     if secs.fract() == 0.0 { format!("{secs:.0} s") } else { format!("{secs:.1} s") }
 }
 
-/// How long the dissolve waits for the new entry's first picture (a large
-/// image can take a moment) before it starts anyway.
-const WAIT_FOR_PICTURE: Duration = Duration::from_secs(1);
-
 /// The entry being dissolved away from.
 pub(super) struct Outgoing {
     pub(super) loaded: Loaded,
     /// The dissolve's length, in seconds.
-    secs: f32,
+    pub(super) secs: f32,
     /// When the fade began: once the new entry has a picture to fade to.
+    /// The presenter says when (see `tick_dissolve`).
     started: Option<Instant>,
-    since: Instant,
+    /// When it was asked for.
+    pub(super) since: Instant,
 }
 
 /// The dissolve setting, and the dissolve under way.
@@ -92,13 +90,6 @@ impl Transitions {
     }
 }
 
-/// Sound levels (outgoing, incoming) at `progress`: an equal-power
-/// crossfade, so the overall loudness holds steady through it.
-fn gains(progress: f32) -> (f32, f32) {
-    let angle = progress.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
-    (angle.cos(), angle.sin())
-}
-
 impl MediaPlayer {
     /// Seconds moving into playlist entry `ix` dissolves over: the entry's
     /// own length, else the setting's; `None` when it cuts.
@@ -134,6 +125,8 @@ impl MediaPlayer {
             if let Some(p) = &self.shown.player {
                 p.set_volume(self.volume, self.muted);
             }
+            // The presenter stops stepping the two files' sound.
+            self.publish();
         }
     }
 
@@ -147,30 +140,23 @@ impl MediaPlayer {
         self.transitions.progress()
     }
 
-    /// Called every tick: moves the outgoing picture and both volumes on,
-    /// and ends the dissolve when it is complete. True while one is under
-    /// way, so the window redraws.
+    /// Called every tick: the dissolve itself (the picture's opacity for
+    /// the outputs, both files' sound) is stepped by the presenter's
+    /// thread, whatever the window is doing. This takes in how far it has
+    /// got, for the window's own drawing, picks up the outgoing file's
+    /// picture, and closes that file once the dissolve is complete. True
+    /// while one is under way, so the window redraws.
     pub(super) fn tick_dissolve(&mut self, window: &mut Window) -> bool {
-        let incoming_ready = match &self.shown.player {
-            Some(p) => self.shown.frame.is_some() || !p.shows_picture(),
-            None => true,
-        };
         let Some(out) = self.transitions.outgoing.as_mut() else { return false };
-        out.loaded.pick_up_frame(window);
-        if out.started.is_none() && (incoming_ready || out.since.elapsed() >= WAIT_FOR_PICTURE) {
-            out.started = Some(Instant::now());
+        if let Some(id) = out.loaded.player.as_ref().map(Player::id)
+            && let Some((frame, _)) = self.presenter.pull(id, crate::media::EARLY).frame
+            && let Some(old) = out.loaded.frame.replace(frame)
+        {
+            old.release(window);
         }
-        let progress = self.dissolve_progress().unwrap_or(1.0);
-        if progress >= 1.0 {
+        out.started = self.presenter.fade_started(out.since);
+        if self.dissolve_progress().unwrap_or(1.0) >= 1.0 {
             self.end_dissolve(window);
-            return true;
-        }
-        let (gone, coming) = gains(progress);
-        if let Some(out) = self.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()) {
-            out.set_volume(self.volume * gone, self.muted);
-        }
-        if let Some(p) = &self.shown.player {
-            p.set_volume(self.volume * coming, self.muted);
         }
         true
     }
@@ -203,24 +189,6 @@ impl MediaPlayer {
             (Some(out), _, Some(p)) if p <= 0.0 => vec![(out, 1.0)],
             (Some(out), Some(inc), Some(p)) => vec![(out, 1.0), (inc, p)],
             (_, inc, _) => inc.into_iter().map(|i| (i, 1.0)).collect(),
-        }
-    }
-
-    /// The layers for the sharing outputs (cover art counting as a
-    /// picture), each marked when it may be transparent: an image or
-    /// animation, or cover art. Video never is.
-    pub(super) fn share_layers(&self) -> Vec<(Frame, f32, bool)> {
-        let pick = |l: &Loaded| match (&l.frame, &l.cover) {
-            (Some(f), _) => Some((f.clone(), l.player.as_ref().is_some_and(|p| p.is_picture()))),
-            (None, Some(c)) => Some((Frame::from(c.clone()), true)),
-            (None, None) => None,
-        };
-        let incoming = pick(&self.shown);
-        let outgoing = self.transitions.outgoing.as_ref().and_then(|o| pick(&o.loaded));
-        match (outgoing, incoming, self.dissolve_progress()) {
-            (Some((out, a)), _, Some(p)) if p <= 0.0 => vec![(out, 1.0, a)],
-            (Some((out, oa)), Some((inc, ia)), Some(p)) => vec![(out, 1.0, oa), (inc, p, ia)],
-            (_, inc, _) => inc.into_iter().map(|(i, a)| (i, 1.0, a)).collect(),
         }
     }
 
@@ -293,16 +261,5 @@ mod tests {
         assert_eq!((t.progress(), t.start_volume(0.8)), (None, 0.8));
         t.fading_in = true;
         assert_eq!(t.start_volume(0.8), 0.0, "starts silent to fade in");
-    }
-
-    #[test]
-    fn the_crossfade_keeps_the_loudness_steady() {
-        assert_eq!(gains(0.0), (1.0, 0.0));
-        let (a, b) = gains(1.0);
-        assert!(a.abs() < 1e-6 && (b - 1.0).abs() < 1e-6);
-        for p in [0.1, 0.25, 0.5, 0.9] {
-            let (a, b) = gains(p);
-            assert!((a * a + b * b - 1.0).abs() < 1e-5, "power at {p}");
-        }
     }
 }

@@ -10,7 +10,7 @@ pub mod timing;
 pub mod upscale;
 pub mod video;
 
-pub use player::{EARLY, Image, MediaInfo, Player, Summary, Taken, VideoFrame, probe};
+pub use player::{EARLY, Image, MediaInfo, Player, Source, Summary, Taken, VideoFrame, probe};
 pub use video::Picture;
 
 /// File extensions offered in the open dialog and accepted from folders.

@@ -8,6 +8,12 @@
 //! on a connection until it asks. Each connection writes from its own
 //! thread behind a short queue; one that falls behind loses pictures and
 //! holds up nothing else.
+//!
+//! A picture that stays up is sent again every second, with the time it
+//! is sent at. Apps hand over a picture only when it changes, and without
+//! this a still would be silence: a receiver that joined during it would
+//! have nothing to show, and one already there would take the sender for
+//! gone (ours gives up after ten seconds of nothing).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -38,6 +44,71 @@ struct Connection {
     closed: Arc<AtomicBool>,
 }
 
+/// How long a picture stays up before it is sent again.
+const REPEAT: Duration = Duration::from_secs(1);
+
+/// The last picture sent, as it went: whole, and as a preview.
+struct Still {
+    full: Arc<Vec<u8>>,
+    preview: Arc<Vec<u8>>,
+    sent: Instant,
+}
+
+/// `frame` to every open connection that `wants` it.
+fn deliver(connections: &Mutex<Vec<Connection>>, frame: &Arc<Vec<u8>>, wants: impl Fn(&Wants) -> bool) {
+    let mut conns = connections.lock().unwrap();
+    conns.retain(|c| !c.closed.load(Ordering::Relaxed));
+    for c in conns.iter().filter(|c| wants(&c.wants)) {
+        if let Err(TrySendError::Full(_)) = c.tx.try_send(frame.clone()) {
+            log::debug!("OMT: a receiver is behind; dropped a frame");
+        }
+    }
+}
+
+fn whole(c: &Wants) -> bool {
+    c.video.load(Ordering::Relaxed) && !c.preview.load(Ordering::Relaxed)
+}
+
+fn preview(c: &Wants) -> bool {
+    c.video.load(Ordering::Relaxed) && c.preview.load(Ordering::Relaxed)
+}
+
+/// `frame` again, as if made at `ticks`.
+fn restamped(frame: &[u8], ticks: i64) -> Arc<Vec<u8>> {
+    let mut again = frame.to_vec();
+    // After the header's version and kind.
+    if let Some(stamp) = again.get_mut(2..10) {
+        stamp.copy_from_slice(&ticks.to_le_bytes());
+    }
+    Arc::new(again)
+}
+
+/// Until `stop`: send the last picture again whenever it has been up for
+/// `REPEAT` with nothing sent since.
+fn repeat(connections: &Mutex<Vec<Connection>>, last: &Mutex<Option<Still>>, epoch: Instant, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        let due = {
+            let mut last = last.lock().unwrap();
+            match last.as_mut() {
+                Some(still) if still.sent.elapsed() >= REPEAT => {
+                    still.sent = Instant::now();
+                    Some((still.full.clone(), still.preview.clone()))
+                }
+                _ => None,
+            }
+        };
+        let Some((full, small)) = due else { continue };
+        let ticks = (epoch.elapsed().as_nanos() / 100) as i64;
+        for (frame, wants) in [(full, whole as fn(&Wants) -> bool), (small, preview)] {
+            let wanted = connections.lock().unwrap().iter().any(|c| !c.closed.load(Ordering::Relaxed) && wants(&c.wants));
+            if wanted {
+                deliver(connections, &restamped(&frame, ticks), wants);
+            }
+        }
+    }
+}
+
 /// A picture to send: BGRA, rows `stride` bytes apart, with its alpha when
 /// `alpha`.
 #[derive(Clone, Copy)]
@@ -61,6 +132,9 @@ pub struct Sender {
     port: u16,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
+    /// The last picture sent, and the thread that sends it again.
+    last: Arc<Mutex<Option<Still>>>,
+    repeat: Option<JoinHandle<()>>,
     mdns: Option<(mdns_sd::ServiceDaemon, String)>,
     encoder: Option<vmx::Encoder>,
     epoch: Instant,
@@ -104,7 +178,10 @@ impl Sender {
             None
         };
         log::info!("OMT: sending on port {port}");
-        Ok(Sender { connections, port, stop, accept: Some(accept), mdns, encoder: None, epoch: Instant::now() })
+        let (last, epoch) = (Arc::new(Mutex::new(None)), Instant::now());
+        let (conns, still, stopping) = (connections.clone(), last.clone(), stop.clone());
+        let repeat = std::thread::Builder::new().name("omt-repeat".into()).spawn(move || repeat(&conns, &still, epoch, &stopping))?;
+        Ok(Sender { connections, port, stop, accept: Some(accept), last, repeat: Some(repeat), mdns, encoder: None, epoch })
     }
 
     pub fn port(&self) -> u16 {
@@ -117,13 +194,7 @@ impl Sender {
     }
 
     fn send(&self, frame: Arc<Vec<u8>>, wants: impl Fn(&Wants) -> bool) {
-        let mut conns = self.connections.lock().unwrap();
-        conns.retain(|c| !c.closed.load(Ordering::Relaxed));
-        for c in conns.iter().filter(|c| wants(&c.wants)) {
-            if let Err(TrySendError::Full(_)) = c.tx.try_send(frame.clone()) {
-                log::debug!("OMT: a receiver is behind; dropped a frame");
-            }
-        }
+        deliver(&self.connections, &frame, wants);
     }
 
     fn wanted(&self, wants: impl Fn(&Wants) -> bool) -> bool {
@@ -184,11 +255,11 @@ impl Sender {
         let ticks = self.ticks(at);
         let flags = if alpha { ALPHA_FLAG } else { 0 };
         let full = Arc::new(wire::video_frame(ticks, (w, height), fps, flags, &frame.bytes));
-        self.send(full, |c| c.video.load(Ordering::Relaxed) && !c.preview.load(Ordering::Relaxed));
-        if self.wanted(|c| c.video.load(Ordering::Relaxed) && c.preview.load(Ordering::Relaxed)) {
-            let preview = Arc::new(wire::video_frame(ticks, (w, height), fps, flags | PREVIEW_FLAG, &frame.bytes[..frame.preview]));
-            self.send(preview, |c| c.video.load(Ordering::Relaxed) && c.preview.load(Ordering::Relaxed));
-        }
+        let small = Arc::new(wire::video_frame(ticks, (w, height), fps, flags | PREVIEW_FLAG, &frame.bytes[..frame.preview]));
+        self.send(full.clone(), whole);
+        self.send(small.clone(), preview);
+        // Kept, to send again if nothing follows it.
+        *self.last.lock().unwrap() = Some(Still { full, preview: small, sent: Instant::now() });
     }
 
     /// Send interleaved stereo at `rate`, its first sample heard at `at`.
@@ -286,6 +357,9 @@ impl Drop for Sender {
         if let Some(t) = self.accept.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.repeat.take() {
+            let _ = t.join();
+        }
         // Closing the queues ends each connection's writer.
         self.connections.lock().unwrap().clear();
     }
@@ -365,5 +439,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(sender.connections.lock().unwrap().len(), 0, "connections kept");
+    }
+
+    #[test]
+    fn a_picture_that_stays_up_is_sent_again_and_to_a_receiver_that_joins_late() {
+        let mut sender = Sender::start("Test", 46770..=46830, false).unwrap();
+        let mut first = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        first.write_all(&wire::command(wire::SUBSCRIBE_VIDEO)).unwrap();
+        let bgra = [10u8, 80, 160, 255].repeat(64 * 32);
+        let sent = next_frame(&mut sender, &mut first, &bgra);
+        // Whatever else `next_frame` sent while it waited.
+        first.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut sent = sent;
+        while let Some(f) = wire::read_frame(&mut first) {
+            sent = f;
+        }
+
+        // Nothing more is handed over. A second receiver joins.
+        let mut late = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        late.write_all(&wire::command(wire::SUBSCRIBE_VIDEO)).unwrap();
+        for rx in [&mut first, &mut late] {
+            rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let again = wire::read_frame(rx).expect("the still, again");
+            assert_eq!(again.kind, wire::VIDEO);
+            assert_eq!(again.data, sent.data, "the same picture");
+            assert!(again.ticks > sent.ticks, "at the time it was sent again");
+        }
+        // And again, for as long as it stays up.
+        let third = wire::read_frame(&mut first).expect("the still, a third time");
+        assert_eq!(third.data, sent.data);
     }
 }

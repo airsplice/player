@@ -126,6 +126,9 @@ impl MediaPlayer {
     }
 
     pub(super) fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        // Closing (or Stop) is the last word: an entry being opened to
+        // play does not arrive after it.
+        self.opening = None;
         if let Some(a) = self.tabs.active {
             self.close_tab(a, window, cx);
         }
@@ -157,6 +160,13 @@ impl MediaPlayer {
     }
 
     pub(super) fn play_pause(&mut self, _: &PlayPause, window: &mut Window, cx: &mut Context<Self>) {
+        // An entry on its way is what this is about: it comes in paused,
+        // or playing, as now asked.
+        if let Some(o) = self.opening.as_mut() {
+            o.autoplay = !o.autoplay;
+            cx.notify();
+            return;
+        }
         // Pausing mid-dissolve settles on the new entry.
         self.end_dissolve(window);
         match self.shown.player.as_mut() {
@@ -179,7 +189,7 @@ impl MediaPlayer {
         if self.playlist.entries.is_empty() {
             return;
         }
-        let next = self.tabs.current.map_or(0, |c| (c + 1) % self.playlist.entries.len());
+        let next = self.heading_for().map_or(0, |c| (c + 1) % self.playlist.entries.len());
         self.play_index(next, window, cx);
     }
 
@@ -188,7 +198,8 @@ impl MediaPlayer {
             return;
         }
         // Like every player: restart the track unless we're near its start.
-        if let Some(p) = self.shown.player.as_mut()
+        if self.opening.is_none()
+            && let Some(p) = self.shown.player.as_mut()
             && p.position() > 3.0
         {
             p.seek(0.0);
@@ -197,8 +208,15 @@ impl MediaPlayer {
             return;
         }
         let len = self.playlist.entries.len();
-        let prev = self.tabs.current.map_or(0, |c| (c + len - 1) % len);
+        let prev = self.heading_for().map_or(0, |c| (c + len - 1) % len);
         self.play_index(prev, window, cx);
+    }
+
+    /// The entry that next and previous step from: the one being opened
+    /// to play, else the one on screen. Two steps in quick succession move
+    /// two entries on, whether or not the first has opened yet.
+    fn heading_for(&self) -> Option<usize> {
+        self.opening.as_ref().map(|o| o.ix).or(self.tabs.current)
     }
 
     pub(super) fn seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
@@ -226,6 +244,7 @@ impl MediaPlayer {
         if let Some(p) = &self.shown.player {
             p.set_volume(self.volume, self.muted);
         }
+        self.publish();
         cx.notify();
     }
 
