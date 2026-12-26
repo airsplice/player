@@ -104,8 +104,16 @@ impl Sharing {
     fn start(&mut self, kind: Kind) {
         let Some(open) = self.opener else { return };
         let name = self.name.name.clone();
-        // Opened now, or once an output still closing has closed.
+        // Opened on the outputs' setup thread, once any output still
+        // closing has closed; `poll` takes in how it went.
         self.mixer.open(kind, Box::new(move || open(kind, &name)));
+    }
+
+    /// Wait until every output asked for has opened or failed to, and
+    /// take in how each went.
+    #[cfg(test)]
+    pub(super) fn settle(&mut self) {
+        self.mixer.settle();
         self.poll();
     }
 
@@ -237,6 +245,8 @@ mod tests {
         sharing.toggle(Kind::Omt);
         assert!(sharing.problems.is_empty(), "nothing opened before the app enables it");
         sharing.enable(|_, _| anyhow::bail!("Port in use"), None);
+        assert!(sharing.problems.is_empty(), "opened on the setup thread, not here");
+        sharing.settle();
         assert_eq!(sharing.problems.get(&Kind::Omt).map(String::as_str), Some("Port in use"));
         assert!(!sharing.running());
         sharing.toggle(Kind::Omt);

@@ -437,17 +437,14 @@ impl Mixer {
         self.close(gone);
     }
 
-    /// Open and start the `kind` output: now, unless an output is still
-    /// closing, when it waits its turn behind that. How it went is in
-    /// `opened` once it has been done.
+    /// Open and start the `kind` output, on the setup thread: opening
+    /// one can take a while (Syphon waits for its server to be up, OMT
+    /// binds a port and announces itself), and whoever switched it on (the
+    /// window) does not wait. It takes its turn behind outputs still
+    /// closing. How it went is in `opened` once it has been done.
     pub fn open(&mut self, kind: Kind, open: Open) {
         let asked = self.shared.ask(kind);
-        if self.shared.setup.lock().unwrap().busy > 0 {
-            self.shared.later(Job::Open(kind, asked, open));
-            return;
-        }
-        let gone = open_now(&self.shared, kind, asked, open);
-        self.close(gone);
+        self.shared.later(Job::Open(kind, asked, open));
     }
 
     /// How each output opened since this was last asked went: why it
@@ -500,8 +497,8 @@ impl Mixer {
     }
 }
 
-/// Open the `kind` output and start it, noting how it went. Any output it
-/// replaces is returned, to be closed.
+/// Open the `kind` output and start it, on the setup thread, noting how
+/// it went. Any output it replaces is returned, to be closed.
 fn open_now(shared: &Arc<Shared>, kind: Kind, asked: u64, open: Open) -> Vec<Feed> {
     // Stopped, or asked for again, while it waited its turn: not opened.
     if shared.state.lock().unwrap().asked.get(&kind) != Some(&asked) {
@@ -725,10 +722,26 @@ mod tests {
         outputs.stop(Kind::Omt);
         outputs.settle();
         assert!(!outputs.any());
-        // With nothing closing, an output opens there and then, and says
-        // why if it cannot.
+        // One that cannot open says why, once it has been tried.
         outputs.open(Kind::Omt, Box::new(|| anyhow::bail!("Port in use")));
+        outputs.settle();
         assert_eq!(outputs.opened(), vec![(Kind::Omt, Some("Port in use".into()))]);
+    }
+
+    /// Opening an output can take a while. Whoever asks for it (the
+    /// window's thread) does not wait, even with nothing closing.
+    #[test]
+    fn starting_an_output_does_not_wait_for_it_to_open() {
+        let mut outputs = Mixer::new();
+        let asked = Instant::now();
+        outputs.open(Kind::Omt, Box::new(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(Box::new(Slow(Arc::default(), "closed")) as Box<dyn Sink>)
+        }));
+        assert!(asked.elapsed() < Duration::from_millis(200), "asking took {:?}", asked.elapsed());
+        assert!(!outputs.any() && outputs.opened().is_empty(), "not open yet");
+        outputs.settle();
+        assert_eq!((outputs.running(), outputs.opened()), (vec![Kind::Omt], vec![(Kind::Omt, None)]));
     }
 
     /// Records pictures, and wants them only while `wanted` is set.

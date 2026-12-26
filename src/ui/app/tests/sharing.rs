@@ -83,7 +83,10 @@ fn a_playlists_name_is_what_its_outputs_share_as(cx: &mut gpui::TestAppContext) 
             None,
         )
     });
-    view.update_in(vcx, |v, _, cx| v.toggle_sharing(Kind::Omt, cx));
+    view.update_in(vcx, |v, _, cx| {
+        v.toggle_sharing(Kind::Omt, cx);
+        v.sharing.settle();
+    });
     assert_eq!(STARTED.lock().unwrap().last().map(String::as_str), Some("Airsplice Player"), "the player's own name at first");
     view.update_in(vcx, |v, window, cx| v.open_settings(&OpenSettings, window, cx));
     view.update_in(vcx, |v, window, cx| v.settings_tab(settings::SettingsTab::Outputs, window, cx));

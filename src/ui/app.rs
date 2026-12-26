@@ -476,7 +476,9 @@ impl MediaPlayer {
         self.poll_audio_devices(cx);
         self.save_in_background(cx);
         self.sync_os_media(window, cx);
-        self.sync_remote();
+        if self.sync_remote() {
+            cx.notify();
+        }
         // Background tabs are paused; this picks up the frame each one is
         // cued on, so switching to it shows a picture at once.
         self.preload_next(window, cx);
