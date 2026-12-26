@@ -50,6 +50,14 @@ before the current entry ends. If playback drops frames, freezes, or
 the audio drops out, a warning appears in the status bar; hover it for the
 numbers.
 
+Trouble is said in the status bar, not only in the log. An entry whose file
+cannot be read to its end (a drive unplugged, a copy cut short) stops there
+with the reason on screen, as an entry that cannot be opened does; the
+playlist does not move on as if it had ended. While the sound output is
+gone (an interface unplugged) playback carries on in time and the status
+bar says the output is lost, until it is open again. A session that cannot
+be saved is said too, and saving is tried again every two seconds.
+
 ## Formats
 
 | | |
@@ -227,7 +235,10 @@ keeps playing in the new tab and pauses the old one where it was.
 
 Files given on the command line replace the saved playlist. The session is
 kept in `airsplice-player/session.json` in the platform's config directory
-(`~/Library/Application Support`, `~/.config` or `%APPDATA%`).
+(`~/Library/Application Support`, `~/.config` or `%APPDATA%`). Playlist
+entries whose files are not there at launch (a drive not plugged in yet)
+stay in the playlist and in the session; the status bar says how many were
+not found, and one says so when it is played.
 
 - `AIRSPLICE_PLAYER_SOFTWARE_VIDEO=1` turns off hardware video decoding.
 - `RUST_LOG=airsplice_player=debug` logs why hardware decoding was skipped,

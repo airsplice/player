@@ -147,6 +147,9 @@ struct Health {
     first_lost: AtomicBool,
     /// The output is being dropped.
     stop: AtomicBool,
+    /// No device is playing the queue: it went away, and the stand-in
+    /// plays until one is open again. For whoever tells the operator.
+    standing: AtomicBool,
 }
 
 /// Closes a stream whose device went away, out of everyone's way: closing
@@ -242,6 +245,11 @@ impl AudioOutput {
                 .context("starting the audio supervisor")?
         };
         Ok(Self { stream: Some(stream), state, rate, channels, health, supervisor: Some(supervisor) })
+    }
+
+    /// Whether the device has gone away and none has taken its place yet.
+    pub fn lost(&self) -> bool {
+        self.health.standing.load(Ordering::Relaxed)
     }
 
     /// Seconds of audio the producer may keep queued ahead of the device.
@@ -564,6 +572,7 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
                     None => health.first_lost.store(true, Ordering::Relaxed),
                 }
                 standing = Some(StandIn::new(serials, now));
+                health.standing.store(true, Ordering::Relaxed);
             }
             continue;
         };
@@ -614,6 +623,7 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
             log::warn!("audio output opened again");
             drop(reopened.replace(stream));
             standing = None;
+            health.standing.store(false, Ordering::Relaxed);
         }
     }
 }

@@ -153,6 +153,9 @@ pub struct MediaPlayer {
     refresh_awaited: bool,
     /// The player error last copied into `shown.error`.
     player_error: Option<String>,
+    /// The sound output of the file on screen has gone away and is being
+    /// opened again; the status bar says so until it is back.
+    sound_lost: bool,
     os_media: Option<OsMedia>,
     /// Saving the session as it changes.
     autosave: Autosave,
@@ -167,6 +170,7 @@ impl MediaPlayer {
     /// the last session is restored, paused where it was left.
     pub fn new(files: Vec<PathBuf>, store: Option<SessionStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = store.as_ref().map(SessionStore::load).unwrap_or_default();
+        let missing = session.missing_entries();
         let focus = cx.focus_handle();
         window.focus(&focus);
         let ticker = cx.spawn_in(window, async move |this, cx| {
@@ -239,6 +243,7 @@ impl MediaPlayer {
             picker: None,
             pointer: Pointer::default(),
             player_error: None,
+            sound_lost: false,
             stats: FrameStats::default(),
             pacing: Pacing::default(),
             refresh_awaited: false,
@@ -265,6 +270,12 @@ impl MediaPlayer {
                 this.open_index(ix, false, session.position, window, cx);
             }
             this.autosave.saved = Some(this.snapshot(false));
+            // Kept in the playlist (a drive not plugged in yet), and said.
+            match missing {
+                0 => {}
+                1 => this.notice = Some("1 playlist entry not found".into()),
+                n => this.notice = Some(format!("{n} playlist entries not found")),
+            }
         } else {
             this.add_paths(&files, window, cx);
         }
@@ -434,7 +445,11 @@ impl MediaPlayer {
             cx.notify();
         }
         self.poll_audio_devices(cx);
+        let unsaved = self.autosave.failed.is_some();
         self.save_session(false);
+        if unsaved != self.autosave.failed.is_some() {
+            cx.notify();
+        }
         self.sync_os_media(window, cx);
         self.sync_remote();
         // Background tabs are paused; this picks up the frame each one is
@@ -448,6 +463,9 @@ impl MediaPlayer {
             cx.notify();
         }
         if self.shown.player.is_none() {
+            if std::mem::take(&mut self.sound_lost) {
+                cx.notify();
+            }
             self.publish();
             return;
         }
@@ -503,9 +521,24 @@ impl MediaPlayer {
             self.player_error = error;
             changed = true;
         }
-        // Not while an entry asked for is being opened: that is what
-        // plays next, whatever the playlist would move on to.
-        if self.opening.is_none() && ((!self.shown.ended && player.is_finished()) || self.dissolve_due()) {
+        let sound_lost = player.sound_lost();
+        if sound_lost != self.sound_lost {
+            self.sound_lost = sound_lost;
+            changed = true;
+        }
+        let finished = !self.shown.ended && player.is_finished();
+        if finished && player.failed() {
+            // It did not end, it broke off (the file could not be read
+            // on): held there with its error on screen, as an entry that
+            // cannot be opened is, instead of moving on as if all was well.
+            self.shown.ended = true;
+            if let Some(p) = self.shown.player.as_mut() {
+                p.set_paused(true);
+            }
+            changed = true;
+        } else if self.opening.is_none() && (finished || self.dissolve_due()) {
+            // Not while an entry asked for is being opened: that is what
+            // plays next, whatever the playlist would move on to.
             self.on_track_end(window, cx);
             changed = true;
         }

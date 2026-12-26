@@ -64,6 +64,7 @@ impl MediaPlayer {
                         )
                     })
                     .when_some(self.shown.error.clone(), |el, e| el.child(div().overflow_hidden().whitespace_nowrap().text_color(Theme::error()).child(e)))
+                    .when_some(self.problems(), |el, p| el.child(div().debug_selector(|| "sb-problem".into()).overflow_hidden().whitespace_nowrap().text_color(Theme::error()).child(p)))
                     .when_some(self.notice.clone(), |el, n| el.child(div().overflow_hidden().whitespace_nowrap().text_color(Theme::warning()).child(n))),
             )
             .child(
@@ -88,6 +89,22 @@ impl MediaPlayer {
                     }))),
             )
             .into_any_element()
+    }
+}
+
+impl MediaPlayer {
+    /// Trouble that lasts, which the status bar shows for as long as it
+    /// does (a notice goes with the next command): the sound output lost,
+    /// the session not saved.
+    pub(in crate::ui::app) fn problems(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.sound_lost {
+            parts.push("Sound output lost, trying to open it again".to_string());
+        }
+        if let Some(why) = &self.autosave.failed {
+            parts.push(format!("Session not saved: {why}"));
+        }
+        (!parts.is_empty()).then(|| parts.join("  ·  "))
     }
 }
 

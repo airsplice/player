@@ -153,6 +153,10 @@ struct Shared {
     /// frame decoded again, when the error stops applying. The decoder runs
     /// ahead of playback, so this is a time on the clock, not now.
     error_until: Mutex<Option<f64>>,
+    /// `error` is one playback does not get over (the file could not be
+    /// read to its end), so whoever plays it should not carry on as if it
+    /// had simply ended.
+    failed: AtomicBool,
     stop: AtomicBool,
     /// Largest size video can be shown at, `width << 32 | height`; 0 = unknown.
     output_limit: AtomicU64,
@@ -192,6 +196,14 @@ impl Shared {
     fn lose(&self, frames: usize) {
         if frames > 0 && self.settled.load(Ordering::Relaxed) {
             self.lost_frames.fetch_add(frames as u64, Ordering::Relaxed);
+        }
+    }
+    /// Record a failure playback does not get over. The first one stays:
+    /// what follows it is usually its consequence.
+    fn fail(&self, why: String) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            *self.error.lock().unwrap() = Some(why);
+            *self.error_until.lock().unwrap() = None;
         }
     }
     fn current(&self) -> u64 {
@@ -245,6 +257,7 @@ impl Shared {
             video_done: AtomicU64::new(NO_GENERATION),
             error: Mutex::new(None),
             error_until: Mutex::new(None),
+            failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             output_limit: AtomicU64::new(0),
             max_frames: std::sync::atomic::AtomicUsize::new(MAX_QUEUED_FRAMES),
@@ -600,6 +613,12 @@ impl Player {
         self.shared.settled.load(Ordering::Relaxed)
     }
 
+    /// Whether the sound output device has gone away and not come back
+    /// yet: playback carries on in time, heard by nobody.
+    pub fn sound_lost(&self) -> bool {
+        self.audio.as_ref().is_some_and(AudioOutput::lost)
+    }
+
     /// Times the audio ran dry mid-stream so far.
     pub fn audio_dropouts(&self) -> u64 {
         self.audio.as_ref().map_or(0, |o| o.state.lock().unwrap().dropouts)
@@ -635,10 +654,17 @@ impl Player {
     pub fn error(&self) -> Option<String> {
         let error = self.shared.error.lock().unwrap().clone()?;
         let until = *self.shared.error_until.lock().unwrap();
-        if until.is_some_and(|t| self.clock.now() >= t - SAME_TIME) {
+        if !self.failed() && until.is_some_and(|t| self.clock.now() >= t - SAME_TIME) {
             return None;
         }
         Some(error)
+    }
+
+    /// Whether `error` is a failure playback did not get over: the file
+    /// could not be read to its end. What was read still plays out, and
+    /// the player then counts as finished, but it did not simply end.
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Acquire)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -805,6 +831,62 @@ mod tests {
 
     pub(super) fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    }
+
+    /// A copy of `name` in the temp dir, cut off after `keep` of its bytes
+    /// (in thousandths).
+    pub(crate) fn cut_short(name: &str, keep: usize) -> PathBuf {
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        let path = std::env::temp_dir().join(format!("airsplice-player-cut-{}-{keep}-{name}", std::process::id()));
+        std::fs::write(&path, &bytes[..bytes.len() * keep / 1000]).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_to_its_end_fails_instead_of_ending() {
+        // The index is at the front, so it opens; the sound and pictures it
+        // lists are not all there.
+        let path = cut_short("h264_aac.mp4", 600);
+        let p = Player::open(&path, 0.0, true).unwrap();
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
+        while !p.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "never finished");
+            p.take_frame();
+            thread::sleep(StdDuration::from_millis(5));
+        }
+        assert!(p.failed(), "it did not simply end");
+        let error = p.error().expect("the failure is reported");
+        assert!(error.contains("could not be read"), "{error}");
+        let _ = std::fs::remove_file(path);
+
+        // A whole file ends without one.
+        let p = Player::open(&fixture("video_only.mp4"), 0.0, true).unwrap();
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
+        while !p.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "never finished");
+            p.take_frame();
+            thread::sleep(StdDuration::from_millis(5));
+        }
+        assert!(!p.failed() && p.error().is_none(), "{:?}", p.error());
+    }
+
+    /// The end of a file is not a read error in any container played.
+    #[test]
+    fn every_fixture_reads_to_its_end_without_an_error() {
+        for entry in std::fs::read_dir(fixture("")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "sh") || picture::is_picture(&path) {
+                continue;
+            }
+            let Ok(mut format) = open_format(&path) else { continue };
+            loop {
+                match format.next_packet() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => panic!("{}: {e}", path.display()),
+                }
+            }
+        }
     }
 
     #[test]

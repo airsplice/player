@@ -220,8 +220,12 @@ pub(super) fn demux_thread(
                 continue;
             }
             end => {
+                // A file that cannot be read on (a drive unplugged, a copy
+                // cut short) has not ended: what was read plays out, and
+                // the player says why it stopped there.
                 if let Err(e) = end {
-                    log::warn!("demux error, treating as end of stream: {e}");
+                    log::error!("reading {}: {e}", path.display());
+                    shared.fail(format!("Stopped early, the file could not be read: {e}"));
                 }
                 eof = true;
                 exhausted = true;

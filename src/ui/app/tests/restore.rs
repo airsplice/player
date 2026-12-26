@@ -81,3 +81,29 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
     });
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A drive that is not plugged in at launch: its entries stay in the
+/// playlist and in the session saved from then on, and the window says
+/// they were not found.
+#[gpui::test]
+fn entries_on_a_missing_drive_are_kept_and_said(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let dir = media_folder("missing-drive");
+    let store = SessionStore::new(dir.join("session.json"));
+    let gone = dir.join("drive").join("gone.mp4");
+    let session = Session { playlist: vec![fixture("video_only.mp4"), gone.clone()], ..Default::default() };
+    store.save(&session).unwrap();
+    let (view, vcx) = cx.add_window_view({
+        let store = store.clone();
+        |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+    });
+    view.update_in(vcx, |v, _, _| {
+        assert_eq!(v.playlist.entries, vec![fixture("video_only.mp4"), gone.clone()]);
+        assert_eq!(v.notice.as_deref(), Some("1 playlist entry not found"));
+        // Something changed, so the session is written again.
+        v.muted = true;
+        v.save_session(true);
+    });
+    assert_eq!(store.load().playlist, vec![fixture("video_only.mp4"), gone], "still there after a save");
+    let _ = std::fs::remove_dir_all(dir);
+}

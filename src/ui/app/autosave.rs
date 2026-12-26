@@ -13,11 +13,15 @@ pub(super) struct Autosave {
     /// The session as last saved (or restored).
     pub(super) saved: Option<Session>,
     saved_at: Instant,
+    /// Why the last save failed, until one works: shown in the status bar,
+    /// since a session that is not saved is a show that will not come back
+    /// as it was left.
+    pub(super) failed: Option<String>,
 }
 
 impl Autosave {
     pub(super) fn new(store: Option<SessionStore>) -> Self {
-        Self { store, saved: None, saved_at: Instant::now() }
+        Self { store, saved: None, saved_at: Instant::now(), failed: None }
     }
 
     /// Whether to save now: there is somewhere to save, and the last save
@@ -32,17 +36,48 @@ impl Autosave {
         if self.saved.as_ref() == Some(&snapshot) {
             return;
         }
-        if let Err(e) = store.save(&snapshot) {
-            log::warn!("saving session: {e:#}");
-        }
-        self.saved = Some(snapshot);
+        // Tried again at the next interval if it fails: `saved` stays as
+        // it was, so the session still counts as changed.
         self.saved_at = Instant::now();
+        match store.save(&snapshot) {
+            Ok(()) => {
+                self.saved = Some(snapshot);
+                self.failed = None;
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                if self.failed.as_ref() != Some(&why) {
+                    log::warn!("saving session: {why}");
+                }
+                self.failed = Some(why);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_that_fails_is_kept_to_show_and_tried_again() {
+        let dir = std::env::temp_dir().join(format!("airsplice-player-autosave-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the session's folder should be: nothing can be written in it.
+        std::fs::write(dir.join("blocked"), b"x").unwrap();
+        let path = dir.join("blocked").join("session.json");
+        let mut a = Autosave::new(Some(SessionStore::new(path)));
+        a.save(Session::default());
+        assert!(a.failed.is_some(), "the failure is kept for the status bar");
+        assert!(a.saved.is_none(), "and the session still counts as unsaved");
+        // Once the folder can be written, the same session is saved.
+        std::fs::remove_file(dir.join("blocked")).unwrap();
+        a.save(Session::default());
+        assert!(a.failed.is_none() && a.saved.is_some());
+        assert!(dir.join("blocked").join("session.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn only_a_changed_session_is_written() {

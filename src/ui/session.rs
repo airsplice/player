@@ -169,10 +169,18 @@ impl Default for Session {
 }
 
 impl Session {
-    /// Drop playlist entries and tabs whose files no longer exist, keeping
-    /// `current` and `active_tab` pointing at the same file (or clearing
-    /// them if that file is gone).
-    pub fn without_missing_files(mut self) -> Self {
+    /// Put right what a session read from disk may have wrong: lengths
+    /// and positions that are not numbers, a volume out of range, tabs
+    /// whose files are gone (`active_tab` follows its file, or falls to
+    /// the first tab).
+    ///
+    /// Playlist entries, followed folders and the files removed from them
+    /// are kept whether or not they are there now. A drive that is not
+    /// plugged in yet at launch would otherwise cost the show its entries
+    /// for good, the next time the session is saved. An entry whose file
+    /// is missing says so when it is played, and a followed folder that is
+    /// missing is left alone by rescans until it is back.
+    pub fn tidied(mut self) -> Self {
         let active_path = self.active_tab.and_then(|i| self.tabs.get(i)).map(|t| t.path.clone());
         self.tabs.retain(|t| t.path.exists());
         for t in &mut self.tabs {
@@ -184,27 +192,24 @@ impl Session {
         if self.active_tab.is_none() && !self.tabs.is_empty() {
             self.active_tab = Some(0);
         }
-        let current_path = self.current.and_then(|i| self.playlist.get(i).cloned());
         self.entry_dissolve.resize(self.playlist.len(), None);
-        let kept: Vec<bool> = self.playlist.iter().map(|p| p.exists()).collect();
-        let mut keep = kept.iter();
-        self.playlist.retain(|_| *keep.next().unwrap());
-        let mut keep = kept.iter();
-        self.entry_dissolve.retain(|_| *keep.next().unwrap());
         for d in self.entry_dissolve.iter_mut() {
             *d = d.filter(|s| s.is_finite() && *s >= 0.0);
         }
-        self.current = current_path.and_then(|c| self.playlist.iter().position(|p| *p == c));
+        self.current = self.current.filter(|c| *c < self.playlist.len());
         if self.current.is_none() {
             self.position = 0.0;
         }
-        self.folders.retain(|f| f.is_dir());
-        self.removed_from_folders.retain(|p| p.exists());
         self.volume = self.volume.clamp(0.0, 1.0);
         if !self.position.is_finite() || self.position < 0.0 {
             self.position = 0.0;
         }
         self
+    }
+
+    /// How many playlist entries have no file now, for a notice at launch.
+    pub fn missing_entries(&self) -> usize {
+        self.playlist.iter().filter(|p| !p.exists()).count()
     }
 }
 
@@ -254,7 +259,7 @@ impl SessionStore {
             }),
             Err(_) => Session::default(),
         }
-        .without_missing_files()
+        .tidied()
     }
 
     /// Write atomically: a crash mid-write never leaves a truncated file.
@@ -335,26 +340,36 @@ mod tests {
     }
 
     #[test]
-    fn missing_files_are_dropped_and_current_follows_its_file() {
+    fn entries_whose_files_are_missing_are_kept_through_a_load_and_a_save() {
         let dir = temp_dir("missing");
-        let (a, b, c) = (dir.join("a.mp3"), dir.join("gone.mp3"), dir.join("c.mp3"));
+        let store = SessionStore::new(dir.join("session.json"));
+        // `gone.mp3` and the folder are on a drive that is not plugged in.
+        let (a, b, c) = (dir.join("a.mp3"), dir.join("drive").join("gone.mp3"), dir.join("c.mp3"));
         std::fs::write(&a, b"x").unwrap();
         std::fs::write(&c, b"x").unwrap();
-        let s = Session {
+        let session = Session {
             playlist: vec![a.clone(), b.clone(), c.clone()],
             entry_dissolve: vec![None, Some(1.0), Some(f32::NAN)],
             current: Some(2),
             position: 40.0,
+            folders: vec![dir.join("drive")],
+            removed_from_folders: vec![dir.join("drive").join("out.mp3")],
             ..Default::default()
-        }
-        .without_missing_files();
-        assert_eq!(s.playlist, vec![a.clone(), c.clone()]);
-        assert_eq!(s.entry_dissolve, vec![None, None], "kept in step with the playlist, bad lengths dropped");
-        assert_eq!((s.current, s.position), (Some(1), 40.0));
+        };
+        store.save(&session).unwrap();
+        let s = store.load();
+        assert_eq!(s.playlist, vec![a.clone(), b.clone(), c.clone()], "the missing entry keeps its place");
+        assert_eq!(s.entry_dissolve, vec![None, Some(1.0), None], "with its length; a bad length is dropped");
+        assert_eq!((s.current, s.position), (Some(2), 40.0));
+        assert_eq!((s.folders.clone(), s.removed_from_folders.clone()), (session.folders.clone(), session.removed_from_folders.clone()));
+        assert_eq!(s.missing_entries(), 1);
+        // Saved again as autosave would, nothing is lost.
+        store.save(&s).unwrap();
+        assert_eq!(store.load().playlist, vec![a.clone(), b, c]);
 
-        let s = Session { playlist: vec![a, b, c], current: Some(1), position: 40.0, ..Default::default() }.without_missing_files();
-        assert_eq!((s.current, s.position), (None, 0.0), "the current file itself is gone");
-        assert_eq!(s.entry_dissolve, vec![None, None], "an older session without lengths");
+        let s = Session { playlist: vec![a], current: Some(4), position: 40.0, ..Default::default() }.tidied();
+        assert_eq!((s.current, s.position), (None, 0.0), "a current entry that is not in the playlist");
+        assert_eq!(s.entry_dissolve, vec![None], "an older session without lengths");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -390,22 +405,12 @@ mod tests {
         std::fs::write(&c, b"x").unwrap();
         let tab = |path: &PathBuf, position: f64| TabState { path: path.clone(), position };
         let s = Session { tabs: vec![tab(&a, 1.0), tab(&gone, 2.0), tab(&c, f64::NAN)], active_tab: Some(2), ..Default::default() }
-            .without_missing_files();
+            .tidied();
         assert_eq!(s.tabs, vec![tab(&a, 1.0), tab(&c, 0.0)], "missing file dropped, bad position reset");
         assert_eq!(s.active_tab, Some(1), "still the same file");
 
-        let s = Session { tabs: vec![tab(&a, 1.0), tab(&gone, 2.0)], active_tab: Some(1), ..Default::default() }.without_missing_files();
+        let s = Session { tabs: vec![tab(&a, 1.0), tab(&gone, 2.0)], active_tab: Some(1), ..Default::default() }.tidied();
         assert_eq!(s.active_tab, Some(0), "the active tab's file is gone: the first tab instead");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn folders_that_are_gone_are_dropped() {
-        let dir = temp_dir("folders");
-        let gone = dir.join("unplugged");
-        let s = Session { folders: vec![dir.clone(), gone.clone()], removed_from_folders: vec![gone.join("a.mp4")], ..Default::default() }
-            .without_missing_files();
-        assert_eq!((s.folders, s.removed_from_folders), (vec![dir.clone()], vec![]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
