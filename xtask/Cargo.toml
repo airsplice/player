@@ -9,9 +9,12 @@ serde_json = "1.0.154"
 # Draws the icons from assets/icon.svg.
 resvg = { version = "0.45", default-features = false }
 
-# `cargo xtask remote` sends MIDI Show Control through a virtual CoreMIDI port.
-[target.'cfg(target_os = "macos")'.dependencies]
-coremidi = "0.8"
+# `cargo xtask remote` writes OSC as Lighting does, and sends MIDI Show
+# Control through a virtual CoreMIDI port.
+airsplice-remote = { path = "../../common/crates/remote" }
+airsplice-midi = { path = "../../common/crates/midi" }
+# and DMX as a desk does.
+airsplice-dmx = { path = "../../common/crates/dmx" }
 
 [dev-dependencies]
 # The tests read the packets back with the player's own parsers.

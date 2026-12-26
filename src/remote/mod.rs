@@ -5,7 +5,6 @@
 //! sends them to the app, which carries them out as soon as they arrive.
 //! Nothing listens until the app switches a listener on.
 
-pub mod midi;
 pub mod msc;
 pub mod osc;
 pub mod personality;
@@ -17,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use airsplice_midi as midi;
 use async_channel::Sender;
 use socket2::{Domain, Socket, Type};
 
@@ -295,6 +295,10 @@ struct Midi {
     turns: std::sync::atomic::AtomicU64,
 }
 
+/// What the player shows other MIDI software: its client, and on Linux
+/// the port every input is connected to.
+const MIDI_NAMES: midi::Names = midi::Names { client: "Airsplice Player", port: "MIDI Show Control" };
+
 /// The MIDI thread, once started; retried if it could not open MIDI.
 static MIDI: std::sync::Mutex<Option<Arc<Midi>>> = std::sync::Mutex::new(None);
 
@@ -352,7 +356,7 @@ impl Midi {
                 }
             }
         });
-        let mut inputs = match midi::Inputs::new(on) {
+        let mut inputs = match midi::Inputs::new(MIDI_NAMES, midi::Messages::SysEx, on) {
             Ok(inputs) => inputs,
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -469,7 +473,7 @@ mod tests {
         let port = free_port();
         let remote = Remote::start(&Config { osc: Some(port), dmx: None, msc: None }, tx);
         assert!(remote.problems().is_empty(), "{:?}", remote.problems());
-        send(port, &rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage { addr: "/airsplice/clip/4".into(), args: vec![] })).unwrap());
+        send(port, &airsplice_remote::osc::message("/airsplice/clip/4", &[]));
         assert_eq!(next(&rx), Event::Receiving(Source::Osc, true));
         assert_eq!(next(&rx), Event::Command(Command::Play(4)));
         drop(remote);

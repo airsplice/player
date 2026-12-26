@@ -6,6 +6,8 @@
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use airsplice_remote::osc::{OscType as Arg, message as osc_message};
+
 pub const USAGE: &str = "\
 usage: cargo xtask remote <what> [options]
 
@@ -42,8 +44,7 @@ arrives.";
 
 type Result<T = ()> = std::result::Result<T, String>;
 
-const ARTNET_PORT: u16 = 6454;
-const SACN_PORT: u16 = 5568;
+use airsplice_dmx::{ARTNET_PORT, SACN_PORT};
 
 #[derive(Debug)]
 struct Options {
@@ -123,7 +124,7 @@ pub fn run(args: &[&str]) -> Result {
         ["demo", "dmx"] => demo_dmx(&o),
         ["demo", "msc"] => demo_msc(&o),
         ["osc", address, args @ ..] => {
-            let args: Vec<Arg> = args.iter().map(|a| Arg::parse(a)).collect();
+            let args: Vec<Arg> = args.iter().map(|a| parse_arg(a)).collect();
             Osc::new(&o)?.send(address, &args)
         }
         ["dmx", levels @ ..] if !levels.is_empty() => {
@@ -146,53 +147,15 @@ pub fn run(args: &[&str]) -> Result {
 
 // ---- OSC --------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-enum Arg {
-    Int(i32),
-    Float(f32),
-    Str(String),
-}
-
-impl Arg {
-    fn parse(a: &str) -> Arg {
-        if let Ok(i) = a.parse() {
-            Arg::Int(i)
-        } else if let Ok(f) = a.parse() {
-            Arg::Float(f)
-        } else {
-            Arg::Str(a.into())
-        }
+/// An argument as typed: an int, a float or a string.
+fn parse_arg(a: &str) -> Arg {
+    if let Ok(i) = a.parse() {
+        Arg::Int(i)
+    } else if let Ok(f) = a.parse() {
+        Arg::Float(f)
+    } else {
+        Arg::String(a.into())
     }
-}
-
-/// An OSC string: its bytes, a 0, padded to four bytes.
-fn osc_string(out: &mut Vec<u8>, s: &str) {
-    out.extend(s.as_bytes());
-    out.push(0);
-    while !out.len().is_multiple_of(4) {
-        out.push(0);
-    }
-}
-
-fn osc_message(address: &str, args: &[Arg]) -> Vec<u8> {
-    let mut out = Vec::new();
-    osc_string(&mut out, address);
-    let tags: String = std::iter::once(',')
-        .chain(args.iter().map(|a| match a {
-            Arg::Int(_) => 'i',
-            Arg::Float(_) => 'f',
-            Arg::Str(_) => 's',
-        }))
-        .collect();
-    osc_string(&mut out, &tags);
-    for a in args {
-        match a {
-            Arg::Int(i) => out.extend(i.to_be_bytes()),
-            Arg::Float(f) => out.extend(f.to_be_bytes()),
-            Arg::Str(s) => osc_string(&mut out, s),
-        }
-    }
-    out
 }
 
 struct Osc {
@@ -215,52 +178,8 @@ impl Osc {
 
 // ---- DMX --------------------------------------------------------------------
 
-fn artnet_packet(universe: u16, sequence: u8, slots: &[u8; 512]) -> Vec<u8> {
-    let mut p = b"Art-Net\0".to_vec();
-    // OpDmx (low byte first), protocol version 14, sequence, physical port.
-    p.extend([0x00, 0x50, 0, 14, sequence, 0]);
-    // The 15-bit port-address: SubUni, then Net.
-    p.extend([(universe & 0xff) as u8, (universe >> 8) as u8 & 0x7f]);
-    p.extend(512u16.to_be_bytes());
-    p.extend(slots);
-    p
-}
-
-/// This sender's sACN component id.
-const CID: [u8; 16] = *b"airsplice-xtask!";
-
-fn sacn_packet(universe: u16, sequence: u8, slots: &[u8; 512]) -> Vec<u8> {
-    let mut p = Vec::with_capacity(638);
-    // Root layer.
-    p.extend([0x00, 0x10, 0x00, 0x00]);
-    p.extend(b"ASC-E1.17\0\0\0");
-    p.extend([0, 0]); // flags and length, filled in below
-    p.extend(4u32.to_be_bytes());
-    p.extend(CID);
-    // Framing layer.
-    p.extend([0, 0]);
-    p.extend(2u32.to_be_bytes());
-    let mut name = [0u8; 64];
-    name[..21].copy_from_slice(b"Airsplice test sender");
-    p.extend(name);
-    p.push(100); // priority
-    p.extend([0, 0]); // synchronization address: none
-    p.push(sequence);
-    p.push(0); // options
-    p.extend(universe.to_be_bytes());
-    // DMP layer: set property, levels from address 0.
-    p.extend([0, 0]);
-    p.extend([0x02, 0xa1, 0, 0, 0, 1]);
-    p.extend(513u16.to_be_bytes());
-    p.push(0); // start code
-    p.extend(slots);
-    // Each layer's flags (0x7) and length, from its own start.
-    let len = p.len();
-    for at in [16, 38, 115] {
-        p[at..at + 2].copy_from_slice(&(0x7000 | (len - at) as u16).to_be_bytes());
-    }
-    p
-}
+/// Who this sender says it is in its sACN packets.
+const SACN_SOURCE: airsplice_dmx::SacnSource = airsplice_dmx::SacnSource { cid: *b"airsplice-xtask!", name: "Airsplice test sender", priority: 100 };
 
 struct Dmx {
     socket: UdpSocket,
@@ -278,8 +197,7 @@ impl Dmx {
         let universe = o.universe();
         let to = match (o.sacn, o.multicast) {
             (true, true) => {
-                let [hi, lo] = universe.to_be_bytes();
-                (Ipv4Addr::new(239, 255, hi, lo), SACN_PORT)
+                (airsplice_dmx::sacn_group(universe), SACN_PORT)
             }
             (true, false) => (o.host, SACN_PORT),
             (false, _) => (o.host, ARTNET_PORT),
@@ -299,7 +217,7 @@ impl Dmx {
         // sACN sequence numbers start at 1 by convention; Art-Net's 0
         // means none.
         self.sequence = self.sequence.wrapping_add(1).max(1);
-        let packet = if self.sacn { sacn_packet(self.universe, self.sequence, &slots) } else { artnet_packet(self.universe, self.sequence, &slots) };
+        let packet = if self.sacn { airsplice_dmx::sacn(&SACN_SOURCE, self.universe, self.sequence, &slots, false) } else { airsplice_dmx::artnet(self.universe, self.sequence, &slots) };
         self.socket.send_to(&packet, self.to).map_err(|e| format!("send to {}:{}: {e}", self.to.0, self.to.1))?;
         Ok(())
     }
@@ -342,39 +260,22 @@ fn msc_message(device: u8, format: u8, words: &str) -> Result<Vec<u8>> {
 }
 
 /// A virtual MIDI input for the player to find, as a desk's would be.
-#[cfg(target_os = "macos")]
-struct Midi {
-    _client: coremidi::Client,
-    source: coremidi::VirtualSource,
-}
+struct Midi(airsplice_midi::VirtualSource);
 
-#[cfg(target_os = "macos")]
 impl Midi {
     fn new() -> Result<Self> {
-        let client = coremidi::Client::new("Airsplice test sender").map_err(|s| format!("CoreMIDI error {s}"))?;
-        let source = client.virtual_source("Airsplice test sender").map_err(|s| format!("CoreMIDI error {s}"))?;
+        if cfg!(not(target_os = "macos")) {
+            return Err("sending MIDI Show Control needs macOS (CoreMIDI)".into());
+        }
+        let source = airsplice_midi::VirtualSource::open("Airsplice test sender")?;
         // The player looks for new MIDI inputs every second.
         println!("MIDI input \"Airsplice test sender\" is up; giving the player 2.5 s to find it");
         std::thread::sleep(Duration::from_millis(2500));
-        Ok(Self { _client: client, source })
+        Ok(Self(source))
     }
 
     fn send(&mut self, message: &[u8]) -> Result {
-        self.source.received(&coremidi::PacketBuffer::new(0, message)).map_err(|s| format!("CoreMIDI error {s}"))
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-struct Midi;
-
-#[cfg(not(target_os = "macos"))]
-impl Midi {
-    fn new() -> Result<Self> {
-        Err("sending MIDI Show Control needs macOS (CoreMIDI)".into())
-    }
-
-    fn send(&mut self, _: &[u8]) -> Result {
-        Ok(())
+        self.0.send(message)
     }
 }
 
@@ -400,11 +301,11 @@ fn demo_osc(o: &Options) -> Result {
         ("/airsplice/clip", &[Arg::Int(2)], "entry 2 plays"),
         ("/airsplice/pause", &[], "pauses"),
         ("/airsplice/play", &[], "plays on from where it paused"),
-        ("/airsplice/mode", &[Arg::Str("loop".into())], "status bar shows Loop; entry 2 repeats at its end"),
+        ("/airsplice/mode", &[Arg::String("loop".into())], "status bar shows Loop; entry 2 repeats at its end"),
         ("/airsplice/intensity", &[Arg::Float(0.4)], "picture dims; status bar shows Intensity 40%"),
         ("/airsplice/volume", &[Arg::Float(0.3)], "quieter"),
         ("/airsplice/intensity", &[Arg::Int(1)], "full picture; the intensity goes from the status bar"),
-        ("/airsplice/mode", &[Arg::Str("playlist".into())], "Loop goes from the status bar"),
+        ("/airsplice/mode", &[Arg::String("playlist".into())], "Loop goes from the status bar"),
         ("/airsplice/next", &[], "entry 3"),
         ("/airsplice/previous", &[], "back to entry 2"),
         ("/airsplice/clip/3", &[Arg::Float(0.0)], "nothing: a button's release"),
@@ -493,14 +394,14 @@ fn demo_msc(o: &Options) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use airsplice_player::remote::{Command, EndMode, dmx, msc, osc};
+    use airsplice_player::remote::{Command, EndMode, msc, osc};
 
     #[test]
     fn osc_messages_read_back_as_the_player_reads_them() {
         assert_eq!(osc::commands(&osc_message("/airsplice/clip/2", &[])), vec![Command::Play(2)]);
-        assert_eq!(osc::commands(&osc_message("/airsplice/clip", &[Arg::parse("7")])), vec![Command::Play(7)]);
-        assert_eq!(osc::commands(&osc_message("/airsplice/intensity", &[Arg::parse("0.4")])), vec![Command::Intensity(0.4)]);
-        assert_eq!(osc::commands(&osc_message("/airsplice/mode", &[Arg::parse("loop")])), vec![Command::EndMode(EndMode::Loop)]);
+        assert_eq!(osc::commands(&osc_message("/airsplice/clip", &[parse_arg("7")])), vec![Command::Play(7)]);
+        assert_eq!(osc::commands(&osc_message("/airsplice/intensity", &[parse_arg("0.4")])), vec![Command::Intensity(0.4)]);
+        assert_eq!(osc::commands(&osc_message("/airsplice/mode", &[parse_arg("loop")])), vec![Command::EndMode(EndMode::Loop)]);
         assert_eq!(osc::commands(&osc_message("/airsplice/clip/3", &[Arg::Float(0.0)])), vec![], "a release");
     }
 
@@ -508,12 +409,12 @@ mod tests {
     fn dmx_packets_read_back_as_the_player_reads_them() {
         let mut slots = [0u8; 512];
         slots[..4].copy_from_slice(&[2, 60, 255, 80]);
-        let a = artnet_packet(0x0123, 1, &slots);
-        let u = dmx::parse_artnet(&a).expect("Art-Net");
+        let a = airsplice_dmx::artnet(0x0123, 1, &slots);
+        let u = airsplice_dmx::parse_artnet(&a).expect("Art-Net");
         assert_eq!((u.number, &u.slots[..4], u.slots.len()), (0x0123, &[2, 60, 255, 80][..], 512));
-        let s = sacn_packet(7, 1, &slots);
+        let s = airsplice_dmx::sacn(&SACN_SOURCE, 7, 1, &slots, false);
         assert_eq!(s.len(), 638);
-        let u = dmx::parse_sacn(&s).expect("sACN");
+        let u = airsplice_dmx::parse_sacn(&s).expect("sACN");
         assert_eq!((u.number, &u.slots[..4], u.slots.len(), u.source.map(|(_, p)| p)), (7, &[2, 60, 255, 80][..], 512, Some(100)));
         // The lengths the standard asks for, from each layer's start.
         assert_eq!((&s[16..18], &s[38..40], &s[115..117]), (&[0x72, 0x6e][..], &[0x72, 0x58][..], &[0x72, 0x0b][..]));

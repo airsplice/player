@@ -11,6 +11,7 @@ and the OS or a bundled C library where it does not.
 |---|---|---|
 | media | `src/media/` | The playback engine: demuxing, decoding, audio output and the clock, A/V sync, stills, upscaling. Knows nothing of windows. |
 | remote | `src/remote/` | Remote control: OSC, Art-Net and sACN (DMX), and MIDI Show Control listeners that turn packets into commands. |
+| remote messages | airsplice-common | OSC read and written, and MIDI Show Control read (`crates/remote`); MIDI inputs through CoreMIDI, the ALSA sequencer and WinMM (`crates/midi`). |
 | output | `src/output/` | Sharing: the mixer that composes what is on screen at a fixed size, and the Syphon, Spout and OMT outputs it feeds. |
 | omt | airsplice-common | OMT: sending, receiving, DNS-SD discovery, and the VMX encoder and decoder. |
 | syphon | airsplice-common | Syphon (macOS): a server, a client and the directory of servers, on CoreFoundation and IOSurface alone. |
@@ -225,7 +226,8 @@ shared helpers in `tests/mod.rs`.
 | `src/ui/app/tests/` | the window's tests on GPUI's test platform |
 | `src/ui/widgets.rs`, `src/ui/format.rs` | small widgets; formatting helpers |
 | `src/ui/` (other files) | session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
-| `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, and the DMX channels |
+| `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, what each OSC address and MSC command does, and the DMX channels |
+| airsplice-common's `crates/remote/`, `crates/midi/` | OSC and MSC messages read, and the MIDI inputs |
 | `src/output/mod.rs` | the mixer, the `Sink` trait, starting each output, and closing them on the setup thread |
 | `src/output/compose.rs` | layers onto the canvas: fitting, dissolve, intensity |
 | `src/output/video.rs` | the same for layers that are all video, kept as YUV planes |

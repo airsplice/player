@@ -69,6 +69,17 @@ name = "airsplice-memory"
 version = "0.1.0"
 
 [[package]]
+name = "airsplice-midi"
+version = "0.1.0"
+dependencies = [
+ "alsa",
+ "core-foundation-sys",
+ "coremidi",
+ "log",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "airsplice-omt"
 version = "0.1.0"
 dependencies = [
@@ -86,15 +97,15 @@ dependencies = [
  "airsplice-dmx",
  "airsplice-file",
  "airsplice-memory",
+ "airsplice-midi",
  "airsplice-omt",
+ "airsplice-remote",
  "airsplice-spout",
  "airsplice-syphon",
  "airsplice-ui",
  "airsplice-vp8",
- "alsa",
  "anyhow",
  "async-channel 2.5.0",
- "core-foundation-sys",
  "coremidi",
  "cpal",
  "cros-codecs",
@@ -122,7 +133,6 @@ dependencies = [
  "raw-window-handle",
  "rayon",
  "ropus",
- "rosc",
  "rubato",
  "serde",
  "serde_json",
@@ -132,8 +142,14 @@ dependencies = [
  "usvg",
  "v4l2r",
  "wgpu",
- "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "airsplice-remote"
+version = "0.1.0"
+dependencies = [
+ "rosc",
 ]
 
 [[package]]
@@ -8756,8 +8772,10 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "airsplice-dmx",
+ "airsplice-midi",
  "airsplice-player",
- "coremidi",
+ "airsplice-remote",
  "resvg",
  "serde_json",
 ]
