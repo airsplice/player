@@ -33,9 +33,9 @@ image = { version = "0.25.1", default-features = false, features = ["png", "jpeg
 gif = "0.14"
 # VP8 video: our own decoder (crates/vp8).
 airsplice-vp8 = { path = "crates/vp8" }
-# Art-Net and sACN packets (crates/dmx).
+# Art-Net and sACN packets (airsplice-common).
 airsplice-dmx = { path = "../common/crates/dmx" }
-# .airsplice playlist files (crates/file).
+# .airsplice playlist files (airsplice-common).
 airsplice-file = { path = "../common/crates/file" }
 # The palette, icons and small components the apps share, the macOS screen
 # covering, and the allocator setting.
@@ -71,7 +71,7 @@ airsplice-midi = { path = "../common/crates/midi" }
 socket2 = { version = "0.6.5", features = ["all"] }
 if-addrs = "0.15.0"
 async-channel = "2.5.0"
-# OMT output (crates/omt).
+# OMT output (airsplice-common).
 airsplice-omt = { path = "../common/crates/omt" }
 
 [profile.dev]
@@ -108,7 +108,7 @@ cpal = { version = "0.18.2", features = ["pulseaudio"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 # The window handle souvlaki needs for Windows media controls.
 raw-window-handle = "0.6"
-# Spout output (crates/spout).
+# Spout output (airsplice-common).
 airsplice-spout = { path = "../common/crates/spout" }
 
 # The Windows exe's icon and title: see build.rs.
@@ -126,7 +126,7 @@ objc2-core-video = "0.3.2"
 objc2-core-foundation = "0.3.2"
 # The output windows' native window, to place them over the menu bar.
 raw-window-handle = "0.6"
-# Syphon output (crates/syphon).
+# Syphon output (airsplice-common).
 airsplice-syphon = { path = "../common/crates/syphon" }
 # Real-time upscaling with MetalFX, the system's GPU upscaler.
 objc2 = "0.6"
@@ -147,7 +147,8 @@ usvg = "0.45"
 symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }
 # Decodes 5.1 and 7.1 AAC-LC; see vendor/symphonia-codec-aac/PATCHED.md.
 symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
-# Builds on Linux with current libc; see vendor/xattr/PATCHED.md.
+# Builds on Linux with current libc; see vendor/xattr/PATCHED.md in
+# airsplice-common.
 xattr = { path = "../common/vendor/xattr" }
 # Parses 4K wavefront HEVC streams; see vendor/cros-codecs/PATCHED.md.
 cros-codecs = { path = "vendor/cros-codecs" }

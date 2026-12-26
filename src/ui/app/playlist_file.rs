@@ -1,4 +1,4 @@
-//! Opening and saving `.airsplice` playlist files (see `crates/file`).
+//! Opening and saving `.airsplice` playlist files (see airsplice-file).
 //!
 //! Opening one adds its entries to the playlist, each with the dissolve
 //! length the file gives it. Saving writes the playlist with those lengths.
