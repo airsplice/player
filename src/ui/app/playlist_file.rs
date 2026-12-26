@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use airsplice_file::{Document, Entry, Error, Playlist as FilePlaylist, is_airsplice_file, relative_path};
+use airsplice_file::{Entry, Error, Playlist as FilePlaylist, is_airsplice_file, relative_path};
 
 use super::*;
 
@@ -34,14 +34,16 @@ pub(super) fn expand(paths: &[PathBuf]) -> Expanded {
             continue;
         }
         let name = file_name(path);
-        let doc = match Document::read(path) {
-            Ok(doc) => doc,
+        // Only the player's section is read: a lighting show in the
+        // same file can be very large.
+        let player = match airsplice_file::read_player(path) {
+            Ok(player) => player,
             Err(e) => {
                 problems.push(format!("{name}: {e}"));
                 continue;
             }
         };
-        let Some(playlist) = doc.player.and_then(|p| p.playlist) else {
+        let Some(playlist) = player.and_then(|p| p.playlist) else {
             problems.push(format!("{name}: no playlist in it"));
             continue;
         };
@@ -207,12 +209,13 @@ impl SaveJob {
         // Over an existing file, what other tools wrote in it stays. One
         // that cannot be read is left alone rather than lose its contents.
         let _lock = airsplice_file::Lock::take_within_async(&path, SAVE_LOCK_TIMEOUT, sleep).await.map_err(|e| format!("{name}: {e}"))?;
-        let mut doc = match Document::read(&path) {
-            Ok(doc) => doc,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Document::default(),
+        // The other tools' sections are carried over as the text they
+        // are, unread.
+        let mut player = match airsplice_file::read_player(&path) {
+            Ok(player) => player.unwrap_or_default(),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(format!("{name} is not readable as a playlist ({e}), so it was left alone")),
         };
-        let mut player = doc.player.take().unwrap_or_default();
         let old = player.playlist.take().unwrap_or_default();
         // Keys other tools set on an entry stay with that entry's file.
         let mut extras: Vec<(PathBuf, _)> = old
@@ -237,8 +240,7 @@ impl SaveJob {
         // Lengths are written per entry, so the playlist-wide one (already
         // given to each of its entries when opened) is not kept.
         player.playlist = Some(FilePlaylist { name: self.name, dissolve: None, entries, other: old.other });
-        doc.player = Some(player);
-        doc.write(&path).map_err(|e| format!("{name}: {e}"))?;
+        airsplice_file::write_player(&path, &player).map_err(|e| format!("{name}: {e}"))?;
         Ok(path)
     }
 }

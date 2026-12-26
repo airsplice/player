@@ -28,6 +28,13 @@
 //! file back, so tools can add their own without breaking each other.
 //! Relative paths are relative to the file's folder.
 //!
+//! A tool reads and writes its own section and no other
+//! ([`read_section`], [`write_section`]): the rest of the file is carried
+//! over as the text it is, comments and all, and is never read as YAML.
+//! Sections differ in size by orders of magnitude, and a lighting show
+//! of a few megabytes takes hundreds once read, which no other tool
+//! should pay for on every save.
+//!
 //! Several tools may have one file open and save at the same moment. Each
 //! reads the file, replaces its own section and writes it back, holding a
 //! [`Lock`] from before the read until after the write, so no tool writes
@@ -239,8 +246,9 @@ impl Drop for Lock {
 /// a heap of its own in glibc, and a heap keeps what is freed into it: so
 /// one background thread after another grows by a save's worth and stays
 /// that size, and a tool that saves now and then holds more memory with
-/// every thread a save has landed on. This trims every heap. It does
-/// nothing where the allocator is not glibc's.
+/// every thread a save has landed on. This trims every heap. macOS's
+/// allocator keeps freed memory to hand in much the same way, and is
+/// asked to let go of it. Elsewhere this does nothing.
 pub fn give_back_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -250,6 +258,16 @@ pub fn give_back_memory() {
         // SAFETY: glibc's own call to release free memory; it takes any
         // value and may be called from any thread.
         unsafe { malloc_trim(0) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: the system allocator's own call to release what it is
+        // keeping free: no zone means every zone, a goal of 0 as much as
+        // there is, and it may be called from any thread.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
     }
 }
 
@@ -330,47 +348,283 @@ impl Document {
     /// The temporary file is this write's own, so writers at the same
     /// moment (other tools, or threads) never mix their bytes.
     pub fn write(&self, path: &Path) -> Result<(), Error> {
-        static WRITES: AtomicU64 = AtomicU64::new(0);
-        let yaml = self.to_yaml()?;
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-        let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, yaml)?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })?;
-        Ok(())
+        write_text(path, &self.to_yaml()?)
     }
 
     pub fn from_yaml(text: &str) -> Result<Self, Error> {
         let Value::Mapping(mut top) = serde_norway::from_str::<Value>(text)? else { return Err(Error::NotAirsplice) };
         // The version first: a newer file is reported as newer, not as
         // whatever its new shape fails on.
-        let version = match top.shift_remove(VERSION_KEY) {
-            Some(Value::Number(n)) => n.as_u64().filter(|v| *v >= 1).ok_or_else(|| invalid("version: a whole number from 1"))?,
-            Some(_) => return Err(invalid("version: a whole number from 1")),
-            None => return Err(Error::NotAirsplice),
-        };
-        if version > VERSION {
-            return Err(Error::Newer(version));
-        }
+        check_version(top.shift_remove(VERSION_KEY))?;
         let player = top.shift_remove(PLAYER_KEY).map(parse_player).transpose()?;
         Ok(Self { player, other: top })
     }
 
     pub fn to_yaml(&self) -> Result<String, Error> {
-        let mut top = Mapping::new();
-        top.insert(VERSION_KEY.into(), VERSION.into());
-        if let Some(p) = &self.player {
-            top.insert(PLAYER_KEY.into(), player_value(p)?);
+        /// The file's top level, written from where its sections are: a
+        /// big section (a lighting show's cues) is not copied to be
+        /// written.
+        struct Top<'a> {
+            player: Option<Value>,
+            other: &'a Mapping,
         }
-        for (k, v) in &self.other {
-            if !matches!(k.as_str(), Some(VERSION_KEY | PLAYER_KEY)) {
-                top.insert(k.clone(), v.clone());
+        impl serde::Serialize for Top<'_> {
+            fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = ser.serialize_map(None)?;
+                map.serialize_entry(VERSION_KEY, &VERSION)?;
+                if let Some(p) = &self.player {
+                    map.serialize_entry(PLAYER_KEY, p)?;
+                }
+                for (k, v) in self.other {
+                    if !matches!(k.as_str(), Some(VERSION_KEY | PLAYER_KEY)) {
+                        map.serialize_entry(k, v)?;
+                    }
+                }
+                map.end()
             }
         }
-        Ok(serde_norway::to_string(&top)?)
+        let player = self.player.as_ref().map(player_value).transpose()?;
+        Ok(serde_norway::to_string(&Top { player, other: &self.other })?)
     }
+}
+
+/// The file's `version`, as read: refused when it is missing, not a whole
+/// number from 1, or newer than this crate reads.
+fn check_version(version: Option<Value>) -> Result<(), Error> {
+    let version = match version {
+        Some(Value::Number(n)) => n.as_u64().filter(|v| *v >= 1).ok_or_else(|| invalid("version: a whole number from 1"))?,
+        Some(_) => return Err(invalid("version: a whole number from 1")),
+        None => return Err(Error::NotAirsplice),
+    };
+    if version > VERSION {
+        return Err(Error::Newer(version));
+    }
+    Ok(())
+}
+
+/// Write `text` to `path` atomically: a crash mid-write never leaves half
+/// a file. The temporary file is this write's own, so writers at the same
+/// moment (other tools, or threads) never mix their bytes.
+fn write_text(path: &Path, text: &str) -> Result<(), Error> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
+/// Read the top-level section `key` of the file at `path`, or none when
+/// the file has no such section.
+///
+/// Only that section is read as YAML. A show's sections differ in size by
+/// orders of magnitude (a lighting show's cues run to megabytes, and to
+/// hundreds of megabytes once read), so a tool that opens or saves a show
+/// reads its own section and leaves the others as the text they are. A
+/// file laid out in a way this cannot split with certainty is read whole,
+/// as [`Document::read`] does.
+pub fn read_section(path: &Path, key: &str) -> Result<Option<Value>, Error> {
+    let text = std::fs::read_to_string(path)?;
+    match Sections::split(&text) {
+        Some(sections) => {
+            sections.check_version()?;
+            sections.get(key)
+        }
+        None => {
+            let Value::Mapping(mut top) = serde_norway::from_str::<Value>(&text)? else { return Err(Error::NotAirsplice) };
+            check_version(top.shift_remove(VERSION_KEY))?;
+            Ok(top.shift_remove(key))
+        }
+    }
+}
+
+/// Put `value` in the file at `path` as its top-level section `key`, in
+/// place of what was there, atomically; a file that is not there yet is
+/// made. Every other section stays as it was, byte for byte, comments
+/// included, and is not read as YAML (see [`read_section`]). Hold the
+/// file's [`Lock`] around it.
+///
+/// `value` is written as it is serialized, so a very large section need
+/// not be built as one [`Value`] first: it can hand over a piece at a time.
+pub fn write_section<T: serde::Serialize + ?Sized>(path: &Path, key: &str, value: &T) -> Result<(), Error> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!("{VERSION_KEY}: {VERSION}\n"),
+        Err(e) => return Err(e.into()),
+    };
+    match Sections::split(&text) {
+        Some(mut sections) => {
+            sections.check_version()?;
+            sections.set(key, value)?;
+            write_text(path, &sections.text())
+        }
+        None => {
+            let mut doc = Document::from_yaml(&text)?;
+            let value = serde_norway::to_value(value)?;
+            if key == PLAYER_KEY {
+                doc.player = Some(parse_player(value)?);
+            } else {
+                doc.other.insert(key.into(), value);
+            }
+            doc.write(path)
+        }
+    }
+}
+
+/// The player's section of the file at `path` (see [`read_section`]).
+pub fn read_player(path: &Path) -> Result<Option<Player>, Error> {
+    read_section(path, PLAYER_KEY)?.map(parse_player).transpose()
+}
+
+/// Put `player` in the file at `path` as the player's section (see
+/// [`write_section`]).
+pub fn write_player(path: &Path, player: &Player) -> Result<(), Error> {
+    write_section(path, PLAYER_KEY, &player_value(player)?)
+}
+
+/// A file as the text of its top-level sections, in order.
+struct Sections {
+    parts: Vec<Part>,
+    /// Comments and blank lines after the last section.
+    tail: String,
+}
+
+struct Part {
+    /// Comments and blank lines above the section, which stay with it.
+    lead: String,
+    key: String,
+    /// From the key's line to the last line of its value.
+    body: String,
+}
+
+impl Sections {
+    /// `text` by its top-level keys, or none when it is not laid out
+    /// plainly enough to be sure where each section ends: then the file
+    /// is read whole instead. Plain is what the tools write and what most
+    /// people do: each key at the start of a line, its value on that line
+    /// or indented under it (a list may sit level with its key), nothing
+    /// else at the start of a line but comments, and no anchors or
+    /// aliases, which may reach from one section into another.
+    fn split(text: &str) -> Option<Sections> {
+        let mut parts: Vec<Part> = Vec::new();
+        // Comments and blank lines not yet known to belong above the next
+        // key or inside the value before it.
+        let mut pending = String::new();
+        for line in text.split_inclusive('\n') {
+            let content = line.trim_end_matches(['\n', '\r']);
+            match content.chars().next() {
+                None | Some('#') => pending.push_str(line),
+                Some(' ') => {
+                    if content.trim().is_empty() {
+                        pending.push_str(line);
+                        continue;
+                    }
+                    if refers(content) {
+                        return None;
+                    }
+                    let part = parts.last_mut()?;
+                    part.body.push_str(&std::mem::take(&mut pending));
+                    part.body.push_str(line);
+                }
+                Some('-') if content == "-" || content.starts_with("- ") => {
+                    if refers(content) {
+                        return None;
+                    }
+                    let part = parts.last_mut()?;
+                    part.body.push_str(&std::mem::take(&mut pending));
+                    part.body.push_str(line);
+                }
+                Some(c) if c.is_ascii_alphanumeric() || c == '_' => {
+                    let end = content.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))?;
+                    let (key, rest) = content.split_at(end);
+                    let rest = rest.strip_prefix(':')?;
+                    if !(rest.is_empty() || rest.starts_with(' ')) || !closed(rest.trim()) || parts.iter().any(|p| p.key == key) {
+                        return None;
+                    }
+                    parts.push(Part { lead: std::mem::take(&mut pending), key: key.to_string(), body: line.to_string() });
+                }
+                Some(_) => return None,
+            }
+        }
+        Some(Sections { parts, tail: pending })
+    }
+
+    fn check_version(&self) -> Result<(), Error> {
+        check_version(self.get(VERSION_KEY)?)
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Value>, Error> {
+        let Some(part) = self.parts.iter().find(|p| p.key == key) else { return Ok(None) };
+        let Value::Mapping(mut map) = serde_norway::from_str::<Value>(&part.body)? else { return Err(invalid(format!("{key}: not a section"))) };
+        Ok(map.shift_remove(key))
+    }
+
+    /// A section new to the file goes where a file written whole has it:
+    /// the player's after the version, any other at the end.
+    fn set<T: serde::Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+        struct One<'a, T: ?Sized>(&'a str, &'a T);
+        impl<T: serde::Serialize + ?Sized> serde::Serialize for One<'_, T> {
+            fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = ser.serialize_map(Some(1))?;
+                map.serialize_entry(self.0, self.1)?;
+                map.end()
+            }
+        }
+        let body = serde_norway::to_string(&One(key, value))?;
+        if let Some(part) = self.parts.iter_mut().find(|p| p.key == key) {
+            part.body = body;
+            return Ok(());
+        }
+        let part = Part { lead: String::new(), key: key.to_string(), body };
+        match self.parts.iter().position(|p| p.key == VERSION_KEY).filter(|_| key == PLAYER_KEY) {
+            Some(version) => self.parts.insert(version + 1, part),
+            None => self.parts.push(part),
+        }
+        Ok(())
+    }
+
+    fn text(&self) -> String {
+        let mut text = String::with_capacity(self.parts.iter().map(|p| p.lead.len() + p.body.len() + 1).sum::<usize>() + self.tail.len());
+        for part in &self.parts {
+            text.push_str(&part.lead);
+            text.push_str(&part.body);
+            if !part.body.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        text.push_str(&self.tail);
+        text
+    }
+}
+
+/// Whether what follows a top-level key on its line ends on that line: a
+/// quoted string or a `[...]` or `{...}` that runs on to later lines may
+/// have a line that looks like a key in it.
+fn closed(rest: &str) -> bool {
+    match rest.chars().next() {
+        Some(open @ ('"' | '\'')) => rest.len() >= 2 && rest.ends_with(open),
+        Some('[') => rest.ends_with(']'),
+        Some('{') => rest.ends_with('}'),
+        Some('&' | '*' | '!') => false,
+        _ => true,
+    }
+}
+
+/// Whether a line inside a section may name an anchor or an alias: where
+/// a value starts, it starts with `&` or `*`. A plain string that happens
+/// to is counted too, which costs only reading the file whole.
+fn refers(line: &str) -> bool {
+    let mut value = line.trim_start();
+    while let Some(rest) = value.strip_prefix("- ") {
+        value = rest.trim_start();
+    }
+    let starts = |v: &str| v.starts_with(['&', '*']);
+    starts(value) || value.split(": ").skip(1).any(|v| starts(v.trim_start()))
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -501,6 +755,138 @@ player:
     - path: /media/talk.mp4
       dissolve: 0
 ";
+
+    /// A folder of this test's own.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("airsplice-file-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const SHOW: &str = "\
+# The spring show.
+version: 1
+player:
+  version: 1
+  playlist:
+    entries:
+    - intro.mp4
+
+# Do not touch: Sam's looks.
+lighting:
+  version: 1
+  cues:
+  - number: 1
+    note: \"house: half\"   # for the walk-in
+list:
+- one
+- two
+graphics:
+  version: 1
+  title: |
+    Two lines
+    of it
+# The end.
+";
+
+    #[test]
+    fn a_section_is_written_with_the_others_left_as_their_text() {
+        let path = folder("splice").join("show.airsplice");
+        std::fs::write(&path, SHOW).unwrap();
+        assert_eq!(Sections::split(SHOW).unwrap().text(), SHOW, "split and put back, it is the same text");
+        let mut graphics = Mapping::new();
+        graphics.insert("version".into(), 1.into());
+        graphics.insert("title".into(), "One line".into());
+        write_section(&path, "graphics", &Value::Mapping(graphics.clone())).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after, SHOW.replace("  title: |\n    Two lines\n    of it\n", "  title: One line\n"), "only its own lines change: comments and order stay");
+        assert_eq!(read_section(&path, "graphics").unwrap(), Some(Value::Mapping(graphics)));
+        assert_eq!(read_section(&path, "list").unwrap(), Some(Value::Sequence(vec!["one".into(), "two".into()])), "a list level with its key");
+        assert_eq!(read_section(&path, "display").unwrap(), None);
+        assert_eq!(read_player(&path).unwrap().unwrap().playlist.unwrap().entries[0].path, PathBuf::from("intro.mp4"));
+        // A section new to the file: the player's after the version, any
+        // other at the end, as a file written whole has them.
+        write_section(&path, "display", &Value::Mapping(Mapping::new())).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("  title: One line\ndisplay: {}\n# The end.\n"), "added at the end");
+        let bare = folder("splice-new").join("new.airsplice");
+        write_section(&bare, "lighting", &Value::Mapping(Mapping::new())).unwrap();
+        write_player(&bare, &Player::default()).unwrap();
+        let text = std::fs::read_to_string(&bare).unwrap();
+        let keys: Vec<&str> = text.lines().filter(|l| !l.starts_with(' ')).map(|l| l.split(':').next().unwrap()).collect();
+        assert_eq!(keys, ["version", "player", "lighting"], "{text}");
+        assert_eq!(Document::read(&bare).unwrap().other.len(), 1);
+    }
+
+    #[test]
+    fn a_section_written_alone_is_the_file_written_whole() {
+        // What the tools write is what splitting must agree with: the
+        // README's show, with each section put back one at a time.
+        let readme = include_str!("../README.md");
+        let start = readme.find("```yaml\n").unwrap() + 8;
+        let text = &readme[start..start + readme[start..].find("```").unwrap()];
+        let path = folder("whole").join("show.airsplice");
+        std::fs::write(&path, text).unwrap();
+        let doc = Document::from_yaml(text).unwrap();
+        write_player(&path, doc.player.as_ref().unwrap()).unwrap();
+        for (key, value) in &doc.other {
+            assert_eq!(read_section(&path, key.as_str().unwrap()).unwrap().as_ref(), Some(value));
+            write_section(&path, key.as_str().unwrap(), value).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(Document::read(&path).unwrap(), doc);
+    }
+
+    #[test]
+    fn a_file_not_plainly_laid_out_is_read_whole() {
+        // Each of these may hide a line that looks like a key, or reach
+        // from one section into another: none is split, and all still
+        // read and write, by way of the whole file.
+        let odd = [
+            "version: 1\nlighting: {cues: [],\nnote: x}\n",
+            "version: 1\nlighting:\n  note: \"two\n  lines\"\ngraphics: \"a\nlighting: b\"\n",
+            "version: 1\nlighting:\n  look: &warm {level: 1}\ngraphics:\n  look: *warm\n",
+            "version: 1\n\"lighting\":\n  cues: []\n",
+            "---\nversion: 1\nlighting:\n  cues: []\n",
+            "version: 1\nlighting:\n\tcues: []\n",
+            "version: 1\nlighting:\n  cues: []\nlighting:\n  cues: [1]\n",
+        ];
+        for (i, text) in odd.iter().enumerate() {
+            assert!(Sections::split(text).is_none(), "{text}");
+            let path = folder(&format!("odd-{i}")).join("show.airsplice");
+            std::fs::write(&path, text).unwrap();
+            let whole = Document::from_yaml(text);
+            match whole {
+                Ok(doc) => {
+                    assert_eq!(read_section(&path, "lighting").unwrap().as_ref(), doc.other.get("lighting"), "{text}");
+                    write_section(&path, "display", &Value::from("here")).unwrap();
+                    let after = Document::read(&path).unwrap();
+                    assert_eq!(after.other.get("display"), Some(&Value::from("here")));
+                    assert_eq!(after.other.get("lighting"), doc.other.get("lighting"), "{text}");
+                }
+                // Not YAML at all: refused, and left as it was.
+                Err(_) => {
+                    assert!(read_section(&path, "lighting").is_err() && write_section(&path, "display", &Value::Null).is_err(), "{text}");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), *text);
+                }
+            }
+        }
+        // And what is plain: strings with colons, stars and quotes in them.
+        assert!(Sections::split("version: 1\nnote: \"a: b\"\nlist: [1, 2]\nlighting:\n  cues:\n  - note: 'x'\n").is_some());
+    }
+
+    #[test]
+    fn a_section_is_not_read_or_written_past_a_version_it_cannot_be() {
+        let path = folder("versions").join("show.airsplice");
+        for (text, want) in [("version: 2\nlighting: {}\n", "version 2"), ("lighting: {}\n", "no version"), ("", "no version"), ("version: one\n", "whole number")] {
+            std::fs::write(&path, text).unwrap();
+            for e in [read_section(&path, "lighting").unwrap_err(), write_section(&path, "lighting", &Value::Null).unwrap_err()] {
+                assert!(e.to_string().contains(want), "{text:?}: {e}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "left alone");
+        }
+        assert!(matches!(read_section(&path.with_file_name("none.airsplice"), "lighting"), Err(Error::Io(_))));
+    }
 
     #[test]
     fn the_whole_show_in_the_readme_reads_and_writes_back_as_it_was() {
