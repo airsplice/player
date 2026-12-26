@@ -2,7 +2,7 @@
 //! device's channel layout and sample rate.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -131,8 +131,10 @@ impl Drop for AudioOutput {
 /// What the streams' callbacks tell the supervisor (see [`supervise`]).
 #[derive(Default)]
 struct Health {
-    /// The stream that counts reported its device or sound server gone.
-    lost: AtomicBool,
+    /// One more than the serial of a stream that reported its device or
+    /// sound server gone; 0 when none has. Named, because the report can
+    /// land after that stream has already been given up on.
+    lost: AtomicU64,
     /// It reported some other error and has not played a block since.
     errored: AtomicBool,
     /// The output is being dropped.
@@ -326,7 +328,7 @@ where
             match err.kind() {
                 // Heard as a gap at worst; the stream carries on.
                 Xrun | RealtimeDenied => {}
-                DeviceNotAvailable | StreamInvalidated | HostUnavailable | DeviceChanged => health.lost.store(true, Ordering::Relaxed),
+                DeviceNotAvailable | StreamInvalidated | HostUnavailable | DeviceChanged => health.lost.store(serial + 1, Ordering::Relaxed),
                 // Lost only if it then plays nothing more.
                 _ => health.errored.store(true, Ordering::Relaxed),
             }
@@ -432,8 +434,12 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
         let awake = now.saturating_duration_since(last_tick) < SILENT / 2;
         last_tick = now;
         let Some(stand_in) = &mut standing else {
-            let silent = || state.lock().unwrap().last_fill.is_some_and(|at| now.saturating_duration_since(at) > SILENT);
-            if health.lost.swap(false, Ordering::Relaxed) || (awake && health.errored.load(Ordering::Relaxed) && silent()) {
+            let (playing, last_fill) = {
+                let st = state.lock().unwrap();
+                (st.stream, st.last_fill)
+            };
+            let silent = || last_fill.is_some_and(|at| now.saturating_duration_since(at) > SILENT);
+            if health.lost.swap(0, Ordering::Relaxed) == playing + 1 || (awake && health.errored.load(Ordering::Relaxed) && silent()) {
                 log::warn!("audio output lost; playing on without it until it can be opened again");
                 serials += 1;
                 state.lock().unwrap().stream = serials;
