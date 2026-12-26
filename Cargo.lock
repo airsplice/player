@@ -52,6 +52,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "airsplice-dmx"
+version = "0.1.0"
+
+[[package]]
 name = "airsplice-file"
 version = "0.1.0"
 dependencies = [
@@ -79,6 +83,7 @@ dependencies = [
 name = "airsplice-player"
 version = "0.7.0"
 dependencies = [
+ "airsplice-dmx",
  "airsplice-file",
  "airsplice-memory",
  "airsplice-omt",
