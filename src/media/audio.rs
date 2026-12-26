@@ -59,6 +59,10 @@ pub struct AudioState {
     /// silence if its device comes back, so the queue is never drained
     /// twice over.
     stream: u64,
+    /// The stream being opened in place of a lost one. It takes over with
+    /// the second block it is asked for: a stream can open a second or two
+    /// before it plays, and the stand-in plays until then.
+    heir: Option<u64>,
 }
 
 impl AudioState {
@@ -83,6 +87,7 @@ impl AudioState {
             tap: super::bus::Cursor::default(),
             tapped: Vec::new(),
             stream: 0,
+            heir: None,
         }
     }
 
@@ -291,12 +296,19 @@ where
     let channels = config.channels as usize;
     let rate = config.sample_rate;
     let errors = (state.clone(), health.clone());
+    let mut asked = 0u32;
     let stream = device.build_output_stream(
         *config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
             let latency = ts.playback.duration_since(ts.callback);
             let mut st = state.lock().unwrap();
+            // A sound server can ask for one block as a stream opens and
+            // the next a second or two later, when it starts for real.
+            if st.heir == Some(serial) && asked > 0 {
+                (st.stream, st.heir) = (serial, None);
+            }
+            asked = asked.saturating_add(1);
             if st.stream != serial {
                 out.fill(T::from_sample(0.0f32));
                 return;
@@ -351,11 +363,16 @@ const STAND_IN_MOST: Duration = Duration::from_millis(100);
 /// A stream that reported an error and has played nothing for this long
 /// counts as lost.
 const SILENT: Duration = Duration::from_secs(1);
+/// How long a stream opened in place of a lost one has to start playing
+/// before another is tried.
+const SLOW_START: Duration = Duration::from_secs(5);
 
 /// Plays the queue to nothing, at the device's rate, while there is no
 /// device: the clock, the meters and the sound bus all carry on, so the
 /// picture keeps moving and outputs that carry sound still have it.
 struct StandIn {
+    /// What `AudioState::stream` is while this plays.
+    serial: u64,
     last: Instant,
     /// The part of a frame the last block left over.
     carry: f64,
@@ -364,13 +381,15 @@ struct StandIn {
     /// A reopening under way, on its own thread: finding a device can take
     /// a while, and the queue must be played meanwhile.
     attempt: Option<mpsc::Receiver<Result<Stream>>>,
+    /// The stream that opened, and when, until it takes over.
+    opened: Option<(Stream, Instant)>,
     /// The last reason reopening failed, so it is logged once, not every second.
     why: String,
 }
 
 impl StandIn {
-    fn new(now: Instant) -> Self {
-        StandIn { last: now, carry: 0.0, scratch: Vec::new(), next_try: now, attempt: None, why: String::new() }
+    fn new(serial: u64, now: Instant) -> Self {
+        StandIn { serial, last: now, carry: 0.0, scratch: Vec::new(), next_try: now, attempt: None, opened: None, why: String::new() }
     }
 
     fn play(&mut self, st: &mut AudioState, now: Instant, rate: u32, channels: usize) {
@@ -394,11 +413,13 @@ impl StandIn {
 /// once a second the output is opened again: the device asked for if it is
 /// back, else the system's default, at the rate and layout the queue is
 /// already in. When that works the new stream takes over where the
-/// stand-in was.
+/// stand-in was, once it is being asked for sound steadily.
 fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Option<&str>, rate: u32, channels: usize) {
     // A stream opened here, in place of the first, which its owner keeps.
     let mut reopened: Option<Stream> = None;
     let mut standing: Option<StandIn> = None;
+    // Every stream and stand-in has its own; the first stream's is 0.
+    let mut serials = 0u64;
     let mut last_tick = Instant::now();
     loop {
         std::thread::park_timeout(if standing.is_some() { STAND_IN_BLOCK } else { STAND_IN_MOST });
@@ -414,26 +435,16 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
             let silent = || state.lock().unwrap().last_fill.is_some_and(|at| now.saturating_duration_since(at) > SILENT);
             if health.lost.swap(false, Ordering::Relaxed) || (awake && health.errored.load(Ordering::Relaxed) && silent()) {
                 log::warn!("audio output lost; playing on without it until it can be opened again");
-                state.lock().unwrap().stream += 1;
+                serials += 1;
+                state.lock().unwrap().stream = serials;
                 health.errored.store(false, Ordering::Relaxed);
                 drop(reopened.take());
-                standing = Some(StandIn::new(now));
+                standing = Some(StandIn::new(serials, now));
             }
             continue;
         };
         match stand_in.attempt.as_ref().map(|result| result.try_recv()) {
-            Some(Ok(Ok(stream))) => {
-                log::info!("audio output opened again");
-                let mut st = state.lock().unwrap();
-                st.stream += 1;
-                st.last_fill = Some(now);
-                drop(st);
-                // Should it play nothing after all, it is lost again.
-                health.errored.store(true, Ordering::Relaxed);
-                drop(reopened.replace(stream));
-                standing = None;
-                continue;
-            }
+            Some(Ok(Ok(stream))) => (stand_in.attempt, stand_in.opened) = (None, Some((stream, now))),
             Some(Ok(Err(e))) => {
                 let why = format!("{e:#}");
                 if why != stand_in.why {
@@ -444,11 +455,12 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => (stand_in.attempt, stand_in.next_try) = (None, now + RETRY),
             Some(Err(mpsc::TryRecvError::Empty)) => {}
-            None if now >= stand_in.next_try => {
+            None if stand_in.opened.is_none() && now >= stand_in.next_try => {
                 let (tx, rx) = mpsc::channel();
                 let (state, health, device) = (state.clone(), health.clone(), device.map(str::to_owned));
-                // Silent until it is taken up, a tick after it opens.
-                let serial = state.lock().unwrap().stream + 1;
+                serials += 1;
+                let serial = serials;
+                state.lock().unwrap().heir = Some(serial);
                 let spawned = std::thread::Builder::new().name("audio-reopen".into()).spawn(move || {
                     let opened = start(device.as_deref(), Some((rate, channels)), &state, &health, serial);
                     let _ = tx.send(opened.map(|(stream, ..)| stream));
@@ -460,7 +472,22 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
             }
             None => {}
         }
-        stand_in.play(&mut state.lock().unwrap(), now, rate, channels);
+        let mut st = state.lock().unwrap();
+        if st.stream == stand_in.serial {
+            stand_in.play(&mut st, now, rate, channels);
+            drop(st);
+            // Opened, yet it asks for nothing: try another.
+            if stand_in.opened.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) > SLOW_START) {
+                log::warn!("audio output opened again but does not play; trying once more");
+                (stand_in.opened, stand_in.next_try) = (None, now + RETRY);
+            }
+        } else if let Some((stream, _)) = stand_in.opened.take() {
+            // It has taken over.
+            drop(st);
+            log::warn!("audio output opened again");
+            drop(reopened.replace(stream));
+            standing = None;
+        }
     }
 }
 
@@ -788,7 +815,7 @@ mod lost_output_tests {
         let ms = Duration::from_millis;
         let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.1, 48_000 * 2).collect());
         let t0 = Instant::now();
-        let mut stand_in = StandIn::new(t0);
+        let mut stand_in = StandIn::new(1, t0);
         for tick in 1..=50 {
             stand_in.play(&mut st, t0 + ms(10 * tick), 48_000, 2);
         }
@@ -807,7 +834,7 @@ mod lost_output_tests {
     fn the_stand_in_keeps_time_across_uneven_ticks() {
         let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.1, 44_100 * 4).collect());
         let t0 = Instant::now();
-        let mut stand_in = StandIn::new(t0);
+        let mut stand_in = StandIn::new(1, t0);
         for tick in 1..=300u64 {
             stand_in.play(&mut st, t0 + Duration::from_micros(3_333 * tick), 44_100, 2);
         }
@@ -825,7 +852,7 @@ mod lost_output_tests {
         let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.1, 9_600).collect());
         st.paused = true;
         let t0 = Instant::now();
-        let mut stand_in = StandIn::new(t0);
+        let mut stand_in = StandIn::new(1, t0);
         stand_in.play(&mut st, t0 + Duration::from_millis(50), 48_000, 2);
         assert_eq!((st.consumed_frames, st.buf.len()), (0, 9_600));
     }
