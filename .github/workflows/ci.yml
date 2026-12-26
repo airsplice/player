@@ -16,7 +16,7 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The version and components pinned in rust-toolchain.toml, so CI
       # lints with the same clippy as local builds.
       - name: Install Rust
