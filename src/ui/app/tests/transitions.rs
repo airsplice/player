@@ -36,8 +36,8 @@ fn picking_an_entry_dissolves_into_it_with_both_playing(cx: &mut gpui::TestAppCo
             assert_eq!(layers.len(), 2, "old picture under the new");
             assert_eq!(layers[0].1, 1.0);
             assert!(layers[1].1 > 0.0 && layers[1].1 <= 1.0);
-            let out = v.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).and_then(Player::volume);
-            let inc = v.shown.player.as_ref().and_then(Player::volume);
+            let out = v.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).and_then(|p| p.volume());
+            let inc = v.shown.player.as_ref().and_then(|p| p.volume());
             seen.push((p, out, inc));
         });
         std::thread::sleep(Duration::from_millis(10));
@@ -89,7 +89,7 @@ fn autoplay_starts_the_dissolve_before_the_entry_ends(cx: &mut gpui::TestAppCont
     // under the second as it fades in.
     view.read_with(vcx, |v, _| {
         let out = v.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).expect("dissolving from the first slide");
-        let left = out.info.duration.unwrap() - out.position();
+        let left = out.info().duration.unwrap() - out.position();
         assert!((0.3..=0.55).contains(&left), "{left} s left");
         assert!(!out.is_finished());
     });

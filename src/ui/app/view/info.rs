@@ -42,7 +42,7 @@ impl MediaPlayer {
                 body = body.child(div().mt(px(12.)).text_sm().text_color(Theme::text_placeholder()).child("Nothing playing"));
             }
             Some(p) => {
-                let info = &p.info;
+                let info = p.info();
                 body = body.child(section("MEDIA")).child(row("Title", info.title.clone()));
                 if let Some(a) = &info.artist {
                     body = body.child(row("Artist", a.clone()));

@@ -11,7 +11,7 @@ fn upscaling_is_a_setting_that_reaches_the_picture(cx: &mut gpui::TestAppContext
         view.read_with(vcx, |v, _| v.shown.frame.as_ref().map(|f| f.size()).map(|s| (s.width.0 as u32, s.height.0 as u32)).unwrap())
     };
     let (source, limit) = view.read_with(vcx, |v, _| {
-        let video = v.shown.player.as_ref().unwrap().info.video.as_ref().unwrap();
+        let video = v.shown.player.as_ref().unwrap().info().video.as_ref().unwrap();
         ((video.width, video.height), v.limit)
     });
     assert_eq!(frame_size(&view, vcx), source, "off by default: frames at their own size");

@@ -142,7 +142,7 @@ fn a_playlist_file_sets_each_entrys_dissolve(cx: &mut gpui::TestAppContext) {
     tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
     view.read_with(vcx, |v, _| {
         let out = v.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).expect("dissolving into slide 1");
-        let left = out.info.duration.unwrap() - out.position();
+        let left = out.info().duration.unwrap() - out.position();
         assert!((0.3..=0.55).contains(&left), "{left} s left");
     });
     tick_until(&view, vcx, "the third slide", |v| v.tabs.current == Some(2));

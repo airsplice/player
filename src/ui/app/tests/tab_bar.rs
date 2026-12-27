@@ -117,7 +117,7 @@ fn removing_a_playlist_entry_closes_its_tabs_and_renumbers_the_rest(cx: &mut gpu
     view.read_with(cx, |v, _| {
         assert_eq!((v.tabs.open.len(), v.tabs.active, v.tabs.current), (1, Some(0), Some(0)));
         assert_eq!(v.playlist.entries[0], c);
-        assert_eq!(v.shown.player.as_ref().unwrap().info.path, c, "c's tab is now on screen");
+        assert_eq!(v.shown.player.as_ref().unwrap().info().path, c, "c's tab is now on screen");
     });
 }
 
@@ -138,7 +138,7 @@ fn a_tab_shown_or_closed_while_its_file_opens(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         let p = v.shown.player.as_ref().expect("on screen once it arrived");
-        assert_eq!(p.info.path, fixture("bframes_h264.mp4"));
+        assert_eq!(p.info().path, fixture("bframes_h264.mp4"));
         assert!(!p.is_paused(), "a cut from a tab that was playing plays");
         assert!(v.tabs.open[1].opening.is_none());
     });
@@ -150,7 +150,7 @@ fn a_tab_shown_or_closed_while_its_file_opens(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert_eq!((v.tabs.open.len(), v.tabs.active), (2, Some(1)));
-        assert_eq!(v.shown.player.as_ref().unwrap().info.path, fixture("bframes_h264.mp4"));
+        assert_eq!(v.shown.player.as_ref().unwrap().info().path, fixture("bframes_h264.mp4"));
     });
     // Played into while it is on its way: the entry played is what stays.
     view.update_in(cx, |v, window, cx| {
@@ -161,6 +161,6 @@ fn a_tab_shown_or_closed_while_its_file_opens(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert_eq!((v.tabs.active, v.tabs.current), (Some(2), Some(1)));
-        assert_eq!(v.shown.player.as_ref().unwrap().info.path, fixture("bframes_h264.mp4"), "not replaced by the file overtaken");
+        assert_eq!(v.shown.player.as_ref().unwrap().info().path, fixture("bframes_h264.mp4"), "not replaced by the file overtaken");
     });
 }

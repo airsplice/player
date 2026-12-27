@@ -22,7 +22,7 @@ fn a_folder_in_the_playlist_follows_files_added_and_deleted(cx: &mut gpui::TestA
     view.read_with(cx, |v, _| {
         assert_eq!(names(v), ["b.mp4", "c.mp4", "d.mp4"]);
         assert_eq!(v.tabs.current, Some(2));
-        assert_eq!(v.shown.player.as_ref().unwrap().info.path, d);
+        assert_eq!(v.shown.player.as_ref().unwrap().info().path, d);
     });
 
     // In a subfolder too, and its tags are read.
@@ -47,7 +47,7 @@ fn a_folder_in_the_playlist_follows_files_added_and_deleted(cx: &mut gpui::TestA
     tick_until(&view, cx, "b.mp4 to leave", |v| v.playlist.entries.len() == 3);
     view.read_with(cx, |v, _| {
         assert_eq!(names(v), ["a.mp4", "d.mp4", "e.mp3"], "d.mp4 is still on screen");
-        assert_eq!((v.tabs.current, v.shown.player.as_ref().unwrap().info.path.clone()), (Some(1), d.clone()));
+        assert_eq!((v.tabs.current, v.shown.player.as_ref().unwrap().info().path.clone()), (Some(1), d.clone()));
     });
 
     // Adding the folder again brings back what was removed, once.

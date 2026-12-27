@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod bus;
+pub mod engine;
 pub mod mp4_timing;
 pub mod opus;
 pub mod picture;
@@ -10,7 +11,8 @@ pub mod timing;
 pub mod upscale;
 pub mod video;
 
-pub use player::{EARLY, Image, MediaInfo, Player, Source, Summary, Taken, VideoFrame, probe};
+pub use engine::{Engine, OpenOptions, Opener, Source};
+pub use player::{EARLY, Image, MediaInfo, Player, Summary, Taken, VideoFrame, probe};
 pub use video::Picture;
 
 /// Lock `mutex` whether or not a thread panicked while it held it. The

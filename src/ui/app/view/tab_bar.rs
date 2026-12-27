@@ -14,7 +14,7 @@ impl MediaPlayer {
             let playing = active && !ended && player.is_some_and(|p| !p.is_paused());
             let glyph = if playing {
                 Icon::Play
-            } else if player.is_some_and(|p| p.info.video.is_some()) {
+            } else if player.is_some_and(|p| p.info().video.is_some()) {
                 Icon::Film
             } else {
                 Icon::Music

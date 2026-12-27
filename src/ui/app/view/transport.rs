@@ -7,7 +7,7 @@ use gpui::{Corner, anchored, deferred, relative};
 impl MediaPlayer {
     pub(super) fn render_transport(&self, cx: &mut Context<Self>) -> AnyElement {
         let (position, duration, paused) = match &self.shown.player {
-            Some(p) => (p.position(), p.info.duration, p.is_paused() || self.shown.ended),
+            Some(p) => (p.position(), p.info().duration, p.is_paused() || self.shown.ended),
             None => (0.0, None, true),
         };
         let fraction = match (self.pointer.drag, duration) {

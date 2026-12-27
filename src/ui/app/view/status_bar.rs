@@ -12,11 +12,11 @@ impl MediaPlayer {
         };
         let summary = self.shown.player.as_ref().map(|p| {
             let mut parts = Vec::new();
-            if let Some(v) = &p.info.video {
+            if let Some(v) = &p.info().video {
                 let hw = if v.decoder.contains("hardware") { " (HW)" } else { "" };
                 parts.push(format!("{}{hw} {}×{}", v.codec, v.width, v.height));
             }
-            if let Some(a) = &p.info.audio {
+            if let Some(a) = &p.info().audio {
                 parts.push(format!("{} {} kHz {}", a.codec, fmt_khz(a.sample_rate), channel_label(a.channels)));
             }
             parts.join("  ·  ")
@@ -46,7 +46,7 @@ impl MediaPlayer {
                     .when_some(summary, |el, s| el.child(div().overflow_hidden().whitespace_nowrap().child(s)))
                     .when_some(self.stats.watch.shown().filter(|_| self.shown.player.is_some()), |el, trouble| {
                         let mut lines = self.stats.watch.detail().map(|d| d.lines()).unwrap_or_default();
-                        if let Some(v) = self.shown.player.as_ref().and_then(|p| p.info.video.as_ref()) {
+                        if let Some(v) = self.shown.player.as_ref().and_then(|p| p.info().video.as_ref()) {
                             lines.push(format!("Decoding with {}", v.decoder));
                         }
                         el.child(

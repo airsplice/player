@@ -96,7 +96,7 @@ fn playing_audio_redraws_only_as_the_clock_and_meters_move(cx: &mut gpui::TestAp
             v.info_open = info_open;
             v.stats.last_draw = Instant::now() - since_draw;
             let p = v.shown.player.as_ref().unwrap();
-            assert!(!p.is_paused() && p.info.audio.is_some(), "playing sound (needs an audio output)");
+            assert!(!p.is_paused() && p.info().audio.is_some(), "playing sound (needs an audio output)");
             v.stats.drawn_position = p.position();
             v.tick(window, cx);
         });

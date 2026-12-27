@@ -31,10 +31,13 @@ impl Player {
             let (shared, path, outline) = (shared.clone(), path.to_path_buf(), outline.clone());
             thread::Builder::new().name("picture".into()).spawn(move || picture_thread(&path, &outline, &shared))?;
         }
+        let clock = Arc::new(Clock::wall());
+        let source = super::Source::new(Arc::new(super::PlayerFrames { shared: shared.clone(), clock: clock.clone(), audio: None }));
         Ok(Self {
             info,
             shared,
-            clock: Arc::new(Clock::wall()),
+            clock,
+            source,
             audio: None,
             paused: false,
             picture: Some(outline),

@@ -9,11 +9,11 @@ use super::*;
 use crate::remote::Command;
 
 fn path(v: &MediaPlayer) -> Option<PathBuf> {
-    v.shown.player.as_ref().map(|p| p.info.path.clone())
+    v.shown.player.as_ref().map(|p| p.info().path.clone())
 }
 
 fn position(v: &MediaPlayer) -> f64 {
-    v.shown.player.as_ref().map_or(0.0, Player::position)
+    v.shown.player.as_ref().map_or(0.0, |p| p.position())
 }
 
 /// Tick the app for a while without letting background work run.
@@ -121,7 +121,7 @@ fn the_next_entry_is_preloaded_without_holding_up_the_one_playing(cx: &mut gpui:
     });
     view.update_in(vcx, |v, window, cx| v.next_track(&NextTrack, window, cx));
     view.read_with(vcx, |v, _| {
-        assert_eq!(v.shown.player.as_ref().map(Player::id), Some(preloaded), "the same open file, there and then");
+        assert_eq!(v.shown.player.as_ref().map(|p| p.id()), Some(preloaded), "the same open file, there and then");
         assert!(v.opening.is_none() && v.tabs.current == Some(1) && !v.shown.player.as_ref().unwrap().is_paused());
     });
 

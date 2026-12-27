@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::loaded::Loaded;
-use crate::media::Player;
+use crate::media::Engine;
 
 /// Each open tab keeps a decoder, an audio stream and a few frames alive.
 pub(super) const MAX_TABS: usize = 8;
@@ -79,12 +79,12 @@ impl Tabs {
     }
 
     /// The players of the tabs not on screen.
-    pub(super) fn parked_players(&self) -> impl Iterator<Item = &Player> {
+    pub(super) fn parked_players(&self) -> impl Iterator<Item = &Box<dyn Engine>> {
         self.open.iter().filter_map(|t| t.parked.as_ref().and_then(|l| l.player.as_ref()))
     }
 
     /// The players of the tabs not on screen, to change.
-    pub(super) fn parked_players_mut(&mut self) -> impl Iterator<Item = &mut Player> {
+    pub(super) fn parked_players_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn Engine>> {
         self.open.iter_mut().filter_map(|t| t.parked.as_mut().and_then(|l| l.player.as_mut()))
     }
 

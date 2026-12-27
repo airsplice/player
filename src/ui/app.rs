@@ -29,7 +29,7 @@ use super::presenter::Presenter;
 use super::session::{Session, SessionStore, TabState};
 use crate::media::upscale::{self, Status as UpscaleStatus};
 use crate::media::picture;
-use crate::media::{Player, audio, probe};
+use crate::media::{Engine, Opener, audio, probe};
 use crate::remote::EndMode;
 
 mod actions;
@@ -138,6 +138,9 @@ pub struct MediaPlayer {
     /// file on screen and feeds the outputs, and the window shows what it
     /// chose.
     presenter: Presenter,
+    /// What opens a file as an engine: `media::engine::player` in the
+    /// app. Tests put in an opener of fakes.
+    opener: Opener,
     /// The file on screen: the active tab's playback state.
     shown: Loaded,
     volume: f32,
@@ -251,6 +254,7 @@ impl MediaPlayer {
             _remote_events: remote_events,
             sharing,
             presenter,
+            opener: crate::media::engine::player(),
             shown: Loaded::default(),
             volume: session.volume,
             muted: session.muted,
@@ -326,10 +330,10 @@ impl MediaPlayer {
     fn now_playing(&self) -> Option<NowPlaying> {
         let p = self.shown.player.as_ref()?;
         Some(NowPlaying {
-            title: p.info.title.clone(),
-            artist: p.info.artist.clone(),
-            album: p.info.album.clone(),
-            duration: p.info.duration,
+            title: p.info().title.clone(),
+            artist: p.info().artist.clone(),
+            album: p.info().album.clone(),
+            duration: p.info().duration,
             state: if self.shown.ended {
                 PlayState::Stopped
             } else if p.is_paused() {
@@ -357,7 +361,7 @@ impl MediaPlayer {
                 E::Seek(SeekDirection::Forward) => self.seek_forward(&SeekForward, window, cx),
                 E::Seek(SeekDirection::Backward) => self.seek_backward(&SeekBackward, window, cx),
                 E::SeekBy(dir, by) => {
-                    if let Some(pos) = self.shown.player.as_ref().map(Player::position) {
+                    if let Some(pos) = self.shown.player.as_ref().map(|p| p.position()) {
                         let delta = by.as_secs_f64() * if dir == SeekDirection::Forward { 1.0 } else { -1.0 };
                         self.seek_to(pos + delta, cx);
                     }
@@ -379,7 +383,7 @@ impl MediaPlayer {
 
     fn snapshot(&self, exact: bool) -> Session {
         debug_assert_eq!(self.playlist.entry_dissolve.len(), self.playlist.entries.len(), "entry lengths out of step with the playlist");
-        let saved_position = |player: Option<&Player>, ended: bool| match player {
+        let saved_position = |player: Option<&dyn Engine>, ended: bool| match player {
             Some(_) if ended => 0.0,
             Some(p) if exact => p.position(),
             // Whole seconds, so steady playback saves every few seconds
@@ -390,7 +394,7 @@ impl MediaPlayer {
         // A tab whose file is still on its way is where it will start.
         let pending = |tab: &Tab| tab.opening.as_ref().filter(|o| !o.reopen).map(|o| o.start_at);
         let position = (self.tabs.active.and_then(|a| self.tabs.open.get(a)).and_then(pending))
-            .unwrap_or_else(|| saved_position(self.shown.player.as_ref(), self.shown.ended));
+            .unwrap_or_else(|| saved_position(self.shown.player.as_deref(), self.shown.ended));
         let tabs = self
             .tabs
             .open
@@ -401,7 +405,7 @@ impl MediaPlayer {
                 position: if self.tabs.active == Some(ix) {
                     position
                 } else {
-                    pending(tab).unwrap_or_else(|| tab.parked.as_ref().map_or(0.0, |l| saved_position(l.player.as_ref(), l.ended)))
+                    pending(tab).unwrap_or_else(|| tab.parked.as_ref().map_or(0.0, |l| saved_position(l.player.as_deref(), l.ended)))
                 },
             })
             .collect();
@@ -472,7 +476,7 @@ impl MediaPlayer {
             return Duration::from_millis(8);
         }
         match &self.shown.player {
-            Some(p) if !p.is_paused() && p.info.video.is_some() => Duration::from_millis(5),
+            Some(p) if !p.is_paused() && p.info().video.is_some() => Duration::from_millis(5),
             Some(p) if !p.is_paused() => Duration::from_millis(33),
             // Paused: still poll briefly so a paused seek can show its frame.
             Some(_) => Duration::from_millis(16),
@@ -544,19 +548,19 @@ impl MediaPlayer {
         // plays, the one that suits each refresh of the display; this
         // timer when that is not happening (paused, or a window nobody
         // can see).
-        let playing_video = !player.is_paused() && player.info.video.is_some();
+        let playing_video = !player.is_paused() && player.info().video.is_some();
         if playing_video {
             self.await_refresh(window, cx);
         }
         let mut changed = !(playing_video && self.pacing.live(Instant::now())) && self.take_frame(window, false);
         let Some(player) = &self.shown.player else { return };
-        changed |= self.stats.close_window_if_due(player, &mut self.pacing);
+        changed |= self.stats.close_window_if_due(player.as_ref(), &mut self.pacing);
         let position = player.position();
         // The clock and seek bar move every 40 ms. The info panel's level
         // meters, while on screen, at 30 per second: smooth to the eye, where
         // redrawing the whole window every tick (200 times a second) cost a
         // Pi most of a core that video decoding needs.
-        let meters = self.info_open && !player.is_paused() && player.info.audio.is_some();
+        let meters = self.info_open && !player.is_paused() && player.info().audio.is_some();
         if (position - self.stats.drawn_position).abs() >= 0.04 || (meters && self.stats.last_draw.elapsed() >= METER_INTERVAL) {
             changed = true;
         }
@@ -634,7 +638,7 @@ impl MediaPlayer {
     fn refreshed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_awaited = false;
         self.pacing.refreshed(Instant::now());
-        if !self.shown.player.as_ref().is_some_and(|p| !p.is_paused() && p.info.video.is_some()) {
+        if !self.shown.player.as_ref().is_some_and(|p| !p.is_paused() && p.info().video.is_some()) {
             return;
         }
         if self.take_frame(window, true) {
@@ -873,6 +877,7 @@ impl MediaPlayer {
     /// What opening `path` takes, as the settings are now.
     fn open_spec(&self, path: &Path, start_at: f64, background: bool) -> OpenSpec {
         OpenSpec {
+            opener: self.opener.clone(),
             path: path.to_path_buf(),
             audio: self.audio.chosen.clone(),
             volume: self.entry_volume(),
@@ -924,7 +929,7 @@ impl MediaPlayer {
         if self.tabs.active != Some(t) {
             let old = self.tabs.open[t].parked.take().unwrap_or_default();
             // Where the file it replaces is now, if it was moved meanwhile.
-            let at = old.player.as_ref().filter(|_| opening.reopen).map(Player::position);
+            let at = old.player.as_ref().filter(|_| opening.reopen).map(|p| p.position());
             if let (Some(at), Some(p)) = (at, new.player.as_mut())
                 && (at - opening.start_at).abs() > 0.02
             {
@@ -991,7 +996,7 @@ impl MediaPlayer {
     /// Start a new window of render counts (for the debug log and the
     /// performance warning).
     fn start_window(&mut self) {
-        self.stats.start_window(self.shown.player.as_ref().map_or(0, Player::seeks));
+        self.stats.start_window(self.shown.player.as_ref().map_or(0, |p| p.seeks()));
     }
 
     fn take_installed(&mut self) -> Loaded {
@@ -1000,7 +1005,7 @@ impl MediaPlayer {
 
     fn update_title(&self, window: &mut Window) {
         match &self.shown.player {
-            Some(p) => window.set_window_title(&format!("{} - Airsplice Player", p.info.title)),
+            Some(p) => window.set_window_title(&format!("{} - Airsplice Player", p.info().title)),
             None => window.set_window_title("Airsplice Player"),
         }
     }
@@ -1287,7 +1292,7 @@ impl MediaPlayer {
         // A still is decoded at the size it is shown at, so it needs this
         // even while playing.
         let still = p.is_still();
-        if !(p.is_paused() || still) || p.info.video.is_none() || self.limit_changed.elapsed() < Duration::from_millis(250) {
+        if !(p.is_paused() || still) || p.info().video.is_none() || self.limit_changed.elapsed() < Duration::from_millis(250) {
             return;
         }
         let key = (self.limit, self.upscaling);
@@ -1296,7 +1301,7 @@ impl MediaPlayer {
         }
         self.refreshed_for = Some(key);
         // Only when the picture would actually change.
-        let source = p.info.video.as_ref().map(|v| (v.width, v.height)).unwrap_or_default();
+        let source = p.info().video.as_ref().map(|v| (v.width, v.height)).unwrap_or_default();
         if still {
             let fitted = picture::fit_size(source.0, source.1, self.limit).unwrap_or(source);
             let upscaled = if self.upscaling { upscale::target_size(fitted, self.limit) } else { None };
@@ -1385,7 +1390,7 @@ impl MediaPlayer {
                 self.pointer.drag_fraction = f;
                 // Scrub: seek at most every 60 ms while dragging.
                 if self.pointer.scrub_due(force)
-                    && let Some(d) = self.shown.player.as_ref().and_then(|p| p.info.duration)
+                    && let Some(d) = self.shown.player.as_ref().and_then(|p| p.info().duration)
                 {
                     self.seek_to(f * d, cx);
                     self.pointer.last_drag_seek = Instant::now();

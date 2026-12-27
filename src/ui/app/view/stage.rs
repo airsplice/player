@@ -47,7 +47,7 @@ impl MediaPlayer {
         }
         let content: AnyElement = match (&self.shown.player, &self.shown.error) {
             (Some(player), _) => {
-                let info = &player.info;
+                let info = player.info();
                 let art: AnyElement = match &self.shown.cover {
                     Some(cover) => img(cover.clone()).size(px(220.)).rounded(px(8.)).object_fit(ObjectFit::Cover).into_any_element(),
                     None => div()

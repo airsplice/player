@@ -148,7 +148,7 @@ impl MediaPlayer {
     /// while one is under way, so the window redraws.
     pub(super) fn tick_dissolve(&mut self, window: &mut Window) -> bool {
         let Some(out) = self.transitions.outgoing.as_mut() else { return false };
-        if let Some(id) = out.loaded.player.as_ref().map(Player::id)
+        if let Some(id) = out.loaded.player.as_ref().map(|p| p.id())
             && let Some((frame, _)) = self.presenter.pull(id, crate::media::EARLY).frame
             && let Some(old) = out.loaded.frame.replace(frame)
         {
@@ -171,7 +171,7 @@ impl MediaPlayer {
         self.transitions.outgoing.is_none()
             && !self.shown.ended
             && !p.is_paused()
-            && p.info.duration.is_some_and(|d| d >= 2.0 * secs && p.position() >= d - secs)
+            && p.info().duration.is_some_and(|d| d >= 2.0 * secs && p.position() >= d - secs)
     }
 
     /// The pictures to draw, bottom first, each with its opacity: during a

@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use gpui::{RenderImage, Window};
 
-use crate::media::{Image, Player};
+use crate::media::{Engine, Image};
 use crate::ui::frame::{self, Frame};
 
 /// A file's playback state, whether on screen or parked in a tab.
 #[derive(Default)]
 pub(super) struct Loaded {
-    pub(super) player: Option<Player>,
+    /// The engine playing it: a `media::Player` in the app.
+    pub(super) player: Option<Box<dyn Engine>>,
     pub(super) frame: Option<Frame>,
     pub(super) cover: Option<Arc<RenderImage>>,
     pub(super) error: Option<String>,
@@ -38,7 +39,7 @@ impl Loaded {
     /// Whether it is open with sound, so holds a stream on the audio
     /// output device.
     pub(super) fn has_sound(&self) -> bool {
-        self.player.as_ref().is_some_and(|p| p.info.audio.is_some())
+        self.player.as_ref().is_some_and(|p| p.info().audio.is_some())
     }
 }
 

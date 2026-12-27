@@ -102,7 +102,7 @@ fn an_animated_gif_scrubs_in_the_player(cx: &mut gpui::TestAppContext) {
         move |v: &MediaPlayer| v.shown.frame.as_ref().and_then(|f| f.as_bytes()).is_some_and(|px| px[..4] == [b, g, r, a])
     };
     tick_until(&view, vcx, "the first frame", shows(0));
-    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info.duration), Some(1.0), "a timeline, like a video");
+    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info().duration), Some(1.0), "a timeline, like a video");
 
     // Paused, then scrubbed: the frame on screen follows the seek bar.
     view.update_in(vcx, |v, window, cx| v.play_pause(&PlayPause, window, cx));
@@ -125,7 +125,7 @@ fn stills_show_for_the_set_time_then_the_playlist_moves_on(cx: &mut gpui::TestAp
         |window, cx| MediaPlayer::new(files, None, window, cx)
     });
     tick_until(&view, vcx, "the still on screen", |v| v.shown.frame.is_some());
-    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.shown.player.as_ref().unwrap().info.duration)), (10, Some(10.0)), "10 s by default");
+    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.shown.player.as_ref().unwrap().info().duration)), (10, Some(10.0)), "10 s by default");
 
     // Settings: the stills row is second; Left and Right change it by a
     // second, digits type it. Saved, and applied to the still on screen.
@@ -134,7 +134,7 @@ fn stills_show_for_the_set_time_then_the_playlist_moves_on(cx: &mut gpui::TestAp
     vcx.simulate_keystrokes("left left");
     assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.snapshot(false).still_seconds)), (9, 9));
     vcx.simulate_keystrokes("4 7");
-    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.shown.player.as_ref().unwrap().info.duration)), (47, Some(47.0)));
+    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.shown.player.as_ref().unwrap().info().duration)), (47, Some(47.0)));
     vcx.simulate_keystrokes("backspace");
     assert_eq!(view.read_with(vcx, |v, _| v.still_seconds), 4);
     vcx.simulate_keystrokes("1 0 escape");
@@ -143,7 +143,7 @@ fn stills_show_for_the_set_time_then_the_playlist_moves_on(cx: &mut gpui::TestAp
     // At 1 s the playlist moves on to the video by itself.
     view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
     tick_until(&view, vcx, "the playlist to move past the still", |v| v.tabs.current == Some(1));
-    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info.path.clone()), fixture("video_only.mp4"));
+    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info().path.clone()), fixture("video_only.mp4"));
 
     // Until skipped: the still stays up.
     view.update_in(vcx, |v, window, cx| {
@@ -151,7 +151,7 @@ fn stills_show_for_the_set_time_then_the_playlist_moves_on(cx: &mut gpui::TestAp
         v.play_index(0, window, cx);
     });
     tick_until(&view, vcx, "the still again", |v| v.shown.frame.is_some() && v.tabs.current == Some(0));
-    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info.duration), None);
+    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info().duration), None);
     let _ = std::fs::remove_dir_all(dir);
 }
 

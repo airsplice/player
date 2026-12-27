@@ -220,13 +220,13 @@ impl MediaPlayer {
     }
 
     pub(super) fn seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pos) = self.shown.player.as_ref().map(Player::position) {
+        if let Some(pos) = self.shown.player.as_ref().map(|p| p.position()) {
             self.seek_to(pos + SEEK_STEP, cx);
         }
     }
 
     pub(super) fn seek_backward(&mut self, _: &SeekBackward, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pos) = self.shown.player.as_ref().map(Player::position) {
+        if let Some(pos) = self.shown.player.as_ref().map(|p| p.position()) {
             self.seek_to(pos - SEEK_STEP, cx);
         }
     }
@@ -284,7 +284,7 @@ impl MediaPlayer {
     pub(super) fn stage_clicked(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
         match count {
             1 => {
-                self.paused_before_click = self.shown.player.as_ref().map(Player::is_paused);
+                self.paused_before_click = self.shown.player.as_ref().map(|p| p.is_paused());
                 self.play_pause(&PlayPause, window, cx);
             }
             2 => {
