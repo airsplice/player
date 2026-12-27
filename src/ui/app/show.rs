@@ -129,6 +129,25 @@ pub struct Show {
     _on_quit: gpui::Subscription,
 }
 
+#[cfg(test)]
+impl Show {
+    /// A show with no window, playing real files: what a test of the
+    /// playlist, the tabs or the remotes needs.
+    pub(crate) fn headless(files: Vec<PathBuf>, store: Option<SessionStore>, cx: &mut Context<Self>) -> Self {
+        Self::new(files, store, Self::TEST_STAGE.largest, crate::media::engine::player(), false, cx)
+    }
+
+    /// What a window of 1280 by 720 with no settings open would tell
+    /// the show.
+    pub(crate) const TEST_STAGE: Stage = Stage { largest: (1280, 720), settings_open: false, typing: false };
+
+    /// One tick with no window: frames are taken here, as they are for a
+    /// window nobody can see.
+    pub(crate) fn tick(&mut self, cx: &mut Context<Self>) {
+        self.advance(Self::TEST_STAGE, cx);
+    }
+}
+
 impl Show {
     /// Files given on the command line replace the saved playlist; otherwise
     /// the last session is restored, paused where it was left. `limit` is

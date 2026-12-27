@@ -68,42 +68,42 @@ fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext)
 
 #[gpui::test]
 fn a_remotes_play_mode_decides_how_a_clip_ends(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let (dir, files) = slides("remote-end");
-    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.set_still_seconds(1, cx)));
-    let set = |vcx: &mut gpui::VisualTestContext, mode: EndMode| {
-        view.update_in(vcx, |v, _, cx| {
-            v.show.update(cx, |s, cx| s.remote_command(crate::remote::Command::EndMode(mode), cx));
-            v.show.update(cx, |s, cx| s.play_index(0, cx));
+    let show = cx.new(|cx| Show::headless(files, None, cx));
+    cx.run_until_parked();
+    show.update(cx, |v, cx| v.set_still_seconds(1, cx));
+    let set = |cx: &mut gpui::TestAppContext, mode: EndMode| {
+        show.update(cx, |v, cx| {
+            v.remote_command(crate::remote::Command::EndMode(mode), cx);
+            v.play_index(0, cx);
         });
-        vcx.run_until_parked();
+        cx.run_until_parked();
     };
 
     // Hold: the slide ends and stays, autoplay or not.
-    set(vcx, EndMode::Hold);
-    tick_until(&view, vcx, "the slide to end", |v| v.shown.ended);
-    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).tabs.current, v.show.read(cx).shown.frame.is_some())), (Some(0), true), "held on its picture");
+    set(cx, EndMode::Hold);
+    show_until(&show, cx, "the slide to end", |v| v.shown.ended);
+    assert_eq!(show.read_with(cx, |v, _| (v.tabs.current, v.shown.frame.is_some())), (Some(0), true), "held on its picture");
 
     // Loop: it plays again.
-    set(vcx, EndMode::Loop);
+    set(cx, EndMode::Loop);
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(1600) {
-        view.update_in(vcx, |v, window, cx| v.tick(window, cx));
-        assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).shown.ended, v.show.read(cx).tabs.current)), (false, Some(0)), "looping");
+        show.update(cx, |v, cx| v.tick(cx));
+        assert_eq!(show.read_with(cx, |v, _| (v.shown.ended, v.tabs.current)), (false, Some(0)), "looping");
         std::thread::sleep(Duration::from_millis(5));
     }
 
     // Black: it closes.
-    set(vcx, EndMode::Black);
-    tick_until(&view, vcx, "the slide to close", |v| v.tabs.active.is_none());
+    set(cx, EndMode::Black);
+    show_until(&show, cx, "the slide to close", |v| v.tabs.active.is_none());
 
     // Playlist: as autoplay says. The command turned it off; switched
     // back on, it moves on again.
-    set(vcx, EndMode::Playlist);
-    assert!(view.read_with(vcx, |v, cx| !v.show.read(cx).autoplay));
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.toggle_autoplay(cx)));
-    tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
+    set(cx, EndMode::Playlist);
+    assert!(show.read_with(cx, |v, _| !v.autoplay));
+    show.update(cx, |v, cx| v.toggle_autoplay(cx));
+    show_until(&show, cx, "the second slide", |v| v.tabs.current == Some(1));
     let _ = std::fs::remove_dir_all(dir);
 }
 

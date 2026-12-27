@@ -145,11 +145,11 @@ impl Sink for VideoRecorder {
 /// to the canvas or as it is, and everywhere in its own colours.
 #[gpui::test]
 fn hd_video_reaches_an_output_in_its_colours_at_any_canvas_size(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
-    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![fixture("hd_h264.mp4")], None, window, cx));
-    view.update_in(vcx, |v, _, cx| {
-        v.show.update(cx, |s, _| s.sharing.enable(|_, _| Ok(Box::new(VideoRecorder)), None));
-        v.show.update(cx, |s, _| s.sharing.toggle(Kind::Omt));
+    let show = cx.new(|cx| Show::headless(vec![fixture("hd_h264.mp4")], None, cx));
+    cx.run_until_parked();
+    show.update(cx, |v, _| {
+        v.sharing.enable(|_, _| Ok(Box::new(VideoRecorder)), None);
+        v.sharing.toggle(Kind::Omt);
     });
     // The latest picture of `size` that is not the black before the video's
     // first frame.
@@ -165,17 +165,17 @@ fn hd_video_reaches_an_output_in_its_colours_at_any_canvas_size(cx: &mut gpui::T
     };
 
     // On the 1080p canvas the 720p video is scaled up.
-    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).sharing.size), (1920, 1080));
-    tick_until(&view, vcx, "the video on the canvas", |_| latest((1920, 1080)).is_some());
+    assert_eq!(show.read_with(cx, |v, _| v.sharing.size), (1920, 1080));
+    show_until(&show, cx, "the video on the canvas", |_| latest((1920, 1080)).is_some());
     check(latest((1920, 1080)).unwrap());
 
     // On a canvas of its own size it goes as it is.
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, _| s.sharing.step_size(-1)));
-    tick_until(&view, vcx, "the video at its own size", |_| latest((1280, 720)).is_some());
+    show.update(cx, |v, _| v.sharing.step_size(-1));
+    show_until(&show, cx, "the video at its own size", |_| latest((1280, 720)).is_some());
     check(latest((1280, 720)).unwrap());
 
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, _| s.sharing.toggle(Kind::Omt)));
-    assert!(view.read_with(vcx, |v, cx| !v.show.read(cx).sharing.running()));
+    show.update(cx, |v, _| v.sharing.toggle(Kind::Omt));
+    assert!(show.read_with(cx, |v, _| !v.sharing.running()));
 }
 
 /// When each picture the unticked test's output was given was due, and

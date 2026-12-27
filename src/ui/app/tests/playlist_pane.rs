@@ -4,17 +4,17 @@ use super::*;
 
 #[gpui::test]
 fn removing_tracks_keeps_the_current_track_pointer_right(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let files = vec![fixture("video_only.mp4"), fixture("video_only.mp4"), fixture("video_only.mp4")];
-    let (view, cx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    let show = cx.new(|cx| Show::headless(files, None, cx));
+    cx.run_until_parked();
     // Removed while the entry asked for is still being opened: it keeps
     // its place all the same.
-    view.update_in(cx, |v, _, cx| v.show.update(cx, |s, cx| s.play_index(2, cx)));
-    view.update_in(cx, |v, _, cx| v.show.update(cx, |s, cx| s.remove_track(0, cx)));
+    show.update(cx, |v, cx| v.play_index(2, cx));
+    show.update(cx, |v, cx| v.remove_track(0, cx));
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |v, cx| (v.show.read(cx).tabs.current, v.show.read(cx).playlist.entries.len())), (Some(1), 2));
-    view.update_in(cx, |v, _, cx| v.show.update(cx, |s, cx| s.remove_track(1, cx)));
-    assert_eq!(view.read_with(cx, |v, cx| (v.show.read(cx).tabs.current, v.show.read(cx).shown.player.is_some())), (None, false), "removing the playing track stops it");
+    assert_eq!(show.read_with(cx, |v, _| (v.tabs.current, v.playlist.entries.len())), (Some(1), 2));
+    show.update(cx, |v, cx| v.remove_track(1, cx));
+    assert_eq!(show.read_with(cx, |v, _| (v.tabs.current, v.shown.player.is_some())), (None, false), "removing the playing track stops it");
 }
 
 #[gpui::test]
@@ -40,14 +40,14 @@ fn playlist_shows_tag_titles_and_finds_tracks_by_title(cx: &mut gpui::TestAppCon
 
 #[gpui::test]
 fn added_paths_are_stored_absolute(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let cwd = std::env::current_dir().unwrap();
     let relative = fixture("video_only.mp4").strip_prefix(&cwd).map(Path::to_path_buf).expect("fixture under cwd");
     assert!(relative.is_relative());
-    let (view, cx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![relative], None, window, cx));
-    view.read_with(cx, |v, cx| {
-        assert!(v.show.read(cx).playlist.entries[0].is_absolute(), "{:?}", v.show.read(cx).playlist.entries[0]);
-        assert!(v.show.read(cx).shown.player.is_some());
+    let show = cx.new(|cx| Show::headless(vec![relative], None, cx));
+    cx.run_until_parked();
+    show.read_with(cx, |v, _| {
+        assert!(v.playlist.entries[0].is_absolute(), "{:?}", v.playlist.entries[0]);
+        assert!(v.shown.player.is_some());
     });
 }
 
@@ -200,58 +200,58 @@ fn a_playlist_file_sets_each_entrys_dissolve(cx: &mut gpui::TestAppContext) {
 /// and each writes the playlist as it was when asked.
 #[gpui::test]
 fn a_save_waits_off_the_ui_thread_and_gives_up_when_the_file_stays_busy(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let (dir, _) = slides("save-busy");
     let dir = std::fs::canonicalize(dir).unwrap();
-    let show = dir.join("show.airsplice");
-    let (view, vcx) = cx.add_window_view({
+    let file = dir.join("show.airsplice");
+    let show = cx.new({
         let files = vec![dir.join("slide0.png"), dir.join("slide1.png")];
-        |window, cx| MediaPlayer::new(files, None, window, cx)
+        |cx| Show::headless(files, None, cx)
     });
-    let held = airsplice_file::Lock::take_within(&show, Duration::from_secs(1)).unwrap();
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.save_playlist_to(&show, cx)));
-    vcx.run_until_parked();
-    // Pending: the view still handles input and ticks, and nothing is
+    cx.run_until_parked();
+    let held = airsplice_file::Lock::take_within(&file, Duration::from_secs(1)).unwrap();
+    show.update(cx, |v, cx| v.save_playlist_to(&file, cx));
+    cx.run_until_parked();
+    // Pending: the show still handles input and ticks, and nothing is
     // written or changed yet.
-    view.update_in(vcx, |v, window, cx| {
-        v.tick(window, cx);
-        v.show.update(cx, |s, cx| s.set_still_seconds(30, cx));
+    show.update(cx, |v, cx| {
+        v.tick(cx);
+        v.set_still_seconds(30, cx);
     });
-    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).still_seconds, v.show.read(cx).notice.clone(), v.show.read(cx).playlist.file.clone())), (30, None, None));
-    assert!(!show.exists());
-    vcx.executor().advance_clock(Duration::from_secs(4));
-    vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).notice.clone()), None, "still within the time allowed");
-    vcx.executor().advance_clock(Duration::from_secs(2));
-    vcx.run_until_parked();
-    let notice = view.read_with(vcx, |v, cx| v.show.read(cx).notice.clone()).expect("a notice");
+    assert_eq!(show.read_with(cx, |v, _| (v.still_seconds, v.notice.clone(), v.playlist.file.clone())), (30, None, None));
+    assert!(!file.exists());
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(show.read_with(cx, |v, _| v.notice.clone()), None, "still within the time allowed");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let notice = show.read_with(cx, |v, _| v.notice.clone()).expect("a notice");
     assert_eq!(notice, "Not saved: show.airsplice: another Airsplice tool is saving this show; try again in a moment");
-    assert!(!show.exists());
-    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).playlist.file.clone()), None);
+    assert!(!file.exists());
+    assert_eq!(show.read_with(cx, |v, _| v.playlist.file.clone()), None);
 
     // A later save goes through once the lock is free.
     drop(held);
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.save_playlist_to(&show, cx)));
-    vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).notice.clone(), v.show.read(cx).playlist.file.clone())), (None, Some(show.clone())));
-    assert!(std::fs::read_to_string(&show).unwrap().contains("slide1.png"));
+    show.update(cx, |v, cx| v.save_playlist_to(&file, cx));
+    cx.run_until_parked();
+    assert_eq!(show.read_with(cx, |v, _| (v.notice.clone(), v.playlist.file.clone())), (None, Some(file.clone())));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("slide1.png"));
 
     // Two saves while their file is busy, with an edit between: both are
     // written afterwards, in the order asked, each as the playlist was
     // when it was asked for.
     let (first, second) = (dir.join("first.airsplice"), dir.join("second.airsplice"));
     let held = airsplice_file::Lock::take_within(&first, Duration::from_secs(1)).unwrap();
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.save_playlist_to(&first, cx)));
-    view.update_in(vcx, |v, _, cx| {
-        v.show.update(cx, |s, _| s.playlist.remove(1));
-        v.show.update(cx, |s, cx| s.save_playlist_to(&second, cx));
+    show.update(cx, |v, cx| v.save_playlist_to(&first, cx));
+    show.update(cx, |v, cx| {
+        v.playlist.remove(1);
+        v.save_playlist_to(&second, cx);
     });
-    vcx.run_until_parked();
+    cx.run_until_parked();
     assert!(!first.exists() && !second.exists(), "the second waits behind the first");
     drop(held);
-    vcx.executor().advance_clock(Duration::from_millis(60));
-    vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).notice.clone(), v.show.read(cx).playlist.file.clone())), (None, Some(second.clone())), "the later save finished last");
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert_eq!(show.read_with(cx, |v, _| (v.notice.clone(), v.playlist.file.clone())), (None, Some(second.clone())), "the later save finished last");
     assert!(std::fs::read_to_string(&first).unwrap().contains("slide1.png"));
     assert!(!std::fs::read_to_string(&second).unwrap().contains("slide1.png"), "the edit made before it was asked for is in it");
     let _ = std::fs::remove_dir_all(dir);

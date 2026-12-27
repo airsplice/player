@@ -1,6 +1,8 @@
-//! The main window's tests, driving the real view through the real
-//! keymap on GPUI's test platform. Shared helpers are here; the tests
-//! are in one file per area.
+//! The app's tests, on GPUI's test platform. Those of what plays make a
+//! `Show` with no window and drive it (`show_until`); those of what is
+//! drawn, clicked and typed drive the real view in a window through the
+//! real keymap (`tick_until`). Shared helpers are here; the tests are in
+//! one file per area.
 
 use super::*;
 use crate::ui::folders::{self, Stamp};
@@ -34,6 +36,19 @@ fn tick_until(view: &gpui::Entity<MediaPlayer>, cx: &mut gpui::VisualTestContext
     while !view.read_with(cx, |v, cx| done(v.show.read(cx))) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         view.update_in(cx, |v, window, cx| v.tick(window, cx));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The same for a show with no window: its own part of the tick is run
+/// until `done` holds, within the same bound.
+fn show_until(show: &gpui::Entity<Show>, cx: &mut gpui::TestAppContext, what: &str, done: impl Fn(&Show) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    cx.run_until_parked();
+    while !show.read_with(cx, |v, _| done(v)) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        show.update(cx, |v, cx| v.tick(cx));
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -76,29 +76,29 @@ fn picking_an_entry_dissolves_into_it_with_both_playing(cx: &mut gpui::TestAppCo
 
 #[gpui::test]
 fn autoplay_starts_the_dissolve_before_the_entry_ends(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let (dir, files) = slides("dissolve-autoplay");
-    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, _, cx| {
-        v.show.update(cx, |s, cx| s.set_still_seconds(2, cx));
-        v.show.update(cx, |s, cx| s.set_dissolve(true, cx));
-        v.show.update(cx, |s, cx| s.set_dissolve_secs(0.5, cx));
+    let show = cx.new(|cx| Show::headless(files, None, cx));
+    cx.run_until_parked();
+    show.update(cx, |v, cx| {
+        v.set_still_seconds(2, cx);
+        v.set_dissolve(true, cx);
+        v.set_dissolve_secs(0.5, cx);
     });
-    tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
+    show_until(&show, cx, "the second slide", |v| v.tabs.current == Some(1));
     // Half a second early: the first slide has time left, and shows
     // under the second as it fades in.
-    view.read_with(vcx, |v, cx| {
-        let out = v.show.read(cx).transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).expect("dissolving from the first slide");
+    show.read_with(cx, |v, _| {
+        let out = v.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).expect("dissolving from the first slide");
         let left = out.info().duration.unwrap() - out.position();
         assert!((0.3..=0.55).contains(&left), "{left} s left");
         assert!(!out.is_finished());
     });
-    tick_until(&view, vcx, "the dissolve to end", |v| v.transitions.outgoing.is_none());
+    show_until(&show, cx, "the dissolve to end", |v| v.transitions.outgoing.is_none());
     // Entries shorter than two dissolves play out, then dissolve.
-    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.set_dissolve_secs(1.5, cx)));
-    tick_until(&view, vcx, "the third slide", |v| v.tabs.current == Some(2));
-    view.read_with(vcx, |v, cx| {
-        let out = v.show.read(cx).transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).expect("dissolving from the second slide");
+    show.update(cx, |v, cx| v.set_dissolve_secs(1.5, cx));
+    show_until(&show, cx, "the third slide", |v| v.tabs.current == Some(2));
+    show.read_with(cx, |v, _| {
+        let out = v.transitions.outgoing.as_ref().and_then(|o| o.loaded.player.as_ref()).expect("dissolving from the second slide");
         assert!(out.is_finished(), "the second slide played out");
     });
     let _ = std::fs::remove_dir_all(dir);

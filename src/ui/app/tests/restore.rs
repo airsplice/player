@@ -50,51 +50,52 @@ fn the_session_is_restored_paused_where_it_was_left(cx: &mut gpui::TestAppContex
 
 #[gpui::test]
 fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let dir = std::env::temp_dir().join(format!("airsplice-player-tabs-ui-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = SessionStore::new(dir.join("session.json"));
     let files = vec![fixture("video_only.mp4"), fixture("bframes_h264.mp4")];
-    let (view, vcx) = cx.add_window_view({
+    let show = cx.new({
         let store = store.clone();
-        |window, cx| MediaPlayer::new(files, Some(store), window, cx)
+        |cx| Show::headless(files, Some(store), cx)
     });
-    view.update_in(vcx, |v, _, cx| {
-        v.show.update(cx, |s, _| s.shown.player.as_mut().unwrap().seek(1.5));
-        v.show.update(cx, |s, cx| s.open_in_new_tab(1, cx));
+    cx.run_until_parked();
+    show.update(cx, |v, cx| {
+        v.shown.player.as_mut().unwrap().seek(1.5);
+        v.open_in_new_tab(1, cx);
     });
-    vcx.run_until_parked();
-    view.update_in(vcx, |v, _, cx| {
-        v.show.update(cx, |s, cx| s.activate_tab(1, cx));
-        v.show.update(cx, |s, _| s.shown.player.as_mut().unwrap().seek(0.8));
-        v.show.update(cx, |s, _| s.save_session(true));
+    cx.run_until_parked();
+    show.update(cx, |v, cx| {
+        v.activate_tab(1, cx);
+        v.shown.player.as_mut().unwrap().seek(0.8);
+        v.save_session(true);
     });
 
-    let (view, vcx) = cx.add_window_view({
+    let show = cx.new({
         let store = store.clone();
-        |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+        |cx| Show::headless(Vec::new(), Some(store), cx)
     });
-    view.read_with(vcx, |v, cx| {
-        assert_eq!((v.show.read(cx).tabs.open.len(), v.show.read(cx).tabs.active, v.show.read(cx).tabs.current), (2, Some(1), Some(1)));
-        let p = v.show.read(cx).shown.player.as_ref().unwrap();
+    cx.run_until_parked();
+    show.read_with(cx, |v, _| {
+        assert_eq!((v.tabs.open.len(), v.tabs.active, v.tabs.current), (2, Some(1), Some(1)));
+        let p = v.shown.player.as_ref().unwrap();
         assert!(p.is_paused(), "restored paused");
         assert!((p.position() - 0.8).abs() < 0.01, "active tab at {}", p.position());
-        let other = parked(v.show.read(cx), 0).player.as_ref().unwrap();
+        let other = parked(v, 0).player.as_ref().unwrap();
         assert!((other.position() - 1.5).abs() < 0.01, "background tab at {}", other.position());
     });
     // Tabs are restored without waiting for their files. Saved again
     // before a file has arrived (a quit straight after launch), a tab is
     // where it was left, not at the start.
-    view.update_in(vcx, |v, _, cx| {
-        v.show.update(cx, |s, _| s.close_all_tabs());
-        v.show.update(cx, |s, cx| s.restore_tabs(&[TabState { path: fixture("video_only.mp4"), position: 1.25 }], Some(0), cx));
-        assert!(v.show.read(cx).shown.player.is_none(), "not opened on this thread");
-        let saved = v.show.read(cx).snapshot(true);
+    show.update(cx, |v, cx| {
+        v.close_all_tabs();
+        v.restore_tabs(&[TabState { path: fixture("video_only.mp4"), position: 1.25 }], Some(0), cx);
+        assert!(v.shown.player.is_none(), "not opened on this thread");
+        let saved = v.snapshot(true);
         assert_eq!((saved.position, saved.tabs[0].position, saved.active_tab), (1.25, 1.25, Some(0)));
     });
-    vcx.run_until_parked();
-    view.read_with(vcx, |v, cx| {
-        let p = v.show.read(cx).shown.player.as_ref().expect("on screen once it arrived");
+    cx.run_until_parked();
+    show.read_with(cx, |v, _| {
+        let p = v.shown.player.as_ref().expect("on screen once it arrived");
         assert!(p.is_paused() && (p.position() - 1.25).abs() < 0.01, "paused at {}", p.position());
     });
     let _ = std::fs::remove_dir_all(dir);
@@ -105,22 +106,22 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
 /// they were not found.
 #[gpui::test]
 fn entries_on_a_missing_drive_are_kept_and_said(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let dir = media_folder("missing-drive");
     let store = SessionStore::new(dir.join("session.json"));
     let gone = dir.join("drive").join("gone.mp4");
     let session = Session { playlist: vec![fixture("video_only.mp4"), gone.clone()], ..Default::default() };
     store.save(&session).unwrap();
-    let (view, vcx) = cx.add_window_view({
+    let show = cx.new({
         let store = store.clone();
-        |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+        |cx| Show::headless(Vec::new(), Some(store), cx)
     });
-    view.update_in(vcx, |v, _, cx| {
-        assert_eq!(v.show.read(cx).playlist.entries, vec![fixture("video_only.mp4"), gone.clone()]);
-        assert_eq!(v.show.read(cx).notice.as_deref(), Some("1 playlist entry not found"));
+    cx.run_until_parked();
+    show.update(cx, |v, _| {
+        assert_eq!(v.playlist.entries, vec![fixture("video_only.mp4"), gone.clone()]);
+        assert_eq!(v.notice.as_deref(), Some("1 playlist entry not found"));
         // Something changed, so the session is written again.
-        v.show.update(cx, |s, _| s.muted = true);
-        v.show.update(cx, |s, _| s.save_session(true));
+        v.muted = true;
+        v.save_session(true);
     });
     assert_eq!(store.load().0.playlist, vec![fixture("video_only.mp4"), gone], "still there after a save");
     let _ = std::fs::remove_dir_all(dir);
