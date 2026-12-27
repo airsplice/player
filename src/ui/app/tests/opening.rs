@@ -43,11 +43,13 @@ fn a_play_command_does_not_wait_for_the_file_and_the_later_of_two_plays(cx: &mut
     });
     // The app is driven on while the open is held back: the file on
     // screen plays on, and its pictures keep coming.
-    let (before, frame) = show.read_with(cx, |v, _| (position(v), v.shown.frame.as_ref().map(Frame::id)));
+    // The picture itself is kept, not its id: an id is only good while
+    // its picture is alive, and a later one can be given the same.
+    let (before, frame) = show.read_with(cx, |v, _| (position(v), v.shown.frame.clone().expect("a picture")));
     drive_show(&show, cx, 30);
     show.read_with(cx, |v, _| {
         assert!(position(v) > before + 0.1, "the file on screen stopped at {} while another opened", position(v));
-        assert_ne!(v.shown.frame.as_ref().map(Frame::id), frame, "its picture stood still");
+        assert!(v.shown.frame.as_ref().is_some_and(|f| !f.ptr_eq(&frame)), "its picture stood still");
         assert!(v.opening.is_some() && v.preloading.is_none(), "still being opened, and nothing preloaded meanwhile");
     });
 
