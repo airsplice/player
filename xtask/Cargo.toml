@@ -8,14 +8,14 @@ publish = false
 serde_json = "1.0.154"
 # Draws the icons from assets/icon.svg and packages a release
 # (airsplice-common).
-airsplice-package = { git = "https://github.com/airsplice/common", branch = "gpui-and-packaging" }
+airsplice-package = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 
 # `cargo xtask remote` writes OSC as Lighting does, and sends MIDI Show
 # Control through a virtual CoreMIDI port.
-airsplice-remote = { git = "https://github.com/airsplice/common", branch = "gpui-and-packaging" }
-airsplice-midi = { git = "https://github.com/airsplice/common", branch = "gpui-and-packaging" }
+airsplice-remote = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
+airsplice-midi = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 # and DMX as a desk does.
-airsplice-dmx = { git = "https://github.com/airsplice/common", branch = "gpui-and-packaging" }
+airsplice-dmx = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 
 [dev-dependencies]
 # The tests read the packets back with the player's own parsers.
