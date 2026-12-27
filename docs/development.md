@@ -61,6 +61,10 @@ there is none. Fixtures are in `tests/fixtures`; `generate.sh` there
 recreates them.
 
 Model tests sit beside each model in `src/ui/app/` and need no window.
+Tests of what plays drive a `Show` with no window either, some with a
+fake engine in place of the player (`media::engine::fake`); only tests
+of what is drawn, clicked or typed open one. See "Tests" in
+`architecture.md`.
 
 Outputs to other apps:
 
@@ -83,7 +87,7 @@ Outputs to other apps:
 - **The mixer and audio bus** have unit tests beside them, and
   `tests/sharing.rs` in the window's tests switches an output on in the
   settings and checks the picture it gets. The
-window's tests are in `src/ui/app/tests/`, one file per area. The engine's
+app's tests are in `src/ui/app/tests/`, one file per area. The engine's
 tests sit beside each part of `src/media/player/`.
 
 ## Examples

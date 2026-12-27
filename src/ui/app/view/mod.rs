@@ -1,5 +1,6 @@
 //! The main window's views, one file per region of the window. Each
-//! renders from the models `MediaPlayer` owns and calls back into it.
+//! renders from the show `MediaPlayer` holds and its own models, and
+//! calls back into either.
 
 use std::cell::Cell;
 use std::rc::Rc;

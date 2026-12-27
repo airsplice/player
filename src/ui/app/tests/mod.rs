@@ -11,6 +11,7 @@ use crate::ui::tree::{self, Row};
 use gpui::{MouseButton, px};
 
 mod displays;
+mod engine;
 mod opening;
 mod performance;
 mod playback;

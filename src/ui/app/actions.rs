@@ -277,7 +277,6 @@ impl Show {
 }
 
 impl MediaPlayer {
-
     pub(super) fn open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,

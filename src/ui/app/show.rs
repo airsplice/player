@@ -258,7 +258,6 @@ impl Show {
 }
 
 impl Show {
-
     // ---- session ----------------------------------------------------------
 
     pub(super) fn snapshot(&self, exact: bool) -> Session {

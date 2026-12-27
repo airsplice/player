@@ -388,7 +388,6 @@ impl Show {
 }
 
 impl MediaPlayer {
-
     /// Enter (or a click) on remote row `row`. `was_typing`: it ended
     /// typing a number there.
     pub(super) fn remote_toggle(&mut self, row: usize, was_typing: bool, cx: &mut Context<Self>) {
@@ -472,7 +471,6 @@ impl MediaPlayer {
         }
         cx.notify();
     }
-
 }
 
 #[cfg(test)]
@@ -531,7 +529,7 @@ mod tests {
     }
 
     /// Starting and stopping listeners is handed to a thread of its own:
-    /// the caller (the window's tick) gets them on a later call.
+    /// the caller (the show's tick) gets them on a later call.
     #[test]
     fn listeners_start_and_stop_off_the_callers_thread() {
         let wait = |r: &mut RemoteState, what: &str| {

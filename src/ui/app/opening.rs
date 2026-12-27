@@ -15,7 +15,7 @@ use crate::ui::format::file_name;
 
 /// An entry asked for, while it is being opened.
 pub(super) struct Opening {
-    /// Which open this is (`MediaPlayer::opens` when it was asked for).
+    /// Which open this is (`Show::opens` when it was asked for).
     pub(super) seq: u64,
     pub(super) ix: usize,
     pub(super) path: PathBuf,

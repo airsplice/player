@@ -225,8 +225,6 @@ pub(crate) mod fake {
     //! moves only when the test moves it. So what the app does with an
     //! engine can be tested without a window, a fixture or a wait.
 
-    // A kit for tests: not every part of it is used by one yet.
-    #![allow(dead_code)]
 
     use std::collections::{HashMap, VecDeque};
     use std::path::{Path, PathBuf};

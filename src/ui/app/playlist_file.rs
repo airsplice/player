@@ -116,7 +116,6 @@ impl FileSaves {
 }
 
 impl Show {
-
     /// Write the playlist as it is now to `path`, adding the extension when
     /// it has none, in the background; the notice says how it went, and
     /// the playlist's file becomes `path` once it is written.

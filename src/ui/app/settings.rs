@@ -378,7 +378,6 @@ impl MediaPlayer {
         cx.stop_propagation();
         self.show.update(cx, |s, cx| s.set_still_seconds(secs, cx));
     }
-
 }
 
 #[cfg(test)]

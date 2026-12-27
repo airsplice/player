@@ -2,13 +2,12 @@
 //! area for the video or now-playing view, an info dock, a status bar, and a
 //! command palette and file finder.
 //!
-//! `MediaPlayer` is the window's view and its composition root. Its state
-//! lives in plain models, each in its own module with its own tests
-//! (`playlist`, `tabs`, `outputs`, `picker`, `pointer`, `frame_stats`,
-//! `dissolve`, `remote`, `settings`, `autosave`); `MediaPlayer` owns them
-//! and does what needs several at once, or the window. Rendering is in
-//! `view`, one file per region of the window; actions and their keys are
-//! in `actions`.
+//! `MediaPlayer` is the window's view. What plays is the model it draws,
+//! `Show` (in `show`), which has no window: the view observes it, and
+//! keys, clicks and the system's media keys end in calls on it. The view
+//! keeps what is the window's alone (`outputs`' windows, `picker`,
+//! `pointer`, `settings`). Rendering is in `view`, one file per region
+//! of the window; actions and their keys are in `actions`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -368,7 +367,6 @@ impl MediaPlayer {
             cx.notify();
         }
     }
-
 }
 
 #[cfg(test)]

@@ -195,7 +195,6 @@ fn display_for(uuid: &str, cx: &App) -> Option<DisplayId> {
 }
 
 impl Show {
-
     // ---- audio output -------------------------------------------------------
 
     /// Called every tick while the settings are open; lists the audio

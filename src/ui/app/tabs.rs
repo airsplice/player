@@ -16,16 +16,16 @@ pub(super) struct Tab {
     /// `Tabs::current` is authoritative.
     pub(super) track: Option<usize>,
     /// Playback state of every tab except the active one, whose state lives
-    /// in `MediaPlayer::shown`, which the rest of the UI reads.
+    /// in `Show::shown`, which the rest of the UI reads.
     pub(super) parked: Option<Loaded>,
     /// The open under way that fills this tab, while there is one: its
     /// file is opened on a background thread and arrives when it is ready.
     pub(super) opening: Option<TabOpening>,
 }
 
-/// A tab's file on its way (see `MediaPlayer::open_tab`).
+/// A tab's file on its way (see `Show::open_tab`).
 pub(super) struct TabOpening {
-    /// Which open this is (`MediaPlayer::opens` when it was asked for).
+    /// Which open this is (`Show::opens` when it was asked for).
     pub(super) seq: u64,
     /// Where it starts: what the session saves for the tab until then.
     pub(super) start_at: f64,
