@@ -31,6 +31,13 @@ and the OS or a bundled C library where it does not.
   `crate::ui`. The UI calls into the engine through `media::Player` and
   receives remote commands as values (`remote::Event`, `remote::Command`).
 - `media` and `remote` do not depend on each other.
+- `media` names one GPUI type, on Linux only: `gpui::YuvImage`, the
+  picture GPUI draws from a hardware decoder's buffer in place
+  (`media::Picture::Lent`). The Pi's V4L2 HEVC decoder makes it, so its
+  buffer type (`hevc::v4l2::Tiled`) is private to that module; the UI
+  hands the image to GPUI as it is, and reads it back on the CPU for the
+  outputs through `media::video::lent_bgra` and `lent_nv12`. Nothing in
+  `ui` names a V4L2 type.
 - `output` depends on `media` for the sound bus (`media::bus`) only, and
   never on `ui`. The UI hands it pictures as `output::Pixels`.
 - The file format, OMT, Syphon and Spout are crates of

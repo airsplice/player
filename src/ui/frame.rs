@@ -26,7 +26,6 @@ pub struct Yuv {
     bgra: std::sync::OnceLock<Vec<u8>>,
     /// A hardware decoder's picture copied out as NV12, once something
     /// sends it as planes; `None` inside if it could not be read.
-    #[cfg(target_os = "linux")]
     nv12: std::sync::OnceLock<Option<(crate::media::video::yuv::Plane, crate::media::video::yuv::Plane)>>,
 }
 
@@ -36,7 +35,6 @@ impl Yuv {
         Arc::new(Yuv {
             image: Arc::new(image),
             bgra: Default::default(),
-            #[cfg(target_os = "linux")]
             nv12: Default::default(),
         })
     }
@@ -80,16 +78,9 @@ impl Frame {
                 let matrix = crate::media::video::yuv::gpu_matrix(height as usize);
                 Frame::Yuv(Yuv::new(link(gpui::YuvImage::new(width, height, y, cb_cr, matrix))))
             }
+            // Already GPUI's picture, made by the decoder that lent it.
             #[cfg(target_os = "linux")]
-            Picture::Tiled(t) => {
-                let matrix = crate::media::video::yuv::gpu_matrix(height as usize);
-                let plane = |p: &crate::media::video::hevc::v4l2::DmaPlane| gpui::DmaPlane { fd: p.fd.clone(), size: p.size, key: p.key };
-                let (luma, chroma) = (plane(&t.luma), plane(&t.chroma));
-                let (column_height, ten_bit) = (t.column_height, t.ten_bit);
-                // The picture itself rides along as what holds the buffer,
-                // so the CPU can still read it for sharing.
-                Frame::Yuv(Yuv::new(link(gpui::YuvImage::col128(width, height, luma, chroma, column_height, ten_bit, Box::new(t), matrix))))
-            }
+            Picture::Lent(image) => Frame::Yuv(Yuv::new(link(image))),
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             nv12 @ Picture::Nv12 { .. } => Frame::Image(image(width, height, nv12.into_bgra(width, height))),
         }
@@ -187,13 +178,7 @@ impl Yuv {
             let (w, h) = (image.width() as usize, image.height() as usize);
             match image.planes() {
                 gpui::YuvPlanes::Nv12 { y, cb_cr } => crate::media::video::yuv::nv12_to_bgra((**y).as_ref(), (**cb_cr).as_ref(), w, h),
-                #[cfg(target_os = "linux")]
-                gpui::YuvPlanes::Col128 { hold, .. } => match hold.downcast_ref::<crate::media::video::hevc::v4l2::Tiled>() {
-                    Some(t) => t.to_bgra(),
-                    None => vec![0; w * h * 4],
-                },
-                #[cfg(not(target_os = "linux"))]
-                gpui::YuvPlanes::Col128 { .. } => vec![0; w * h * 4],
+                gpui::YuvPlanes::Col128 { .. } => crate::media::video::lent_bgra(image),
             }
         })
     }
@@ -218,13 +203,10 @@ impl Pixels for Yuv {
         }
         match self.image.planes() {
             gpui::YuvPlanes::Nv12 { y, cb_cr } => Some(Planes { y: (**y).as_ref(), chroma: Chroma::Pairs((**cb_cr).as_ref()) }),
-            #[cfg(target_os = "linux")]
-            gpui::YuvPlanes::Col128 { hold, .. } => {
-                let copied = self.nv12.get_or_init(|| hold.downcast_ref::<crate::media::video::hevc::v4l2::Tiled>().and_then(|t| t.to_nv12()));
+            gpui::YuvPlanes::Col128 { .. } => {
+                let copied = self.nv12.get_or_init(|| crate::media::video::lent_nv12(&self.image));
                 copied.as_ref().map(|(y, cb_cr)| Planes { y, chroma: Chroma::Pairs(cb_cr) })
             }
-            #[cfg(not(target_os = "linux"))]
-            gpui::YuvPlanes::Col128 { .. } => None,
         }
     }
 }
