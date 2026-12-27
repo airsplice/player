@@ -240,6 +240,13 @@ entries whose files are not there at launch (a drive not plugged in yet)
 stay in the playlist and in the session; the status bar says how many were
 not found, and one says so when it is played.
 
+The session file names its version (`"version": 1`); one written before it
+did still opens. A session file that cannot be read, or that a newer version
+of the player wrote, is not opened and not written over: it is renamed
+beside itself (`session.rejected.json`, then `session.rejected-2.json`), the
+player starts with nothing open, and the status bar says so and names the
+file until the player is closed.
+
 - `AIRSPLICE_PLAYER_SOFTWARE_VIDEO=1` turns off hardware video decoding.
 - `RUST_LOG=airsplice_player=debug` logs why hardware decoding was skipped,
   decode errors, and the frame rate shown.

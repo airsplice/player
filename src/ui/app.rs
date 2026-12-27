@@ -173,7 +173,7 @@ impl MediaPlayer {
     /// Files given on the command line replace the saved playlist; otherwise
     /// the last session is restored, paused where it was left.
     pub fn new(files: Vec<PathBuf>, store: Option<SessionStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let session = store.as_ref().map(SessionStore::load).unwrap_or_default();
+        let (session, set_aside) = store.as_ref().map(SessionStore::load).unwrap_or_default();
         let missing = session.missing_entries();
         let focus = cx.focus_handle();
         window.focus(&focus);
@@ -271,6 +271,9 @@ impl MediaPlayer {
                 this.saves.finished()
             }),
         };
+        // Said whether or not files were given: the show kept from last
+        // time is not coming back either way.
+        this.autosave.set_aside = set_aside;
         if files.is_empty() {
             this.playlist.entries = session.playlist;
             this.playlist.entry_dissolve = session.entry_dissolve;

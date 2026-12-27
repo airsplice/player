@@ -122,6 +122,39 @@ fn entries_on_a_missing_drive_are_kept_and_said(cx: &mut gpui::TestAppContext) {
         v.muted = true;
         v.save_session(true);
     });
-    assert_eq!(store.load().playlist, vec![fixture("video_only.mp4"), gone], "still there after a save");
+    assert_eq!(store.load().0.playlist, vec![fixture("video_only.mp4"), gone], "still there after a save");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A session file that cannot be used (half written, or from a newer
+/// version of the player) is not a fresh start to keep quiet about: the
+/// player opens with nothing, the file is set aside whole, the status bar
+/// says where, and the session saved from then on does not replace it.
+#[gpui::test]
+fn a_session_that_cannot_be_used_is_set_aside_and_said(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    for (name, kept) in [("unreadable-session", r#"{ "playlist": [ "#.to_string()), ("newer-session", format!(r#"{{"version": 2, "playlist": [{:?}], "current": 0}}"#, fixture("video_only.mp4")))] {
+        let dir = media_folder(name);
+        let store = SessionStore::new(dir.join("session.json"));
+        std::fs::write(store.path(), &kept).unwrap();
+        let (view, vcx) = cx.add_window_view({
+            let store = store.clone();
+            |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+        });
+        vcx.run_until_parked();
+        view.update_in(vcx, |v, _, _| {
+            assert!(v.playlist.entries.is_empty() && v.tabs.open.is_empty() && v.shown.player.is_none(), "{name}: nothing is opened");
+            let said = v.problems().expect("the status bar says so");
+            assert!(said.starts_with("The session kept from last time was not opened (") && said.ends_with("; it is set aside as session.rejected.json"), "{said}");
+            // The session as it is now is saved in a file of its own.
+            v.muted = true;
+            v.save_session(true);
+            assert!(v.problems().is_some_and(|p| !p.contains("Session not saved")), "still said, and the save went through");
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sb-problem").is_some(), "{name}: shown in the status bar");
+        assert_eq!(std::fs::read_to_string(dir.join("session.rejected.json")).unwrap(), kept, "{name}: set aside whole");
+        assert_eq!(store.load(), (Session { muted: true, ..Default::default() }, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

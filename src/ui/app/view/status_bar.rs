@@ -95,7 +95,7 @@ impl MediaPlayer {
 impl MediaPlayer {
     /// Trouble that lasts, which the status bar shows for as long as it
     /// does (a notice goes with the next command): the sound output lost,
-    /// the session not saved.
+    /// the session not saved, the session file set aside at launch.
     pub(in crate::ui::app) fn problems(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.sound_lost {
@@ -103,6 +103,9 @@ impl MediaPlayer {
         }
         if let Some(why) = &self.autosave.failed {
             parts.push(format!("Session not saved: {why}"));
+        }
+        if let Some(notice) = &self.autosave.set_aside {
+            parts.push(notice.clone());
         }
         (!parts.is_empty()).then(|| parts.join("  ·  "))
     }

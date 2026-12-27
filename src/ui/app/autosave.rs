@@ -19,6 +19,11 @@ pub(super) struct Autosave {
     /// since a session that is not saved is a show that will not come back
     /// as it was left.
     pub(super) failed: Option<String>,
+    /// The session file found at launch was not used and has been set
+    /// aside: what the status bar says about it, for as long as the app
+    /// runs, since the show did not come back and the operator must know
+    /// where it went.
+    pub(super) set_aside: Option<String>,
     /// The session being written in the background, and which write it is.
     writing: Option<(u64, Session)>,
     /// Counts the writes asked for.
@@ -52,7 +57,7 @@ impl Write {
 
 impl Autosave {
     pub(super) fn new(store: Option<SessionStore>) -> Self {
-        Self { store, saved: None, saved_by: 0, saved_at: Instant::now(), failed: None, writing: None, writes: 0, newest: Arc::default() }
+        Self { store, saved: None, saved_by: 0, saved_at: Instant::now(), failed: None, set_aside: None, writing: None, writes: 0, newest: Arc::default() }
     }
 
     /// Whether to save now: there is somewhere to save, and `force`, or
@@ -161,11 +166,11 @@ mod tests {
         // Quit before the background write has run.
         assert!(a.due(true));
         a.save(newer.clone());
-        assert_eq!(store.load().volume, 0.5, "on disk when save returns");
+        assert_eq!(store.load().0.volume, 0.5, "on disk when save returns");
         // The older write runs late and does nothing.
         let result = background.run();
         a.finished(result);
-        assert_eq!(store.load().volume, 0.5);
+        assert_eq!(store.load().0.volume, 0.5);
         assert_eq!(a.saved.as_ref(), Some(&newer), "and what counts as saved is the newer");
 
         // Left to itself the background write does the saving.
@@ -173,7 +178,7 @@ mod tests {
         let background = a.begin(newest.clone()).unwrap();
         let result = background.run();
         a.finished(result);
-        assert_eq!((store.load().volume, a.saved.as_ref()), (0.75, Some(&newest)));
+        assert_eq!((store.load().0.volume, a.saved.as_ref()), (0.75, Some(&newest)));
         assert!(a.begin(newest).is_none(), "unchanged: nothing to write");
         let _ = std::fs::remove_dir_all(dir);
     }
