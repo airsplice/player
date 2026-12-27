@@ -115,29 +115,7 @@ impl FileSaves {
     }
 }
 
-impl MediaPlayer {
-    pub(super) fn save_playlist(&mut self, _: &SavePlaylist, window: &mut Window, cx: &mut Context<Self>) {
-        if self.playlist.entries.is_empty() {
-            self.notice = Some("The playlist is empty".into());
-            cx.notify();
-            return;
-        }
-        let (folder, name) = match &self.playlist.file {
-            Some(file) => (file.parent().map(Path::to_path_buf), file_name(file)),
-            None => (self.playlist.entries[0].parent().map(Path::to_path_buf), format!("Playlist.{}", airsplice_file::EXTENSION)),
-        };
-        let folder = folder.filter(|f| f.is_dir()).or_else(dirs::home_dir).unwrap_or_default();
-        let rx = cx.prompt_for_new_path(&folder, Some(&name));
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(path))) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.save_playlist_to(&path, cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
+impl Show {
 
     /// Write the playlist as it is now to `path`, adding the extension when
     /// it has none, in the background; the notice says how it went, and
@@ -179,6 +157,31 @@ impl MediaPlayer {
                 this.start_next_save(cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+}
+
+impl MediaPlayer {
+    pub(super) fn save_playlist(&mut self, _: &SavePlaylist, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show.read(cx).playlist.entries.is_empty() {
+            self.show.update(cx, |s, _| s.notice = Some("The playlist is empty".into()));
+            cx.notify();
+            return;
+        }
+        let (folder, name) = match &self.show.read(cx).playlist.file {
+            Some(file) => (file.parent().map(Path::to_path_buf), file_name(file)),
+            None => (self.show.read(cx).playlist.entries[0].parent().map(Path::to_path_buf), format!("Playlist.{}", airsplice_file::EXTENSION)),
+        };
+        let folder = folder.filter(|f| f.is_dir()).or_else(dirs::home_dir).unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.show.update(cx, |s, cx| s.save_playlist_to(&path, cx));
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }

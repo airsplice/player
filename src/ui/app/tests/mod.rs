@@ -28,10 +28,10 @@ fn fixture(name: &str) -> PathBuf {
 /// Run the view's tick until `done` holds, within a bounded budget.
 /// Files being opened in the background are opened as it goes (on the
 /// test platform background work runs only when asked to).
-fn tick_until(view: &gpui::Entity<MediaPlayer>, cx: &mut gpui::VisualTestContext, what: &str, done: impl Fn(&MediaPlayer) -> bool) {
+fn tick_until(view: &gpui::Entity<MediaPlayer>, cx: &mut gpui::VisualTestContext, what: &str, done: impl Fn(&Show) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     cx.run_until_parked();
-    while !view.read_with(cx, |v, _| done(v)) {
+    while !view.read_with(cx, |v, cx| done(v.show.read(cx))) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         view.update_in(cx, |v, window, cx| v.tick(window, cx));
         cx.run_until_parked();
@@ -39,7 +39,7 @@ fn tick_until(view: &gpui::Entity<MediaPlayer>, cx: &mut gpui::VisualTestContext
     }
 }
 
-fn parked(v: &MediaPlayer, ix: usize) -> &Loaded {
+fn parked(v: &Show, ix: usize) -> &Loaded {
     v.tabs.open[ix].parked.as_ref().expect("a background tab")
 }
 
@@ -62,7 +62,7 @@ fn put(dir: &Path, name: &str, fixture_name: &str) -> PathBuf {
     path
 }
 
-fn names(v: &MediaPlayer) -> Vec<String> {
+fn names(v: &Show) -> Vec<String> {
     v.playlist.entries.iter().map(|p| file_name(p)).collect()
 }
 

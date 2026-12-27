@@ -194,143 +194,7 @@ fn display_for(uuid: &str, cx: &App) -> Option<DisplayId> {
     cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == uuid)).map(|d| d.id())
 }
 
-impl MediaPlayer {
-    /// Connected displays, the primary one first, numbered in that order.
-    pub(super) fn screens(&self, window: &Window, cx: &App) -> Vec<Screen> {
-        let mut displays = cx.displays();
-        let primary = cx.primary_display().map(|d| d.id());
-        displays.sort_by_key(|d| Some(d.id()) != primary);
-        let here = window.display(cx).map(|d| d.id());
-        displays
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| {
-                let uuid = d.uuid().inspect_err(|e| log::debug!("display {:?} has no stable id: {e}", d.id())).ok()?;
-                let size = d.bounds().size;
-                Some(Screen {
-                    uuid: uuid.to_string(),
-                    label: format!("Display {}", i + 1),
-                    size: format!("{} × {}", f32::from(size.width).round(), f32::from(size.height).round()),
-                    here: Some(d.id()) == here,
-                })
-            })
-            .collect()
-    }
-
-    /// Turn the output on one display on or off. Takes effect now and is
-    /// remembered.
-    pub(super) fn toggle_output(&mut self, uuid: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.outputs.toggle_choice(uuid);
-        self.notice = None;
-        self.sync_output(window, cx);
-        cx.notify();
-    }
-
-    /// The status bar button: switch the outputs on or off, keeping the
-    /// chosen displays. With none chosen yet, it opens the settings to
-    /// choose some.
-    pub(super) fn toggle_outputs(&mut self, _: &ToggleOutputs, window: &mut Window, cx: &mut Context<Self>) {
-        if self.outputs.chosen.is_empty() {
-            if self.settings.is_none() {
-                self.open_settings(&OpenSettings, window, cx);
-                self.settings_tab(SettingsTab::Outputs, window, cx);
-            }
-            return;
-        }
-        self.outputs.on = !self.outputs.on;
-        self.notice = None;
-        self.sync_output(window, cx);
-        cx.notify();
-    }
-
-    /// Open and close output windows to match the setting and the displays
-    /// connected now.
-    pub(super) fn sync_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.outputs.checked = Instant::now();
-        // Closed by something other than us: take that as turning that
-        // output off, rather than reopening it.
-        let windows: Vec<_> = cx.windows().iter().map(|w| w.window_id()).collect();
-        let (alive, closed): (Vec<Output>, Vec<Output>) =
-            std::mem::take(&mut self.outputs.open).into_iter().partition(|o| windows.contains(&o.window.window_id()));
-        self.outputs.open = alive;
-        for out in closed {
-            self.outputs.chosen.retain(|u| *u != out.uuid);
-            cx.notify();
-        }
-
-        // The biggest output window, for the size video is decoded and
-        // upscaled to.
-        let sizes: Vec<(u32, u32)> = self
-            .outputs
-            .open
-            .iter()
-            .filter_map(|o| {
-                o.window
-                    .update(cx, |_, w, _| {
-                        let (size, scale) = (w.viewport_size(), w.scale_factor());
-                        ((f32::from(size.width) * scale) as u32, (f32::from(size.height) * scale) as u32)
-                    })
-                    .ok()
-            })
-            .collect();
-        self.outputs.largest = sizes.into_iter().max_by_key(|(w, h)| *w as u64 * *h as u64).unwrap_or((0, 0));
-
-        let screens = self.screens(window, cx);
-        let connected: Vec<&str> = screens.iter().map(|s| s.uuid.as_str()).collect();
-        let (to_open, to_close) = self.outputs.plan(&connected);
-        for uuid in to_close {
-            let Some(ix) = self.outputs.open.iter().position(|o| o.uuid == uuid) else { continue };
-            let out = self.outputs.open.remove(ix);
-            let _ = out.window.update(cx, |_, window, _| window.remove_window());
-            // Still chosen, so its display went away. Closing beats letting
-            // the OS move the window onto another display.
-            if self.outputs.on && self.outputs.is_chosen(&out.uuid) {
-                self.notice = Some(format!("{} disconnected", out.label));
-            }
-            cx.notify();
-        }
-        for uuid in to_open {
-            let label = screens.iter().find(|s| s.uuid == uuid).map_or_else(String::new, |s| s.label.clone());
-            self.open_output(uuid, label, window, cx);
-        }
-    }
-
-    fn open_output(&mut self, uuid: String, label: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(display) = display_for(&uuid, cx) else { return };
-        self.outputs.opening.push(uuid.clone());
-        let main = window.window_handle();
-        let me = cx.entity();
-        // The new window draws at once and reads this view, so it opens
-        // once this update is over.
-        cx.defer(move |cx| {
-            let opened = output::open(display, &me, main, cx);
-            me.update(cx, |this, cx| {
-                this.outputs.opening.retain(|u| *u != uuid);
-                match opened {
-                    Ok(handle) if this.outputs.on && this.outputs.is_chosen(&uuid) => this.outputs.open.push(Output { window: handle, uuid, label }),
-                    // Switched off while it opened.
-                    Ok(handle) => {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    }
-                    // Not retried: the user turns it on again if they want it.
-                    Err(e) => {
-                        this.outputs.chosen.retain(|u| *u != uuid);
-                        this.notice = Some(format!("Couldn't open the output on {label}: {e}"));
-                    }
-                }
-                cx.notify();
-            });
-            // Keep the keyboard on the controls.
-            let _ = main.update(cx, |_, window, _| window.activate_window());
-        });
-    }
-
-    /// Called every tick; looks at the displays every [`DISPLAY_POLL`].
-    pub(super) fn poll_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.outputs.checked.elapsed() >= DISPLAY_POLL {
-            self.sync_output(window, cx);
-        }
-    }
+impl Show {
 
     // ---- audio output -------------------------------------------------------
 
@@ -399,11 +263,156 @@ impl MediaPlayer {
         }
         cx.notify();
     }
+}
+
+impl MediaPlayer {
+    /// Connected displays, the primary one first, numbered in that order.
+    pub(super) fn screens(&self, window: &Window, cx: &App) -> Vec<Screen> {
+        let mut displays = cx.displays();
+        let primary = cx.primary_display().map(|d| d.id());
+        displays.sort_by_key(|d| Some(d.id()) != primary);
+        let here = window.display(cx).map(|d| d.id());
+        displays
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                let uuid = d.uuid().inspect_err(|e| log::debug!("display {:?} has no stable id: {e}", d.id())).ok()?;
+                let size = d.bounds().size;
+                Some(Screen {
+                    uuid: uuid.to_string(),
+                    label: format!("Display {}", i + 1),
+                    size: format!("{} × {}", f32::from(size.width).round(), f32::from(size.height).round()),
+                    here: Some(d.id()) == here,
+                })
+            })
+            .collect()
+    }
+
+    /// Turn the output on one display on or off. Takes effect now and is
+    /// remembered.
+    pub(super) fn toggle_output(&mut self, uuid: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.outputs.toggle_choice(uuid);
+        self.show.update(cx, |s, _| s.notice = None);
+        self.sync_output(window, cx);
+        cx.notify();
+    }
+
+    /// The status bar button: switch the outputs on or off, keeping the
+    /// chosen displays. With none chosen yet, it opens the settings to
+    /// choose some.
+    pub(super) fn toggle_outputs(&mut self, _: &ToggleOutputs, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outputs.chosen.is_empty() {
+            if self.settings.is_none() {
+                self.open_settings(&OpenSettings, window, cx);
+                self.settings_tab(SettingsTab::Outputs, window, cx);
+            }
+            return;
+        }
+        self.outputs.on = !self.outputs.on;
+        self.show.update(cx, |s, _| s.notice = None);
+        self.sync_output(window, cx);
+        cx.notify();
+    }
+
+    /// Open and close output windows to match the setting and the displays
+    /// connected now.
+    pub(super) fn sync_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outputs.checked = Instant::now();
+        // Closed by something other than us: take that as turning that
+        // output off, rather than reopening it.
+        let windows: Vec<_> = cx.windows().iter().map(|w| w.window_id()).collect();
+        let (alive, closed): (Vec<Output>, Vec<Output>) =
+            std::mem::take(&mut self.outputs.open).into_iter().partition(|o| windows.contains(&o.window.window_id()));
+        self.outputs.open = alive;
+        for out in closed {
+            self.outputs.chosen.retain(|u| *u != out.uuid);
+            cx.notify();
+        }
+        // Whatever was just chosen or switched is in the session at once.
+        self.note_outputs(cx);
+
+        // The biggest output window, for the size video is decoded and
+        // upscaled to.
+        let sizes: Vec<(u32, u32)> = self
+            .outputs
+            .open
+            .iter()
+            .filter_map(|o| {
+                o.window
+                    .update(cx, |_, w, _| {
+                        let (size, scale) = (w.viewport_size(), w.scale_factor());
+                        ((f32::from(size.width) * scale) as u32, (f32::from(size.height) * scale) as u32)
+                    })
+                    .ok()
+            })
+            .collect();
+        self.outputs.largest = sizes.into_iter().max_by_key(|(w, h)| *w as u64 * *h as u64).unwrap_or((0, 0));
+
+        let screens = self.screens(window, cx);
+        let connected: Vec<&str> = screens.iter().map(|s| s.uuid.as_str()).collect();
+        let (to_open, to_close) = self.outputs.plan(&connected);
+        for uuid in to_close {
+            let Some(ix) = self.outputs.open.iter().position(|o| o.uuid == uuid) else { continue };
+            let out = self.outputs.open.remove(ix);
+            let _ = out.window.update(cx, |_, window, _| window.remove_window());
+            // Still chosen, so its display went away. Closing beats letting
+            // the OS move the window onto another display.
+            if self.outputs.on && self.outputs.is_chosen(&out.uuid) {
+                let notice = format!("{} disconnected", out.label);
+                self.show.update(cx, |s, _| s.notice = Some(notice));
+            }
+            cx.notify();
+        }
+        for uuid in to_open {
+            let label = screens.iter().find(|s| s.uuid == uuid).map_or_else(String::new, |s| s.label.clone());
+            self.open_output(uuid, label, window, cx);
+        }
+    }
+
+    fn open_output(&mut self, uuid: String, label: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(display) = display_for(&uuid, cx) else { return };
+        self.outputs.opening.push(uuid.clone());
+        let main = window.window_handle();
+        let me = cx.entity();
+        let show = self.show.clone();
+        // The new window draws at once and reads this view, so it opens
+        // once this update is over.
+        cx.defer(move |cx| {
+            let opened = output::open(display, &show, main, cx);
+            me.update(cx, |this, cx| {
+                this.outputs.opening.retain(|u| *u != uuid);
+                match opened {
+                    Ok(handle) if this.outputs.on && this.outputs.is_chosen(&uuid) => this.outputs.open.push(Output { window: handle, uuid, label }),
+                    // Switched off while it opened.
+                    Ok(handle) => {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                    // Not retried: the user turns it on again if they want it.
+                    Err(e) => {
+                        this.outputs.chosen.retain(|u| *u != uuid);
+                        this.note_outputs(cx);
+                        let notice = format!("Couldn't open the output on {label}: {e}");
+                        this.show.update(cx, |s, _| s.notice = Some(notice));
+                    }
+                }
+                cx.notify();
+            });
+            // Keep the keyboard on the controls.
+            let _ = main.update(cx, |_, window, _| window.activate_window());
+        });
+    }
+
+    /// Called every tick; looks at the displays every [`DISPLAY_POLL`].
+    pub(super) fn poll_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outputs.checked.elapsed() >= DISPLAY_POLL {
+            self.sync_output(window, cx);
+        }
+    }
 
     /// Open the audio output list, highlighting the current choice, or
     /// close it.
     pub(super) fn toggle_audio_menu(&mut self, cx: &mut Context<Self>) {
-        let current = self.audio.choice_ix();
+        let current = self.show.read(cx).audio.choice_ix();
         if let Some(s) = self.settings.as_mut() {
             s.audio_menu = if s.audio_menu.is_some() { None } else { Some(current) };
             cx.notify();
@@ -415,8 +424,8 @@ impl MediaPlayer {
         if let Some(s) = self.settings.as_mut() {
             s.audio_menu = None;
         }
-        if let Some((id, _)) = self.audio.choices().into_iter().nth(ix) {
-            self.set_audio_output(id, cx);
+        if let Some((id, _)) = self.show.read(cx).audio.choices().into_iter().nth(ix) {
+            self.show.update(cx, |s, cx| s.set_audio_output(id, cx));
         }
         cx.notify();
     }

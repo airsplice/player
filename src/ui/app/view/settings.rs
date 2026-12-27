@@ -31,16 +31,16 @@ impl MediaPlayer {
             .when(selected == 0, |el| el.bg(Theme::selected()))
             .when(upscaler.is_some(), |el| el.hover(|s| s.bg(Theme::hover())).cursor_pointer())
             .on_click(cx.listener(|this, _, window, cx| this.settings_toggle(0, window, cx)))
-            .child(checkbox(self.upscaling && upscaler.is_some(), upscaler.is_some()))
+            .child(checkbox(self.show.read(cx).upscaling && upscaler.is_some(), upscaler.is_some()))
             .child(one_line(div().text_color(Theme::text()).child("Upscale video")));
         let upscale_detail = match upscaler {
             Some(name) => format!("Upscales using {name}"),
             None => "No supported GPU".into(),
         };
-        let upscale_now = self.upscaling.then(|| self.shown.player.as_ref().map(|p| Self::upscale_label(&p.upscale_status()))).flatten();
+        let upscale_now = self.show.read(cx).upscaling.then(|| self.show.read(cx).shown.player.as_ref().map(|p| Self::upscale_label(&p.upscale_status()))).flatten();
 
         // Stills: row 1.
-        let secs = self.still_seconds;
+        let secs = self.show.read(cx).still_seconds;
         let typed = settings.typed.clone();
         let still_row = div()
             .id("still-choice")
@@ -55,7 +55,7 @@ impl MediaPlayer {
             .child(one_line(div().text_color(Theme::text()).child("Show stills for")))
             .child(icon_button("still-less", Icon::Minus, false, cx.listener(move |this, _, _, cx| {
                 this.settings_select(1);
-                this.set_still_seconds(step_still(secs, -1), cx)
+                this.show.update(cx, |s, cx| s.set_still_seconds(step_still(secs, -1), cx))
             })))
             .child(
                 // Click to type a number of seconds.
@@ -86,11 +86,11 @@ impl MediaPlayer {
             )
             .child(icon_button("still-more", Icon::Plus, false, cx.listener(move |this, _, _, cx| {
                 this.settings_select(1);
-                this.set_still_seconds(step_still(secs, 1), cx)
+                this.show.update(cx, |s, cx| s.set_still_seconds(step_still(secs, 1), cx))
             })));
 
         // Dissolve: row 2. The box switches it, the buttons set its length.
-        let dissolve_secs = self.transitions.secs;
+        let dissolve_secs = self.show.read(cx).transitions.secs;
         let dissolve_row = div()
             .id("dissolve-choice")
             .debug_selector(|| "dissolve-choice".into())
@@ -105,12 +105,12 @@ impl MediaPlayer {
             .hover(|s| s.bg(Theme::hover()))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.settings_toggle(DISSOLVE_ROW, window, cx)))
-            .child(checkbox(self.transitions.on, true))
+            .child(checkbox(self.show.read(cx).transitions.on, true))
             .child(one_line(div().text_color(Theme::text()).child("Dissolve between entries")))
             .child(div().debug_selector(|| "dissolve-less".into()).child(icon_button("dissolve-less", Icon::Minus, false, cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.settings_select(DISSOLVE_ROW);
-                this.set_dissolve_secs(dissolve::step_dissolve(dissolve_secs, -1), cx)
+                this.show.update(cx, |s, cx| s.set_dissolve_secs(dissolve::step_dissolve(dissolve_secs, -1), cx))
             }))))
             .child(
                 div()
@@ -123,13 +123,13 @@ impl MediaPlayer {
                     .rounded(px(4.))
                     .border_1()
                     .border_color(Theme::border_variant())
-                    .text_color(if self.transitions.on { Theme::text() } else { Theme::text_placeholder() })
+                    .text_color(if self.show.read(cx).transitions.on { Theme::text() } else { Theme::text_placeholder() })
                     .child(dissolve::dissolve_label(dissolve_secs)),
             )
             .child(icon_button("dissolve-more", Icon::Plus, false, cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.settings_select(DISSOLVE_ROW);
-                this.set_dissolve_secs(dissolve::step_dissolve(dissolve_secs, 1), cx)
+                this.show.update(cx, |s, cx| s.set_dissolve_secs(dissolve::step_dissolve(dissolve_secs, 1), cx))
             })));
 
         let row = |ix: usize, screen: &Screen| {
@@ -155,9 +155,9 @@ impl MediaPlayer {
         let choices = screens.iter().enumerate().map(|(ix, s)| row(ix, s)).collect::<Vec<_>>();
 
         // Audio output: one choice, so a dropdown.
-        let audio_options = self.audio.choices();
-        let current = self.audio.choice_ix();
-        let chosen_connected = self.audio.chosen_connected();
+        let audio_options = self.show.read(cx).audio.choices();
+        let current = self.show.read(cx).audio.choice_ix();
+        let chosen_connected = self.show.read(cx).audio.chosen_connected();
         let audio_button = div()
             .id("audio-choice")
             .debug_selector(|| "audio-choice".into())

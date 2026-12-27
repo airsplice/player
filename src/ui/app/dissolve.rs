@@ -90,7 +90,7 @@ impl Transitions {
     }
 }
 
-impl MediaPlayer {
+impl Show {
     /// Seconds moving into playlist entry `ix` dissolves over: the entry's
     /// own length, else the setting's; `None` when it cuts.
     pub(super) fn dissolve_into(&self, ix: usize) -> Option<f32> {
@@ -224,6 +224,7 @@ impl MediaPlayer {
         cx.notify();
     }
 }
+
 
 #[cfg(test)]
 mod tests {

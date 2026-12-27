@@ -7,11 +7,11 @@ fn the_status_bar_warns_while_playback_falls_behind(cx: &mut gpui::TestAppContex
     cx.update(bind_keys);
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![fixture("video_only.mp4")], None, window, cx));
     tick_until(&view, vcx, "the first frame", |v| v.shown.frame.is_some());
-    view.update(vcx, |v, _| v.shown.player.as_mut().unwrap().set_paused(true));
+    view.update(vcx, |v, cx| v.show.update(cx, |s, _| s.shown.player.as_mut().unwrap().set_paused(true)));
     // Close windows through the real tick: paused, nothing is lost.
     let close_window = |vcx: &mut gpui::VisualTestContext| {
         view.update_in(vcx, |v, window, cx| {
-            v.stats.fps_since = Instant::now() - perf::WINDOW;
+            v.show.update(cx, |s, _| s.stats.fps_since = Instant::now() - perf::WINDOW);
             v.tick(window, cx);
         });
         vcx.run_until_parked();
@@ -21,14 +21,14 @@ fn the_status_bar_warns_while_playback_falls_behind(cx: &mut gpui::TestAppContex
 
     // A window in which five frames never reached the screen.
     view.update(vcx, |v, cx| {
-        let p = v.shown.player.as_ref().unwrap();
+        let p = v.show.read(cx).shown.player.as_ref().unwrap();
         let (lost, dropouts) = (p.lost_frames(), p.audio_dropouts());
-        assert!(v.stats.watch.close(perf::Totals { lost_frames: lost + 5, dropouts, behind: None, seeking: false }, 0, 120, perf::WINDOW));
+        assert!(v.show.update(cx, |s, _| s.stats.watch.close(perf::Totals { lost_frames: lost + 5, dropouts, behind: None, seeking: false }, 0, 120, perf::WINDOW)));
         cx.notify();
     });
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("sb-perf").is_some(), "the warning shows");
-    assert_eq!(view.read_with(vcx, |v, _| v.stats.watch.shown().map(|t| t.label())), Some("Dropping frames"));
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).stats.watch.shown().map(|t| t.label())), Some("Dropping frames"));
 
     // Hovering it gives the numbers behind it.
     let warning = vcx.debug_bounds("sb-perf").unwrap();
@@ -37,7 +37,7 @@ fn the_status_bar_warns_while_playback_falls_behind(cx: &mut gpui::TestAppContex
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("sb-perf-detail").is_some(), "the tooltip shows");
     assert_eq!(
-        view.read_with(vcx, |v, _| v.stats.watch.detail().map(|d| d.lines())),
+        view.read_with(vcx, |v, cx| v.show.read(cx).stats.watch.detail().map(|d| d.lines())),
         Some(vec!["5 frames missed in 2 s".to_string()])
     );
 
@@ -47,9 +47,9 @@ fn the_status_bar_warns_while_playback_falls_behind(cx: &mut gpui::TestAppContex
     for _ in 0..5 {
         close_window(vcx);
     }
-    assert_eq!(view.read_with(vcx, |v, _| v.stats.watch.shown()), Some(perf::Trouble::Frames), "still shown after ten seconds");
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).stats.watch.shown()), Some(perf::Trouble::Frames), "still shown after ten seconds");
     close_window(vcx);
-    assert_eq!(view.read_with(vcx, |v, _| v.stats.watch.shown()), None, "gone at twelve");
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).stats.watch.shown()), None, "gone at twelve");
 }
 
 #[gpui::test]
@@ -61,19 +61,19 @@ fn scrubbing_is_not_counted_as_frames_never_drawn(cx: &mut gpui::TestAppContext)
     // from before the seek, which the user moved on from.
     for paused in [true, false] {
         view.update_in(vcx, |v, window, cx| {
-            v.shown.player.as_mut().unwrap().set_paused(paused);
-            v.stats.never_drawn = 0;
+            v.show.update(cx, |s, _| s.shown.player.as_mut().unwrap().set_paused(paused));
+            v.show.update(cx, |s, _| s.stats.never_drawn = 0);
             for at in [0.4, 1.2, 2.0, 2.8] {
-                v.shown.player.as_mut().unwrap().seek(at);
+                v.show.update(cx, |s, _| s.shown.player.as_mut().unwrap().seek(at));
                 let deadline = Instant::now() + Duration::from_secs(5);
-                let taken = v.stats.fps_count;
-                while v.stats.fps_count == taken && Instant::now() < deadline {
+                let taken = v.show.read(cx).stats.fps_count;
+                while v.show.read(cx).stats.fps_count == taken && Instant::now() < deadline {
                     v.tick(window, cx);
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                assert!(v.stats.fps_count > taken, "a frame for the seek to {at}");
+                assert!(v.show.read(cx).stats.fps_count > taken, "a frame for the seek to {at}");
             }
-            assert_eq!(v.stats.never_drawn, 0, "paused: {paused}");
+            assert_eq!(v.show.read(cx).stats.never_drawn, 0, "paused: {paused}");
         });
     }
 }
@@ -93,11 +93,13 @@ fn playing_audio_redraws_only_as_the_clock_and_meters_move(cx: &mut gpui::TestAp
     let tick = |vcx: &mut gpui::VisualTestContext, info_open: bool, since_draw: Duration| {
         notified.set(0);
         view.update_in(vcx, |v, window, cx| {
-            v.info_open = info_open;
-            v.stats.last_draw = Instant::now() - since_draw;
-            let p = v.shown.player.as_ref().unwrap();
-            assert!(!p.is_paused() && p.info().audio.is_some(), "playing sound (needs an audio output)");
-            v.stats.drawn_position = p.position();
+            v.show.update(cx, |s, _| s.info_open = info_open);
+            v.show.update(cx, |s, _| s.stats.last_draw = Instant::now() - since_draw);
+            v.show.update(cx, |s, _| {
+                let p = s.shown.player.as_ref().unwrap();
+                assert!(!p.is_paused() && p.info().audio.is_some(), "playing sound (needs an audio output)");
+                s.stats.drawn_position = p.position();
+            });
             v.tick(window, cx);
         });
         vcx.run_until_parked();

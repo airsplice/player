@@ -7,11 +7,11 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, rgb,
 };
 
-use super::app::MediaPlayer;
+use super::app::Show;
 use super::frame::Frame;
 
 pub struct OutputView {
-    player: WeakEntity<MediaPlayer>,
+    player: WeakEntity<Show>,
     main: AnyWindowHandle,
     /// The images last drawn here. Each window uploads images to its own
     /// atlas, so this window frees its copies when the picture changes.
@@ -20,7 +20,7 @@ pub struct OutputView {
 }
 
 /// Open the output fullscreen on `display`, showing what `player` shows.
-pub fn open(display: DisplayId, player: &Entity<MediaPlayer>, main: AnyWindowHandle, cx: &mut App) -> anyhow::Result<WindowHandle<OutputView>> {
+pub fn open(display: DisplayId, player: &Entity<Show>, main: AnyWindowHandle, cx: &mut App) -> anyhow::Result<WindowHandle<OutputView>> {
     let options = WindowOptions {
         // macOS: a plain window on the display, then `cover_when_open`.
         // Elsewhere the system's full screen.

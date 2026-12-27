@@ -304,7 +304,7 @@ fn end_mode_label(mode: EndMode) -> Option<&'static str> {
     }
 }
 
-impl MediaPlayer {
+impl Show {
     /// Start listening for remotes as the settings say. Called by the app,
     /// not tests, so tests open no network ports.
     pub fn enable_remote(&mut self) {
@@ -385,32 +385,35 @@ impl MediaPlayer {
         self.remote.settings.clamp();
         cx.notify();
     }
+}
+
+impl MediaPlayer {
 
     /// Enter (or a click) on remote row `row`. `was_typing`: it ended
     /// typing a number there.
     pub(super) fn remote_toggle(&mut self, row: usize, was_typing: bool, cx: &mut Context<Self>) {
         match row {
             OSC_ROW if was_typing => cx.notify(),
-            OSC_ROW => self.switch_remote(cx, |s| &mut s.osc),
-            DMX_ROW => self.switch_remote(cx, |s| &mut s.dmx),
+            OSC_ROW => self.show.update(cx, |s, cx| s.switch_remote(cx, |s| &mut s.osc)),
+            DMX_ROW => self.show.update(cx, |s, cx| s.switch_remote(cx, |s| &mut s.dmx)),
             UNIVERSE_ROW | ADDRESS_ROW => {
                 if !was_typing && let Some(s) = self.settings.as_mut() {
                     s.typed = Some(String::new());
                 }
                 cx.notify();
             }
-            CLIP_ROW => self.change_remote(cx, |s| s.personality.wide_clip = !s.personality.wide_clip),
-            CONTROL_ROW => self.change_remote(cx, |s| s.personality.control = !s.personality.control),
-            INTENSITY_ROW => self.change_remote(cx, |s| s.personality.intensity = !s.personality.intensity),
-            VOLUME_ROW => self.change_remote(cx, |s| s.personality.volume = !s.personality.volume),
-            MSC_ROW => self.switch_remote(cx, |s| &mut s.msc),
+            CLIP_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.personality.wide_clip = !s.personality.wide_clip)),
+            CONTROL_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.personality.control = !s.personality.control)),
+            INTENSITY_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.personality.intensity = !s.personality.intensity)),
+            VOLUME_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.personality.volume = !s.personality.volume)),
+            MSC_ROW => self.show.update(cx, |s, cx| s.switch_remote(cx, |s| &mut s.msc)),
             MSC_DEVICE_ROW => {
                 if !was_typing && let Some(s) = self.settings.as_mut() {
                     s.typed = Some(String::new());
                 }
                 cx.notify();
             }
-            MSC_FORMAT_ROW => self.change_remote(cx, |s| s.msc_any_format = !s.msc_any_format),
+            MSC_FORMAT_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.msc_any_format = !s.msc_any_format)),
             _ => {}
         }
     }
@@ -422,15 +425,15 @@ impl MediaPlayer {
             s.typed = None;
         }
         match row {
-            OSC_ROW => self.change_remote(cx, |s| s.osc_port = step(s.osc_port, 1, u16::MAX)),
-            DMX_ROW => self.change_remote(cx, |s| {
+            OSC_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.osc_port = step(s.osc_port, 1, u16::MAX))),
+            DMX_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| {
                 s.protocol = if by < 0 { Protocol::ArtNet } else { Protocol::Sacn };
-            }),
-            UNIVERSE_ROW => self.change_remote(cx, |s| s.universe = step(s.universe, 0, u16::MAX)),
-            ADDRESS_ROW => self.change_remote(cx, |s| s.address = step(s.address, 1, 512)),
-            CLIP_ROW => self.change_remote(cx, |s| s.personality.wide_clip = by > 0),
-            MSC_DEVICE_ROW => self.change_remote(cx, |s| s.msc_device = step(s.msc_device as u16, 0, msc::MAX_DEVICE as u16) as u8),
-            MSC_FORMAT_ROW => self.change_remote(cx, |s| s.msc_any_format = by < 0),
+            })),
+            UNIVERSE_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.universe = step(s.universe, 0, u16::MAX))),
+            ADDRESS_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.address = step(s.address, 1, 512))),
+            CLIP_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.personality.wide_clip = by > 0)),
+            MSC_DEVICE_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.msc_device = step(s.msc_device as u16, 0, msc::MAX_DEVICE as u16) as u8)),
+            MSC_FORMAT_ROW => self.show.update(cx, |s, cx| s.change_remote(cx, |s| s.msc_any_format = by < 0)),
             _ => {}
         }
     }
@@ -438,7 +441,7 @@ impl MediaPlayer {
     /// A key typed on remote row `row`: digits (and Backspace) edit its
     /// number. Whether the key was used.
     pub(super) fn remote_type(&mut self, row: usize, key: &str, cx: &mut Context<Self>) -> bool {
-        let s = &self.remote.settings;
+        let s = &self.show.read(cx).remote.settings;
         let (min, max) = match row {
             OSC_ROW => (1, u16::MAX),
             UNIVERSE_ROW => (*s.protocol.universes().start(), *s.protocol.universes().end()),
@@ -450,12 +453,12 @@ impl MediaPlayer {
         let Some(typed) = settings::type_number(screen.typed.as_deref().unwrap_or(""), key, max as u32) else { return false };
         let value = typed.parse::<u16>().unwrap_or(0).max(min);
         screen.typed = Some(typed);
-        self.change_remote(cx, |s| match row {
+        self.show.update(cx, |s, cx| s.change_remote(cx, |s| match row {
             OSC_ROW => s.osc_port = value,
             UNIVERSE_ROW => s.universe = value,
             ADDRESS_ROW => s.address = value,
             _ => s.msc_device = value as u8,
-        });
+        }));
         true
     }
 

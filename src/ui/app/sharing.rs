@@ -185,7 +185,7 @@ impl Sharing {
     }
 }
 
-impl MediaPlayer {
+impl Show {
     /// Start the outputs to other apps switched on. Called by the app, not
     /// tests, so tests open nothing.
     pub fn enable_sharing(&mut self) {
@@ -230,6 +230,7 @@ impl MediaPlayer {
         cx.notify();
     }
 }
+
 
 /// The settings label for a canvas size.
 pub(super) fn size_label((w, h): (u32, u32)) -> String {

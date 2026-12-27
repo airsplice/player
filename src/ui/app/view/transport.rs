@@ -6,8 +6,8 @@ use gpui::{Corner, anchored, deferred, relative};
 
 impl MediaPlayer {
     pub(super) fn render_transport(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (position, duration, paused) = match &self.shown.player {
-            Some(p) => (p.position(), p.info().duration, p.is_paused() || self.shown.ended),
+        let (position, duration, paused) = match &self.show.read(cx).shown.player {
+            Some(p) => (p.position(), p.info().duration, p.is_paused() || self.show.read(cx).shown.ended),
             None => (0.0, None, true),
         };
         let fraction = match (self.pointer.drag, duration) {
@@ -17,7 +17,7 @@ impl MediaPlayer {
         };
         let seek_bounds = self.pointer.seek_bounds.clone();
         let volume_bounds = self.pointer.volume_bounds.clone();
-        let shown_volume = if self.muted { 0.0 } else { self.volume };
+        let shown_volume = if self.show.read(cx).muted { 0.0 } else { self.show.read(cx).volume };
         let time = |s: &str| div().text_xs().font_family(mono_font()).text_color(Theme::text_muted()).w(px(56.)).child(s.to_string());
 
         let seek_row = div()
@@ -46,9 +46,9 @@ impl MediaPlayer {
                     .gap(px(4.))
                     .child(icon_button(
                         "repeat",
-                        if self.repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat },
-                        self.repeat != Repeat::Off,
-                        cx.listener(|this, _, _, cx| this.cycle_repeat(cx)),
+                        if self.show.read(cx).repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat },
+                        self.show.read(cx).repeat != Repeat::Off,
+                        cx.listener(|this, _, _, cx| this.show.update(cx, |s, cx| s.cycle_repeat(cx))),
                     ))
                     .children(self.render_transition_button(cx)),
             )
@@ -58,7 +58,7 @@ impl MediaPlayer {
                     .items_center()
                     .gap(px(8.))
                     .child(icon_button("prev", Icon::SkipBack, false, cx.listener(|this, _, _, cx| {
-                        this.previous_track(cx)
+                        this.show.update(cx, |s, cx| s.previous_track(cx))
                     })))
                     .child(
                         div()
@@ -71,11 +71,11 @@ impl MediaPlayer {
                             .bg(Theme::text())
                             .hover(|s| s.bg(gpui::white()))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.play_pause(cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.show.update(cx, |s, cx| s.play_pause(cx))))
                             .child(icon(if paused { Icon::Play } else { Icon::Pause }, px(16.), Theme::editor_bg())),
                     )
                     .child(icon_button("next", Icon::SkipForward, false, cx.listener(|this, _, _, cx| {
-                        this.next_track(cx)
+                        this.show.update(cx, |s, cx| s.next_track(cx))
                     }))),
             )
             .child(
@@ -87,9 +87,9 @@ impl MediaPlayer {
                     .gap(px(6.))
                     .child(icon_button(
                         "mute",
-                        if self.muted || self.volume == 0.0 { Icon::VolumeMuted } else { Icon::Volume },
+                        if self.show.read(cx).muted || self.show.read(cx).volume == 0.0 { Icon::VolumeMuted } else { Icon::Volume },
                         false,
-                        cx.listener(|this, _, _, cx| this.toggle_mute(cx)),
+                        cx.listener(|this, _, _, cx| this.show.update(cx, |s, cx| s.toggle_mute(cx))),
                     ))
                     .child(
                         slider("volume", shown_volume, volume_bounds, true, self.pointer.drag == Some(Drag::Volume))
@@ -99,7 +99,7 @@ impl MediaPlayer {
                             }))
                             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
                                 let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
-                                this.set_volume(this.volume + dy / 400.0, cx);
+                                this.show.update(cx, |s, cx| s.set_volume(s.volume + dy / 400.0, cx));
                             })),
                     ),
             );
@@ -123,9 +123,9 @@ impl MediaPlayer {
     /// Beside the repeat button: how the entry on screen comes in, and a
     /// menu to change it. Dim while it follows the setting.
     pub(in crate::ui::app) fn render_transition_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ix = self.tabs.current?;
-        let own = self.playlist.own_dissolve(ix);
-        let secs = self.dissolve_into(ix);
+        let ix = self.show.read(cx).tabs.current?;
+        let own = self.show.read(cx).playlist.own_dissolve(ix);
+        let secs = self.show.read(cx).dissolve_into(ix);
         let color = if own.is_some() { Theme::accent() } else { Theme::text_muted() };
         let button = div()
             .id("transition")
@@ -141,7 +141,7 @@ impl MediaPlayer {
             .hover(|s| s.bg(Theme::hover()))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
-                this.transitions.menu_open = !this.transitions.menu_open;
+                this.show.update(cx, |s, _| s.transitions.menu_open = !s.transitions.menu_open);
                 cx.notify();
             }))
             .child(icon(if secs.is_some() { Icon::Dissolve } else { Icon::Cut }, px(14.), color))
@@ -149,7 +149,7 @@ impl MediaPlayer {
                 Some(s) => super::playlist_file::entry_dissolve_label(s),
                 None => "Cut".into(),
             });
-        Some(div().relative().child(button).children(self.transitions.menu_open.then(|| self.render_transition_menu(own, cx))).into_any_element())
+        Some(div().relative().child(button).children(self.show.read(cx).transitions.menu_open.then(|| self.render_transition_menu(own, cx))).into_any_element())
     }
 
     fn render_transition_menu(&self, own: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
@@ -171,24 +171,24 @@ impl MediaPlayer {
                 .child(one_line(div().child(label)))
         };
         let dissolving = own.is_some_and(|s| s > 0.0);
-        let length = own.filter(|s| *s > 0.0).unwrap_or(self.transitions.secs);
+        let length = own.filter(|s| *s > 0.0).unwrap_or(self.show.read(cx).transitions.secs);
         let step = |id: &'static str, glyph: Icon, by: i64| {
             div().debug_selector(move || id.into()).child(icon_button(id, glyph, false, cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.step_current_dissolve(by, cx)
+                this.show.update(cx, |s, cx| s.step_current_dissolve(by, cx))
             })))
         };
         let less = step("transition-less", Icon::Minus, -1);
         let more = step("transition-more", Icon::Plus, 1);
-        let setting: SharedString = if self.transitions.on {
-            format!("Use setting ({})", dissolve_label(self.transitions.secs)).into()
+        let setting: SharedString = if self.show.read(cx).transitions.on {
+            format!("Use setting ({})", dissolve_label(self.show.read(cx).transitions.secs)).into()
         } else {
             "Use setting (cut)".into()
         };
         let pick = |own: Option<f32>| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.set_current_dissolve(own, cx);
-                this.transitions.menu_open = false;
+                this.show.update(cx, |s, cx| s.set_current_dissolve(own, cx));
+                this.show.update(cx, |s, _| s.transitions.menu_open = false);
             }
         };
         // Above the button: the controls are at the bottom of the window.
@@ -213,7 +213,7 @@ impl MediaPlayer {
                         .shadow_lg()
                         // A click elsewhere closes it and does nothing else.
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.transitions.menu_open = false;
+                            this.show.update(cx, |s, _| s.transitions.menu_open = false);
                             cx.stop_propagation();
                             cx.notify();
                         }))

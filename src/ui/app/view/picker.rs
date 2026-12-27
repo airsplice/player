@@ -5,7 +5,7 @@ use super::*;
 impl MediaPlayer {
     pub(super) fn render_picker(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.picker.as_ref()?;
-        let items = self.picker_items(window);
+        let items = self.picker_items(window, cx);
         let selected = picker.selected.min(items.len().saturating_sub(1));
         let placeholder = match picker.kind {
             PickerKind::Commands => "Execute a command…",

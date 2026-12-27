@@ -27,13 +27,13 @@ fn settings_turn_outputs_on_and_off(cx: &mut gpui::TestAppContext) {
     let out = *output_windows(&view, vcx).first().expect("output open");
     assert_eq!(vcx.windows().len(), 2);
     let shows_current = |vcx: &mut gpui::VisualTestContext| {
-        let frame = view.read_with(vcx, |v, _| v.shown.frame.clone()).unwrap();
+        let frame = view.read_with(vcx, |v, cx| v.show.read(cx).shown.frame.clone()).unwrap();
         let _ = out.update(vcx, |_, window, _| window.refresh());
         vcx.run_until_parked();
         vcx.update(|_, cx| out.read(cx).unwrap().shown().is_some_and(|s| s.ptr_eq(&frame)))
     };
     assert!(shows_current(vcx), "first frame");
-    let first = view.read_with(vcx, |v, _| v.shown.frame.clone()).unwrap();
+    let first = view.read_with(vcx, |v, cx| v.show.read(cx).shown.frame.clone()).unwrap();
     tick_until(&view, vcx, "a later frame", |v| v.shown.frame.as_ref().is_some_and(|f| !f.ptr_eq(&first)));
     assert!(shows_current(vcx), "later frame");
     assert_eq!(view.read_with(vcx, |v, _| v.outputs.status()).as_deref(), Some("Output: Display 1"));
@@ -70,7 +70,7 @@ fn settings_turn_outputs_on_and_off(cx: &mut gpui::TestAppContext) {
     vcx.run_until_parked();
     assert_eq!(output_windows(&view, vcx).len(), 1);
     assert_eq!(view.read_with(vcx, |v, _| v.outputs.status()).as_deref(), Some("Outputs: Display 1, 1 not connected"));
-    assert_eq!(view.read_with(vcx, |v, _| v.snapshot(false).output_displays), ["unplugged".to_string(), display.clone()]);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).snapshot(false).output_displays), ["unplugged".to_string(), display.clone()]);
     view.update_in(vcx, |v, window, cx| v.toggle_output(display.clone(), window, cx));
     assert_eq!(view.read_with(vcx, |v, _| v.outputs.status()).as_deref(), Some("Output: display not connected"));
 
@@ -82,7 +82,7 @@ fn settings_turn_outputs_on_and_off(cx: &mut gpui::TestAppContext) {
     vcx.run_until_parked();
     view.update_in(vcx, |v, window, cx| v.sync_output(window, cx));
     assert_eq!(view.read_with(vcx, |v, _| (v.outputs.open.len(), v.outputs.chosen.clone())), (0, vec!["unplugged".to_string()]));
-    assert!(view.read_with(vcx, |v, _| v.shown.player.is_some()), "playback carries on");
+    assert!(view.read_with(vcx, |v, cx| v.show.read(cx).shown.player.is_some()), "playback carries on");
 }
 
 #[gpui::test]
@@ -90,21 +90,23 @@ fn choosing_an_audio_output_reopens_the_file_where_it_was(cx: &mut gpui::TestApp
     cx.update(bind_keys);
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![fixture("h264_aac.mp4")], None, window, cx));
     tick_until(&view, vcx, "the first frame", |v| v.shown.frame.is_some());
-    view.update_in(vcx, |v, _, _| {
-        let p = v.shown.player.as_mut().unwrap();
-        p.set_paused(true);
-        p.seek(1.5);
+    view.update_in(vcx, |v, _, cx| {
+        v.show.update(cx, |s, _| {
+            let p = s.shown.player.as_mut().unwrap();
+            p.set_paused(true);
+            p.seek(1.5);
+        });
     });
     tick_until(&view, vcx, "the frame at 1.5 s", |v| (v.shown.player.as_ref().unwrap().position() - 1.5).abs() < 0.1 && v.shown.frame.is_some());
-    let before = view.read_with(vcx, |v, _| v.shown.frame.clone()).unwrap();
-    assert_eq!(view.read_with(vcx, |v, _| v.snapshot(false).audio_output), None, "the system default to start with");
+    let before = view.read_with(vcx, |v, cx| v.show.read(cx).shown.frame.clone()).unwrap();
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).snapshot(false).audio_output), None, "the system default to start with");
 
     // A device that is not really there: the file still opens, on the
     // system default, and the choice is kept for when it is connected.
     vcx.simulate_keystrokes("secondary-,");
-    view.update(vcx, |v, _| {
-        v.audio.devices = vec![audio::OutputDevice { id: "coreaudio:desk".into(), name: "Desk speakers".into() }];
-        v.audio.listed_at = Instant::now();
+    view.update(vcx, |v, cx| {
+        v.show.update(cx, |s, _| s.audio.devices = vec![audio::OutputDevice { id: "coreaudio:desk".into(), name: "Desk speakers".into() }]);
+        v.show.update(cx, |s, _| s.audio.listed_at = Instant::now());
     });
     // On the outputs tab, past the one display, Enter opens the list
     // on the current choice, under the button.
@@ -119,27 +121,27 @@ fn choosing_an_audio_output_reopens_the_file_where_it_was(cx: &mut gpui::TestApp
     vcx.simulate_keystrokes("enter");
     vcx.simulate_click(button.origin - gpui::point(px(0.), px(20.)), gpui::Modifiers::none());
     assert!(view.read_with(vcx, |v, _| v.settings.as_ref().is_some_and(|s| s.audio_menu.is_none())));
-    assert_eq!(view.read_with(vcx, |v, _| v.audio.chosen.clone()), None, "nothing chosen yet");
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).audio.chosen.clone()), None, "nothing chosen yet");
     // Down to the device, Enter chooses it.
     vcx.simulate_keystrokes("enter down enter");
-    view.read_with(vcx, |v, _| {
+    view.read_with(vcx, |v, cx| {
         assert!(v.settings.as_ref().unwrap().audio_menu.is_none(), "the list closes");
-        assert_eq!(v.audio.chosen.as_deref(), Some("coreaudio:desk"));
-        assert_eq!(v.snapshot(false).audio_output.as_deref(), Some("coreaudio:desk"));
-        assert!(v.shown.error.is_none(), "{:?}", v.shown.error);
-        assert!(v.shown.frame.as_ref().is_some_and(|f| f.ptr_eq(&before)), "the picture stays up meanwhile");
-        let p = v.shown.player.as_ref().unwrap();
+        assert_eq!(v.show.read(cx).audio.chosen.as_deref(), Some("coreaudio:desk"));
+        assert_eq!(v.show.read(cx).snapshot(false).audio_output.as_deref(), Some("coreaudio:desk"));
+        assert!(v.show.read(cx).shown.error.is_none(), "{:?}", v.show.read(cx).shown.error);
+        assert!(v.show.read(cx).shown.frame.as_ref().is_some_and(|f| f.ptr_eq(&before)), "the picture stays up meanwhile");
+        let p = v.show.read(cx).shown.player.as_ref().unwrap();
         assert!(p.is_paused() && (p.position() - 1.5).abs() < 0.1, "paused where it was");
     });
     // Only a file opened again decodes a new frame while paused.
     tick_until(&view, vcx, "the reopened file's frame", |v| v.shown.frame.as_ref().is_some_and(|f| !f.ptr_eq(&before)));
-    assert!(view.read_with(vcx, |v, _| (v.shown.player.as_ref().unwrap().position() - 1.5).abs() < 0.1));
+    assert!(view.read_with(vcx, |v, cx| (v.show.read(cx).shown.player.as_ref().unwrap().position() - 1.5).abs() < 0.1));
 
     // The list opens on the device now; the system default is above it.
     vcx.simulate_keystrokes("enter");
     assert_eq!(view.read_with(vcx, |v, _| v.settings.as_ref().unwrap().audio_menu), Some(1));
     vcx.simulate_keystrokes("up enter");
-    assert_eq!(view.read_with(vcx, |v, _| v.snapshot(false).audio_output), None);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).snapshot(false).audio_output), None);
 }
 
 #[gpui::test]
@@ -153,7 +155,7 @@ fn the_output_display_is_remembered(cx: &mut gpui::TestAppContext) {
     let display = test_display(&view, vcx);
     view.update_in(vcx, |v, window, cx| {
         v.toggle_output(display.clone(), window, cx);
-        v.save_session(true);
+        v.show.update(cx, |s, _| s.save_session(true));
     });
     vcx.run_until_parked();
     vcx.update(|window, _| window.remove_window());
@@ -170,7 +172,7 @@ fn the_output_display_is_remembered(cx: &mut gpui::TestAppContext) {
     // Switched off when the app closed: stays off, choice kept.
     view.update_in(vcx, |v, window, cx| {
         v.toggle_outputs(&ToggleOutputs, window, cx);
-        v.save_session(true);
+        v.show.update(cx, |s, _| s.save_session(true));
     });
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();

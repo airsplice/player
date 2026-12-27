@@ -4,10 +4,10 @@ use super::*;
 
 impl MediaPlayer {
     pub(super) fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = self.tabs.open.iter().enumerate().map(|(ix, tab)| {
-            let active = self.tabs.active == Some(ix);
+        let tabs = self.show.read(cx).tabs.open.iter().enumerate().map(|(ix, tab)| {
+            let active = self.show.read(cx).tabs.active == Some(ix);
             let (player, ended) = if active {
-                (self.shown.player.as_ref(), self.shown.ended)
+                (self.show.read(cx).shown.player.as_ref(), self.show.read(cx).shown.ended)
             } else {
                 tab.parked.as_ref().map_or((None, false), |l| (l.player.as_ref(), l.ended))
             };
@@ -37,9 +37,9 @@ impl MediaPlayer {
                 .cursor_pointer()
                 .when(active, |el| el.bg(Theme::tab_active_bg()).text_color(Theme::text()))
                 .when(!active, |el| el.text_color(Theme::text_muted()).hover(|s| s.bg(Theme::hover())))
-                .on_click(cx.listener(move |this, _, _, cx| this.activate_tab(ix, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.show.update(cx, |s, cx| s.activate_tab(ix, cx))))
                 .child(icon(glyph, px(14.), if playing { Theme::accent() } else { Theme::text_muted() }))
-                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(self.playlist.display_name(&tab.path)))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(self.show.read(cx).playlist.display_name(&tab.path)))
                 .child(
                     div().when(!active, |el| el.invisible().group_hover(group, |s| s.visible())).child(icon_button(
                         ("tab-close", ix),
@@ -47,7 +47,7 @@ impl MediaPlayer {
                         false,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.close_tab(ix, cx);
+                            this.show.update(cx, |s, cx| s.close_tab(ix, cx));
                         }),
                     )),
                 )

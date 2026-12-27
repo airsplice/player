@@ -11,7 +11,7 @@ impl MediaPlayer {
         // The name: the playlist's, typed here (empty for the player's own).
         let name_ix = map.name();
         let editing = selected == name_ix && typed.is_some();
-        let shown = if editing { typed.unwrap_or("").to_string() } else { self.playlist.name.clone().unwrap_or_default() };
+        let shown = if editing { typed.unwrap_or("").to_string() } else { self.show.read(cx).playlist.name.clone().unwrap_or_default() };
         let name_row = div()
             .id("sharing-name-row")
             .h(px(32.))
@@ -80,7 +80,7 @@ impl MediaPlayer {
                     .border_1()
                     .border_color(Theme::border_variant())
                     .text_color(Theme::text())
-                    .child(size_label(self.sharing.size)),
+                    .child(size_label(self.show.read(cx).sharing.size)),
             )
             .child(icon_button("sharing-larger", Icon::Plus, false, cx.listener(move |this, _, window, cx| {
                 this.settings_select(size_ix);
@@ -89,14 +89,14 @@ impl MediaPlayer {
 
         let rows = Kind::available().into_iter().map(|kind| {
             let ix = map.output(kind);
-            let on = self.sharing.chosen.contains(&kind);
+            let on = self.show.read(cx).sharing.chosen.contains(&kind);
             let selector = format!("sharing-{kind:?}").to_lowercase();
             let detail = match kind {
                 Kind::Syphon => "Apps on this Mac",
                 Kind::Spout => "Apps on this PC",
                 Kind::Omt => "Network",
             };
-            let problem = self.sharing.problems.get(&kind).cloned();
+            let problem = self.show.read(cx).sharing.problems.get(&kind).cloned();
             div()
                 .flex()
                 .flex_col()
@@ -131,7 +131,7 @@ impl MediaPlayer {
             .flex_col()
             .gap(px(4.))
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("Sharing"))
-            .child(div().pb(px(6.)).text_xs().text_color(Theme::text_muted()).child(format!("Shared as {}", self.sharing.name.name)))
+            .child(div().pb(px(6.)).text_xs().text_color(Theme::text_muted()).child(format!("Shared as {}", self.show.read(cx).sharing.name.name)))
             .child(name_row)
             .child(size_row)
             .children(rows)

@@ -119,7 +119,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-impl MediaPlayer {
+impl Show {
     pub(super) fn toggle_autoplay(&mut self, cx: &mut Context<Self>) {
         self.autoplay = !self.autoplay;
         cx.notify();
@@ -253,21 +253,6 @@ impl MediaPlayer {
         cx.notify();
     }
 
-    pub(super) fn open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some("Add to Playlist".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |this, _, cx| this.add_paths(&paths, cx));
-            }
-        })
-        .detach();
-    }
-
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         cx.notify();
@@ -276,30 +261,6 @@ impl MediaPlayer {
     pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.info_open = !self.info_open;
         cx.notify();
-    }
-
-    /// A click on the video plays or pauses it; a double-click toggles full
-    /// screen. The double-click's first click has already played or paused,
-    /// so the second puts playback back the way it was.
-    pub(super) fn stage_clicked(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
-        match count {
-            1 => {
-                self.paused_before_click = self.shown.player.as_ref().map(|p| p.is_paused());
-                self.play_pause(cx);
-            }
-            2 => {
-                window.toggle_fullscreen();
-                if let (Some(p), Some(paused)) = (self.shown.player.as_mut(), self.paused_before_click.take()) {
-                    p.set_paused(paused);
-                }
-                cx.notify();
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn toggle_fullscreen(&mut self, _: &ToggleFullscreen, window: &mut Window, _: &mut Context<Self>) {
-        window.toggle_fullscreen();
     }
 
     /// Stop: the file is closed along with its tab.
@@ -312,6 +273,52 @@ impl MediaPlayer {
         self.playlist.clear();
         self.sync_share_name();
         cx.notify();
+    }
+}
+
+impl MediaPlayer {
+
+    pub(super) fn open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add to Playlist".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update_in(cx, |this, _, cx| this.show.update(cx, |s, cx| s.add_paths(&paths, cx)));
+            }
+        })
+        .detach();
+    }
+
+    /// A click on the video plays or pauses it; a double-click toggles full
+    /// screen. The double-click's first click has already played or paused,
+    /// so the second puts playback back the way it was.
+    pub(super) fn stage_clicked(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match count {
+            1 => {
+                self.paused_before_click = self.show.read(cx).shown.player.as_ref().map(|p| p.is_paused());
+                self.show.update(cx, |s, cx| s.play_pause(cx));
+            }
+            2 => {
+                window.toggle_fullscreen();
+                if let Some(paused) = self.paused_before_click.take() {
+                    self.show.update(cx, |s, _| {
+                        if let Some(p) = s.shown.player.as_mut() {
+                            p.set_paused(paused);
+                        }
+                    });
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn toggle_fullscreen(&mut self, _: &ToggleFullscreen, window: &mut Window, _: &mut Context<Self>) {
+        window.toggle_fullscreen();
     }
 
     pub(super) fn open_picker(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,20 +338,20 @@ impl MediaPlayer {
         cx.notify();
     }
 
-    pub(super) fn picker_items(&self, window: &Window) -> Vec<PickerItem> {
+    pub(super) fn picker_items(&self, window: &Window, cx: &App) -> Vec<PickerItem> {
         let Some(picker) = &self.picker else { return Vec::new() };
-        picker.items(&self.playlist, |action| window.keystroke_text_for(action))
+        picker.items(&self.show.read(cx).playlist, |action| window.keystroke_text_for(action))
     }
 
     pub(super) fn picker_up(&mut self, _: &PickerUp, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.picker_items(window).len();
+        let len = self.picker_items(window, cx).len();
         if self.picker.as_mut().is_some_and(|p| p.step(-1, len)) {
             cx.notify();
         }
     }
 
     pub(super) fn picker_down(&mut self, _: &PickerDown, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.picker_items(window).len();
+        let len = self.picker_items(window, cx).len();
         if self.picker.as_mut().is_some_and(|p| p.step(1, len)) {
             cx.notify();
         }
@@ -352,13 +359,13 @@ impl MediaPlayer {
 
     pub(super) fn picker_confirm(&mut self, _: &PickerConfirm, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.picker.as_ref().map_or(0, |p| p.selected);
-        let item = self.picker_items(window).into_iter().nth(selected);
+        let item = self.picker_items(window, cx).into_iter().nth(selected);
         self.run_picker_item(item, false, window, cx);
     }
 
     pub(super) fn picker_confirm_in_new_tab(&mut self, _: &PickerConfirmInNewTab, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.picker.as_ref().map_or(0, |p| p.selected);
-        let item = self.picker_items(window).into_iter().nth(selected);
+        let item = self.picker_items(window, cx).into_iter().nth(selected);
         self.run_picker_item(item, true, window, cx);
     }
 
@@ -366,8 +373,8 @@ impl MediaPlayer {
         self.close_picker(window, cx);
         match item.map(|i| i.target) {
             Some(PickerTarget::Action(action)) => window.dispatch_action(action, cx),
-            Some(PickerTarget::Track(ix)) if new_tab => self.open_in_new_tab(ix, cx),
-            Some(PickerTarget::Track(ix)) => self.play_index(ix, cx),
+            Some(PickerTarget::Track(ix)) if new_tab => self.show.update(cx, |s, cx| s.open_in_new_tab(ix, cx)),
+            Some(PickerTarget::Track(ix)) => self.show.update(cx, |s, cx| s.play_index(ix, cx)),
             None => {}
         }
     }

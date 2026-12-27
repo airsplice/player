@@ -17,7 +17,7 @@ impl MediaPlayer {
         }
     }
 
-    pub(super) fn render_info(&self) -> AnyElement {
+    pub(super) fn render_info(&self, cx: &App) -> AnyElement {
         let section = |title: &'static str| {
             div()
                 .mt(px(14.))
@@ -37,7 +37,7 @@ impl MediaPlayer {
                 .child(div().flex_1().min_w_0().text_color(Theme::text()).child(v))
         };
         let mut body = div().flex().flex_col().px(px(12.));
-        match &self.shown.player {
+        match &self.show.read(cx).shown.player {
             None => {
                 body = body.child(div().mt(px(12.)).text_sm().text_color(Theme::text_placeholder()).child("Nothing playing"));
             }

@@ -92,7 +92,8 @@ impl MediaPlayer {
     /// The OSC, DMX and MSC sections of the settings. `first` is the first
     /// remote row's index; `help` the row whose help is open.
     pub(super) fn render_remote_settings(&self, first: usize, selected: usize, typed: Option<&str>, help: Option<usize>, cx: &mut Context<Self>) -> [AnyElement; 3] {
-        let s = &self.remote.settings;
+        let s = self.show.read(cx).remote.settings.clone();
+        let levels = self.show.read(cx).remote.levels;
         let row = |r: usize, id: &'static str| {
             let ix = first + r;
             div()
@@ -272,7 +273,7 @@ impl MediaPlayer {
         };
         // A channel row's channels and current value, at its right.
         let channel_info = |r: usize| {
-            let (label, value) = s.channel_info(r, self.remote.levels).filter(|_| s.dmx)?;
+            let (label, value) = s.channel_info(r, levels).filter(|_| s.dmx)?;
             let id = level_id(r);
             Some(
                 div()
@@ -322,7 +323,7 @@ impl MediaPlayer {
         let osc = section("OSC")
             .child(osc_row)
             .child(note("Clips fire with /airsplice/clip/<n>.".into()))
-            .children(status(s.osc, self.remote.receiving_osc, self.remote.problem(Source::Osc), format!("Waiting for messages on port {}", s.osc_port)));
+            .children(status(s.osc, self.show.read(cx).remote.receiving_osc, self.show.read(cx).remote.problem(Source::Osc), format!("Waiting for messages on port {}", s.osc_port)));
 
         let dmx_row = clickable(row(DMX_ROW, "remote-dmx"), DMX_ROW, cx)
             .child(checkbox(s.dmx, true))
@@ -354,8 +355,8 @@ impl MediaPlayer {
             .child(note(s.patch()))
             .children(status(
                 s.dmx,
-                self.remote.receiving_dmx,
-                self.remote.problem(Source::Dmx),
+                self.show.read(cx).remote.receiving_dmx,
+                self.show.read(cx).remote.problem(Source::Dmx),
                 format!("Waiting for {} on universe {}", s.protocol.name(), s.universe),
             ));
         let msc_row = clickable(row(MSC_ROW, "remote-msc"), MSC_ROW, cx)
@@ -370,7 +371,7 @@ impl MediaPlayer {
             .child(choice(MSC_FORMAT_ROW, "remote-msc-video", "Video only", !s.msc_any_format, 1, cx));
         let msc_status = s.msc.then(|| {
             let line = |color: gpui::Hsla, text: String| div().px(px(8.)).text_xs().text_color(color).child(text);
-            match (self.remote.problem(Source::Msc), &self.remote.msc_last, &self.remote.midi_inputs) {
+            match (self.show.read(cx).remote.problem(Source::Msc), &self.show.read(cx).remote.msc_last, &self.show.read(cx).remote.midi_inputs) {
                 (Some(p), _, _) => line(Theme::warning(), p),
                 (None, Some(last), _) => line(Theme::success(), format!("Last: {last}")),
                 (None, None, Some(inputs)) if inputs.is_empty() => line(Theme::warning(), "No MIDI inputs".into()),
