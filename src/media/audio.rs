@@ -885,6 +885,9 @@ pub struct Converter {
     /// Output frames still to drop to hide the resampler's startup delay.
     skip_frames: usize,
     mixed: Vec<f32>,
+    /// Where the resampler writes each chunk: as long as the most it
+    /// gives back, made once, so no chunk asks for memory.
+    resampled: Vec<f32>,
 }
 
 const CHUNK: usize = 1024;
@@ -900,7 +903,12 @@ impl Converter {
             None
         };
         let skip_frames = resampler.as_ref().map_or(0, |r| r.output_delay());
-        Ok(Self { src_channels, dst_channels, resampler, pending: Vec::new(), skip_frames, mixed: Vec::new() })
+        let resampled = vec![0.0; resampler.as_ref().map_or(0, |r| r.output_frames_max() * dst_channels)];
+        // Room for a chunk's worth at once (what a device's thread feeds
+        // it, see `Adapter`), so that thread does not ask for memory.
+        // Bigger lots (a decoded packet) grow these once and no more.
+        let room = CHUNK * dst_channels * 2;
+        Ok(Self { src_channels, dst_channels, resampler, pending: Vec::with_capacity(room), skip_frames, mixed: Vec::with_capacity(room), resampled })
     }
 
     pub fn reset(&mut self) {
@@ -912,6 +920,9 @@ impl Converter {
     }
 
     /// Feed interleaved source samples; appends device-ready samples to `out`.
+    /// Nothing here asks for memory once its buffers have grown to the
+    /// size of what is fed (and `out` has room): the resampler writes
+    /// into a buffer kept for it, where it used to make one per chunk.
     pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.mixed.clear();
         remix(input, self.src_channels, self.dst_channels, &mut self.mixed);
@@ -926,9 +937,11 @@ impl Converter {
             let chunk = &self.pending[offset..offset + CHUNK * ch];
             offset += CHUNK * ch;
             let adapter = InterleavedSlice::new(chunk, ch, CHUNK).expect("chunk sized to the resampler");
-            match resampler.process(&adapter, None) {
-                Ok(buf) => {
-                    let data = buf.take_data();
+            let room = self.resampled.len() / ch;
+            let mut into = InterleavedSlice::new_mut(&mut self.resampled[..], ch, room).expect("room for the most the resampler gives");
+            match resampler.process_into_buffer(&adapter, &mut into, None) {
+                Ok((_, frames)) => {
+                    let data = &self.resampled[..frames * ch];
                     let skip = (self.skip_frames * ch).min(data.len());
                     self.skip_frames -= skip / ch;
                     out.extend_from_slice(&data[skip..]);
@@ -996,6 +1009,90 @@ mod tests {
         assert!(frames > 46_000 && frames <= 48_000, "{frames}");
         // After the startup delay a DC input stays DC.
         assert!(out[out.len() / 2..].iter().all(|s| (s - 0.1).abs() < 0.01));
+    }
+
+    /// Counts what this thread asks the allocator for, so a test can say
+    /// that a stretch of code asked for nothing.
+    struct Counting;
+
+    thread_local! {
+        static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            // Not while the thread is being torn down, when its locals
+            // are gone.
+            let _ = ASKED.try_with(|n| n.set(n.get() + 1));
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+            let _ = ASKED.try_with(|n| n.set(n.get() + 1));
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// How many times `f` asked for memory, on this thread.
+    fn asked(f: impl FnOnce()) -> u64 {
+        let before = ASKED.with(std::cell::Cell::get);
+        f();
+        ASKED.with(std::cell::Cell::get) - before
+    }
+
+    /// Once its buffers have grown, converting asks for no memory: as the
+    /// demux thread feeds it (a packet at a time, into a buffer it
+    /// empties), and as a device's thread does (a chunk at a time).
+    #[test]
+    fn resampling_asks_for_no_memory_once_under_way() {
+        for (packet, from, to, src, dst) in [(1152, 44_100, 48_000, 2, 2), (CHUNK, 48_000, 44_100, 2, 6), (4096, 96_000, 48_000, 6, 2)] {
+            let mut conv = Converter::new(from, src, to, dst).unwrap();
+            let input = vec![0.1f32; packet * src];
+            let mut out: Vec<f32> = Vec::new();
+            // The first packets size everything.
+            for _ in 0..8 {
+                conv.push(&input, &mut out);
+            }
+            assert!(!out.is_empty(), "nothing converted from {from} to {to}");
+            let most = out.capacity();
+            out.clear();
+            let mut frames = 0;
+            let n = asked(|| {
+                for _ in 0..200 {
+                    conv.push(&input, &mut out);
+                    frames += out.len() / dst;
+                    out.clear();
+                }
+            });
+            assert_eq!(n, 0, "converting {from} Hz x{src} to {to} Hz x{dst} asked for memory {n} times");
+            assert_eq!(out.capacity(), most);
+            // And it still converts: about `to / from` frames out per frame in.
+            let expected = 200.0 * packet as f64 * to as f64 / from as f64;
+            assert!((frames as f64 - expected).abs() < expected * 0.02, "{frames} frames out, about {expected} expected");
+        }
+    }
+
+    /// A device's thread, playing a queue of another rate and layout
+    /// through the adapter, plays within the room made when the adapter
+    /// was: none of its buffers grows. (What `play` asks of the sound
+    /// bus is not counted here; other tests switch the bus on and off.)
+    #[test]
+    fn a_device_of_another_rate_is_fed_within_the_room_made_for_it() {
+        let mut st = AudioState::new(1.0, false, std::iter::repeat_n(0.5, 48_000 * 2 * 4).collect());
+        let mut adapter = Adapter::new(48_000, 2, 44_100, 6).unwrap();
+        let room = |a: &Adapter| (a.block.capacity(), a.converted.capacity(), a.ready.capacity(), a.converter.mixed.capacity(), a.converter.pending.capacity(), a.converter.resampled.capacity());
+        let before = room(&adapter);
+        let mut out = vec![0.0f32; 441 * 6];
+        for _ in 0..200 {
+            adapter.play(&mut st, &mut out, Duration::ZERO);
+        }
+        assert_eq!(room(&adapter), before, "a buffer grew on the device's thread");
+        assert!(out.iter().any(|s| *s != 0.0), "nothing played");
     }
 }
 
