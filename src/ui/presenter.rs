@@ -24,12 +24,13 @@
 //! the window picks up the frame each is cued on itself.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::media::upscale::DrawUpscale;
-use crate::media::{EARLY, Source};
+use crate::media::{EARLY, Source, held};
 use crate::output::{Layer, Scene, Shower};
 use crate::ui::frame::Frame;
 
@@ -282,12 +283,31 @@ struct State {
     /// was due.
     #[cfg(test)]
     log: Vec<(usize, f64, Instant, Instant)>,
+    /// Makes the thread panic.
+    #[cfg(test)]
+    trip: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     mixer: Shower,
+    /// The thread died of a panic: see `Presenter::failed`.
+    dead: AtomicBool,
+}
+
+/// Held by the presenter's thread for as long as it runs: if it dies of
+/// a panic, `Presenter::failed` says so. Without it the picture would
+/// stop, in the window and on the outputs, and nothing would say why.
+struct Watch<'a>(&'a Shared);
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            log::error!("the presenter thread died");
+            self.0.dead.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// What is on air and the thread that keeps it in time.
@@ -315,21 +335,23 @@ impl Presenter {
             interval: 1.0 / 30.0,
             #[cfg(test)]
             log: Vec::new(),
+            #[cfg(test)]
+            trip: false,
         };
-        Presenter { shared: Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new(), mixer }), thread: None }
+        Presenter { shared: Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new(), mixer, dead: AtomicBool::new(false) }), thread: None }
     }
 
     /// The window is about to change what is on air in several steps
     /// (moving a file to a background tab, say): take nothing until it
     /// publishes, so no frame is taken from a file as it leaves.
     pub fn hold(&self) {
-        self.shared.state.lock().unwrap().held = Some(Instant::now());
+        held(&self.shared.state).held = Some(Instant::now());
     }
 
     /// Hand over what is on air. A file already on air stays as it is,
     /// with the frames taken from it, whichever place it is in now.
     pub fn publish(&mut self, on_air: OnAir) {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = held(&self.shared.state);
         st.held = None;
         let mut old: Vec<Deck> = st.incoming.take().into_iter().chain(st.outgoing.take()).collect();
         let mut deck = |e: Entry| match old.iter().position(|d| d.source.id() == e.source.id()) {
@@ -372,7 +394,7 @@ impl Presenter {
     /// now, if it is newer than the one it has: the newest taken that is
     /// due within `early` seconds, or, with the clock stopped, the newest.
     pub fn pull(&self, id: usize, early: f64) -> Pulled {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = held(&self.shared.state);
         let st = &mut *st;
         match st.incoming.iter_mut().chain(st.outgoing.iter_mut()).find(|d| d.source.id() == id) {
             Some(deck) => deck.pull(early),
@@ -383,20 +405,34 @@ impl Presenter {
     /// When the dissolve asked for at `since` began; `None` while it
     /// waits for the new entry's first picture.
     pub fn fade_started(&self, since: Instant) -> Option<Instant> {
-        self.shared.state.lock().unwrap().fade.as_ref().filter(|f| f.since == since).and_then(|f| f.started)
+        held(&self.shared.state).fade.as_ref().filter(|f| f.since == since).and_then(|f| f.started)
+    }
+
+    /// Whether the presenter's thread died of a panic. No frame is taken
+    /// from then on, by the window or the outputs, so the window says so
+    /// and holds playback. The other calls here stay safe to make.
+    pub fn failed(&self) -> bool {
+        self.shared.dead.load(Ordering::Acquire)
+    }
+
+    /// Make the presenter's thread panic at its next step.
+    #[cfg(test)]
+    pub fn trip(&self) {
+        held(&self.shared.state).trip = true;
+        self.shared.wake.notify_all();
     }
 
     /// Every frame taken so far: whose, its time, when it was taken and
     /// when it was due.
     #[cfg(test)]
     pub fn log(&self) -> Vec<(usize, f64, Instant, Instant)> {
-        self.shared.state.lock().unwrap().log.clone()
+        held(&self.shared.state).log.clone()
     }
 }
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().stop = true;
+        held(&self.shared.state).stop = true;
         self.shared.wake.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -406,10 +442,16 @@ impl Drop for Presenter {
 
 /// The presenter's thread.
 fn run(shared: &Shared) {
-    let mut st = shared.state.lock().unwrap();
+    // First, so it is dropped last: the lock is free again by then.
+    let _watch = Watch(shared);
+    let mut st = held(&shared.state);
     loop {
         if st.stop {
             return;
+        }
+        #[cfg(test)]
+        if st.trip {
+            panic!("tripped by a test");
         }
         let now = Instant::now();
         let wait = match st.held {
@@ -426,10 +468,10 @@ fn run(shared: &Shared) {
             Some(wait) => {
                 drop(st);
                 std::thread::sleep(wait);
-                shared.state.lock().unwrap()
+                held(&shared.state)
             }
             // Nothing on air: until something is.
-            None => shared.wake.wait_timeout(st, Duration::from_millis(250)).unwrap().0,
+            None => shared.wake.wait_timeout(st, Duration::from_millis(250)).unwrap_or_else(std::sync::PoisonError::into_inner).0,
         };
     }
 }
@@ -605,6 +647,27 @@ mod tests {
         assert!(got.len() >= log.len() - 1, "{} pictures reached the output of {} frames", got.len(), log.len());
         assert!(got.windows(2).all(|w| w[0].0 <= w[1].0), "the outputs' times only move forward");
         assert!(got.iter().all(|(due, came)| *came >= *due + crate::output::DELAY), "sent before its time");
+    }
+
+    /// The thread dying is known, and the window's calls do not die of
+    /// the lock it held.
+    #[test]
+    fn a_presenter_thread_that_dies_is_reported() {
+        let mixer = Mixer::new();
+        let mut presenter = Presenter::new(mixer.shower());
+        let player = Player::open(&fixture("video_only.mp4"), 0.0, true).unwrap();
+        presenter.publish(on_air(&player));
+        assert!(!presenter.failed());
+        presenter.trip();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !presenter.failed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(presenter.failed(), "the dead thread was not noticed");
+        presenter.hold();
+        presenter.publish(on_air(&player));
+        let _ = presenter.pull(player.id(), EARLY);
+        assert!(presenter.fade_started(Instant::now()).is_none());
     }
 
     /// The window takes its frames from those taken here, by its own

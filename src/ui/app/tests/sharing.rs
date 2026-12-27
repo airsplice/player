@@ -216,3 +216,37 @@ fn a_window_that_never_ticks_still_feeds_its_outputs(cx: &mut gpui::TestAppConte
     assert!(view.read_with(vcx, |v, _| v.shown.frame.is_none() && v.shown.player.is_some()));
     view.update_in(vcx, |v, _, _| v.sharing.toggle(Kind::Omt));
 }
+
+struct Faulty;
+
+impl Sink for Faulty {
+    fn picture(&mut self, _: &Picture) {
+        panic!("tripped by a test");
+    }
+}
+
+/// An output's thread and the presenter's thread dying are both said in
+/// the status bar, and the file on screen is held when no thread is left
+/// to take its frames.
+#[gpui::test]
+fn a_dead_output_or_presenter_thread_is_said_in_the_status_bar(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let (dir, files) = slides("sharing-dies");
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    view.update_in(vcx, |v, _, cx| {
+        v.sharing.enable(|_, _| Ok(Box::new(Faulty)), None);
+        v.toggle_sharing(Kind::Omt, cx);
+    });
+    tick_until(&view, vcx, "the output's death to be said", |v| !v.sharing.died.is_empty());
+    let said = view.read_with(vcx, |v, _| v.problems()).unwrap_or_default();
+    assert_eq!(said, "OMT output stopped: its thread failed");
+    assert!(view.read_with(vcx, |v, _| !v.sharing.running()));
+
+    tick_until(&view, vcx, "the slide to show", |v| v.shown.player.as_ref().is_some_and(|p| !p.is_paused()));
+    view.update_in(vcx, |v, _, _| v.presenter.trip());
+    tick_until(&view, vcx, "the presenter's death to be noticed", |v| v.presenter_failed);
+    let said = view.read_with(vcx, |v, _| v.problems()).unwrap_or_default();
+    assert!(said.starts_with("Playback stopped: the presenter thread failed"), "{said}");
+    assert!(view.read_with(vcx, |v, _| v.shown.player.as_ref().is_some_and(|p| p.is_paused())), "held, not left running unseen");
+    let _ = std::fs::remove_dir_all(dir);
+}

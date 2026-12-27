@@ -110,9 +110,26 @@ The window treats that as it treats a file that could not be read to its
 end: the entry is held, paused, with the error on screen, and the playlist
 does not move on. The locks the window, the presenter and the audio
 callback take afterwards are taken with `media::held`, which does not
-panic on a lock poisoned by the dead thread. Other threads are not
-watched: a panic on the presenter, the mixer or an output's thread is not
-reported.
+panic on a lock poisoned by the dead thread.
+
+The presenter's thread, the mixer's and each output's hold a guard of the
+same kind, and their locks are taken with `media::held` too:
+
+- If the presenter's thread dies, `Presenter::failed` is true. Nothing
+  takes frames from then on, so the window's tick pauses the file on
+  screen and the status bar says that playback stopped and the player
+  must be opened again. The thread is not started again.
+- If an output's thread dies (a panic in Syphon, Spout or OMT code),
+  `Mixer::died` names it. The output is taken out and closed, the others
+  carry on, the status bar says which output stopped, and the settings
+  show it against that output. Switching it off and on starts it afresh.
+- If the mixer's thread dies, `Mixer::died` names every output that was
+  running; all are closed and said the same way. The next output switched
+  on starts a new mixer thread.
+
+`Sharing::poll` asks `Mixer::died` at every tick. A thread that stalls
+without dying is not noticed, and the setup threads, the remote listeners
+and the audio supervisor are not watched.
 
 Seeking is driven by a generation counter: the UI bumps it and resets the
 clock at once; every sample and frame carries the generation it was
@@ -159,6 +176,12 @@ the clock are left as they were, and it is counted with the dropouts. The
 sound bus is taken the same way, and a block that cannot be added is left
 out of what the outputs get. The mixer makes room for what it takes from
 the bus before it takes the lock.
+
+Converting sound to the device's rate and layout (`media::audio::Converter`,
+on the demux thread, or on the device's thread when a lost output came
+back on a device of another rate) asks for no memory once under way: the
+resampler writes each chunk into a buffer made with the converter, and
+the other buffers keep the size they grew to.
 
 **Pictures.** The video thread (or the picture thread) puts decoded
 frames in a queue ordered by presentation time. For the file on screen the

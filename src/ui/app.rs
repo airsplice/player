@@ -155,6 +155,9 @@ pub struct MediaPlayer {
     pacing: Pacing,
     /// A frame is asked for at the display's next refresh.
     refresh_awaited: bool,
+    /// The presenter's thread has died: nothing takes frames any more,
+    /// so playback is held and the status bar says so.
+    presenter_failed: bool,
     /// The player error last copied into `shown.error`.
     player_error: Option<String>,
     /// The sound output of the file on screen has gone away and is being
@@ -256,6 +259,7 @@ impl MediaPlayer {
             info_open: session.info_open,
             picker: None,
             pointer: Pointer::default(),
+            presenter_failed: false,
             player_error: None,
             sound_lost: false,
             stats: FrameStats::default(),
@@ -482,6 +486,16 @@ impl MediaPlayer {
         }
         self.poll_output(window, cx);
         if self.sharing.poll() {
+            cx.notify();
+        }
+        if !self.presenter_failed && self.presenter.failed() {
+            // Nothing takes frames from here on, or starts a file's
+            // clock: what is playing is held where it is, and the status
+            // bar says why.
+            self.presenter_failed = true;
+            if let Some(p) = self.shown.player.as_mut() {
+                p.set_paused(true);
+            }
             cx.notify();
         }
         self.poll_audio_devices(cx);

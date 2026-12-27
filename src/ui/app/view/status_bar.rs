@@ -95,11 +95,18 @@ impl MediaPlayer {
 impl MediaPlayer {
     /// Trouble that lasts, which the status bar shows for as long as it
     /// does (a notice goes with the next command): the sound output lost,
-    /// the session not saved, the session file set aside at launch.
+    /// a thread of the presenter or an output dead, the session not
+    /// saved, the session file set aside at launch.
     pub(in crate::ui::app) fn problems(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.sound_lost {
             parts.push("Sound output lost, trying to open it again".to_string());
+        }
+        if self.presenter_failed {
+            parts.push("Playback stopped: the presenter thread failed. Quit and open the player again".to_string());
+        }
+        for (kind, why) in &self.sharing.died {
+            parts.push(format!("{} output stopped: {why}", kind.label()));
         }
         if let Some(why) = &self.autosave.failed {
             parts.push(format!("Session not saved: {why}"));

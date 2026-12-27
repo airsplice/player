@@ -29,6 +29,10 @@ pub(super) struct Sharing {
     pub(super) size: (u32, u32),
     /// Why an output switched on is not running.
     pub(super) problems: HashMap<Kind, String>,
+    /// Outputs that stopped because a thread of theirs died, and which
+    /// thread: the status bar says so until each is switched off or
+    /// started again.
+    pub(super) died: Vec<(Kind, String)>,
     mixer: Mixer,
     /// Set by the app, never by tests, unless a test puts in its own.
     opener: Option<Opener>,
@@ -54,7 +58,7 @@ impl Sharing {
         let mixer = Mixer::new();
         mixer.set_canvas(size);
         let name = crate::output::name::claim_none(output::NAME);
-        Sharing { chosen, size, problems: HashMap::new(), mixer, opener: None, name, base: output::NAME.into(), names: None }
+        Sharing { chosen, size, problems: HashMap::new(), died: Vec::new(), mixer, opener: None, name, base: output::NAME.into(), names: None }
     }
 
     pub(super) fn to_session(&self) -> SharingSession {
@@ -125,6 +129,7 @@ impl Sharing {
             match problem {
                 None => {
                     self.problems.remove(kind);
+                    self.died.retain(|(k, _)| k != kind);
                 }
                 Some(why) => {
                     log::warn!("{} output: {why}", kind.label());
@@ -135,7 +140,16 @@ impl Sharing {
                 }
             }
         }
-        !opened.is_empty()
+        // An output whose thread died, or all of them if the mixer's did.
+        let died = self.mixer.died();
+        for (kind, why) in &died {
+            if self.chosen.contains(kind) {
+                self.problems.insert(*kind, format!("Stopped: {why}"));
+                self.died.retain(|(k, _)| k != kind);
+                self.died.push((*kind, why.clone()));
+            }
+        }
+        !opened.is_empty() || !died.is_empty()
     }
 
     /// Switch `kind` on or off.
@@ -143,6 +157,7 @@ impl Sharing {
         if let Some(at) = self.chosen.iter().position(|k| *k == kind) {
             self.chosen.remove(at);
             self.problems.remove(&kind);
+            self.died.retain(|(k, _)| *k != kind);
             self.mixer.stop(kind);
         } else {
             self.chosen.push(kind);
@@ -251,5 +266,33 @@ mod tests {
         assert!(!sharing.running());
         sharing.toggle(Kind::Omt);
         assert!(sharing.problems.is_empty() && sharing.chosen.is_empty());
+    }
+
+    /// An output whose thread panics at its first picture.
+    struct Faulty;
+
+    impl Sink for Faulty {
+        fn picture(&mut self, _: &output::Picture) {
+            panic!("tripped by a test");
+        }
+    }
+
+    #[test]
+    fn an_output_whose_thread_dies_says_so_until_it_is_switched_off() {
+        let mut sharing = Sharing::new(&SharingSession::default());
+        sharing.toggle(Kind::Omt);
+        sharing.enable(|_, _| Ok(Box::new(Faulty)), None);
+        sharing.settle();
+        assert!(sharing.running() && sharing.problems.is_empty());
+        sharing.shower().show(output::Scene { layers: Vec::new(), intensity: 1.0, fps: 30.0, at: Instant::now() });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sharing.poll() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(sharing.problems.get(&Kind::Omt).map(String::as_str), Some("Stopped: its thread failed"));
+        assert_eq!(sharing.died, vec![(Kind::Omt, "its thread failed".to_string())]);
+        assert!(!sharing.running(), "the dead output was taken out");
+        sharing.toggle(Kind::Omt);
+        assert!(sharing.problems.is_empty() && sharing.died.is_empty());
     }
 }
