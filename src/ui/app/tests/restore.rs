@@ -62,6 +62,9 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
     view.update_in(vcx, |v, window, cx| {
         v.shown.player.as_mut().unwrap().seek(1.5);
         v.open_in_new_tab(1, window, cx);
+    });
+    vcx.run_until_parked();
+    view.update_in(vcx, |v, window, cx| {
         v.activate_tab(1, window, cx);
         v.shown.player.as_mut().unwrap().seek(0.8);
         v.save_session(true);
@@ -79,5 +82,79 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
         let other = parked(v, 0).player.as_ref().unwrap();
         assert!((other.position() - 1.5).abs() < 0.01, "background tab at {}", other.position());
     });
+    // Tabs are restored without waiting for their files. Saved again
+    // before a file has arrived (a quit straight after launch), a tab is
+    // where it was left, not at the start.
+    view.update_in(vcx, |v, window, cx| {
+        v.close_all_tabs(window);
+        v.restore_tabs(&[TabState { path: fixture("video_only.mp4"), position: 1.25 }], Some(0), window, cx);
+        assert!(v.shown.player.is_none(), "not opened on this thread");
+        let saved = v.snapshot(true);
+        assert_eq!((saved.position, saved.tabs[0].position, saved.active_tab), (1.25, 1.25, Some(0)));
+    });
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        let p = v.shown.player.as_ref().expect("on screen once it arrived");
+        assert!(p.is_paused() && (p.position() - 1.25).abs() < 0.01, "paused at {}", p.position());
+    });
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A drive that is not plugged in at launch: its entries stay in the
+/// playlist and in the session saved from then on, and the window says
+/// they were not found.
+#[gpui::test]
+fn entries_on_a_missing_drive_are_kept_and_said(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let dir = media_folder("missing-drive");
+    let store = SessionStore::new(dir.join("session.json"));
+    let gone = dir.join("drive").join("gone.mp4");
+    let session = Session { playlist: vec![fixture("video_only.mp4"), gone.clone()], ..Default::default() };
+    store.save(&session).unwrap();
+    let (view, vcx) = cx.add_window_view({
+        let store = store.clone();
+        |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+    });
+    view.update_in(vcx, |v, _, _| {
+        assert_eq!(v.playlist.entries, vec![fixture("video_only.mp4"), gone.clone()]);
+        assert_eq!(v.notice.as_deref(), Some("1 playlist entry not found"));
+        // Something changed, so the session is written again.
+        v.muted = true;
+        v.save_session(true);
+    });
+    assert_eq!(store.load().0.playlist, vec![fixture("video_only.mp4"), gone], "still there after a save");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A session file that cannot be used (half written, or from a newer
+/// version of the player) is not a fresh start to keep quiet about: the
+/// player opens with nothing, the file is set aside whole, the status bar
+/// says where, and the session saved from then on does not replace it.
+#[gpui::test]
+fn a_session_that_cannot_be_used_is_set_aside_and_said(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    for (name, kept) in [("unreadable-session", r#"{ "playlist": [ "#.to_string()), ("newer-session", format!(r#"{{"version": 2, "playlist": [{:?}], "current": 0}}"#, fixture("video_only.mp4")))] {
+        let dir = media_folder(name);
+        let store = SessionStore::new(dir.join("session.json"));
+        std::fs::write(store.path(), &kept).unwrap();
+        let (view, vcx) = cx.add_window_view({
+            let store = store.clone();
+            |window, cx| MediaPlayer::new(Vec::new(), Some(store), window, cx)
+        });
+        vcx.run_until_parked();
+        view.update_in(vcx, |v, _, _| {
+            assert!(v.playlist.entries.is_empty() && v.tabs.open.is_empty() && v.shown.player.is_none(), "{name}: nothing is opened");
+            let said = v.problems().expect("the status bar says so");
+            assert!(said.starts_with("The session kept from last time was not opened (") && said.ends_with("; it is set aside as session.rejected.json"), "{said}");
+            // The session as it is now is saved in a file of its own.
+            v.muted = true;
+            v.save_session(true);
+            assert!(v.problems().is_some_and(|p| !p.contains("Session not saved")), "still said, and the save went through");
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sb-problem").is_some(), "{name}: shown in the status bar");
+        assert_eq!(std::fs::read_to_string(dir.join("session.rejected.json")).unwrap(), kept, "{name}: set aside whole");
+        assert_eq!(store.load(), (Session { muted: true, ..Default::default() }, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

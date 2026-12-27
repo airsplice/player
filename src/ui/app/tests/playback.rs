@@ -290,3 +290,57 @@ fn a_big_still_is_decoded_at_the_size_it_is_shown(cx: &mut gpui::TestAppContext)
     tick_until(&view, vcx, "the still at the bigger size", |v| v.shown.frame.is_some() && fits(v) && frame_size(v) != Some(small));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A file that cannot be read to its end did not end: the playlist stays
+/// on it, with the reason on screen, instead of moving on.
+#[gpui::test]
+fn an_entry_that_breaks_off_is_held_with_its_error(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let dir = media_folder("cut-short");
+    // The index is at the front, so it opens; the sound and pictures it
+    // lists are not all there.
+    let bytes = std::fs::read(fixture("h264_aac.mp4")).unwrap();
+    let cut = dir.join("cut.mp4");
+    std::fs::write(&cut, &bytes[..bytes.len() * 6 / 10]).unwrap();
+    let files = vec![cut, fixture("video_only.mp4")];
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    tick_until(&view, vcx, "the cut file to break off", |v| v.shown.ended);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.tabs.current, Some(0), "the playlist did not move on");
+        let error = v.shown.error.clone().expect("the reason is on screen");
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(v.shown.player.as_ref().is_some_and(|p| p.is_paused()));
+    });
+    // It stays, and the operator moves on by hand.
+    for _ in 0..20 {
+        view.update_in(vcx, |v, window, cx| v.tick(window, cx));
+    }
+    assert_eq!(view.read_with(vcx, |v, _| (v.tabs.current, v.shown.error.is_some())), (Some(0), true));
+    vcx.simulate_keystrokes("n");
+    tick_until(&view, vcx, "the next entry", |v| v.tabs.current == Some(1) && v.shown.player.is_some());
+    assert_eq!(view.read_with(vcx, |v, _| v.shown.error.clone()), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A thread of the player on screen dies: the window says so and holds
+/// the entry, and goes on ticking.
+#[gpui::test]
+fn a_player_whose_thread_dies_is_held_with_its_error(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_keys);
+    let files = vec![fixture("video_only.mp4"), fixture("bframes_h264.mp4")];
+    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
+    tick_until(&view, vcx, "playback", |v| v.shown.player.is_some());
+    view.update_in(vcx, |v, _, _| {
+        let p = v.shown.player.as_mut().unwrap();
+        p.trip(1);
+        p.seek(0.1);
+    });
+    tick_until(&view, vcx, "the death to be noticed", |v| v.shown.ended);
+    for _ in 0..20 {
+        view.update_in(vcx, |v, window, cx| v.tick(window, cx));
+    }
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.tabs.current, Some(0), "the playlist did not move on");
+        assert_eq!(v.shown.error.as_deref(), Some("Playback stopped: the demux thread failed"));
+    });
+}

@@ -1,12 +1,10 @@
 //! Remote control (see `crate::remote`) in the app: its settings, carrying
 //! out what remotes send, and its rows in the settings.
 
-use async_channel::Sender;
-
 use super::*;
 use crate::remote::personality::Levels;
 use crate::remote::msc::{self, Filter};
-use crate::remote::{Command, Config, DmxConfig, EndMode, Event, Personality, Protocol, Remote, Source};
+use crate::remote::{Command, Config, DmxConfig, EndMode, Event, Events, Personality, Protocol, Remote, Source};
 use crate::ui::session::RemoteSession;
 
 /// The remote control settings, checked.
@@ -137,7 +135,10 @@ pub(super) struct RemoteState {
     enabled: bool,
     /// The listeners running and the settings they were started with.
     pub(super) running: Option<(Config, Remote)>,
-    pub(super) events: Sender<Event>,
+    /// The listeners being started on the `remote-setup` thread, once it
+    /// has stopped those before them, and the settings they are for.
+    starting: Option<(Config, std::sync::mpsc::Receiver<Remote>)>,
+    pub(super) events: Events,
     pub(super) receiving_osc: bool,
     pub(super) receiving_dmx: bool,
     /// How entries end, as a remote last set it.
@@ -154,11 +155,12 @@ pub(super) struct RemoteState {
 }
 
 impl RemoteState {
-    pub(super) fn new(session: &RemoteSession, events: Sender<Event>) -> Self {
+    pub(super) fn new(session: &RemoteSession, events: Events) -> Self {
         Self {
             settings: RemoteSettings::from_session(session),
             enabled: false,
             running: None,
+            starting: None,
             events,
             receiving_osc: false,
             receiving_dmx: false,
@@ -172,18 +174,44 @@ impl RemoteState {
 
     /// Restart the listeners when their settings have changed; not while
     /// a number is being typed into them (`typing`), so a half-typed port
-    /// is never opened.
-    fn sync(&mut self, typing: bool) {
+    /// is never opened. True when listeners just started have been taken
+    /// in, so what the settings show of them has changed.
+    ///
+    /// Stopping listeners joins their threads, and starting MIDI can wait
+    /// seconds for the system, so both are done on a thread of their own
+    /// (`remote-setup`), the old ones stopped before the new ones start so
+    /// the ports are free. This only hands them over and, on a later
+    /// call, takes the new ones in. One restart runs at a time: settings
+    /// changed again meanwhile are acted on when it is done.
+    fn sync(&mut self, typing: bool) -> bool {
+        let mut arrived = false;
+        if let Some((config, started)) = self.starting.take() {
+            match started.try_recv() {
+                Ok(remote) => {
+                    for (source, problem) in remote.problems() {
+                        log::warn!("{source:?} remote: {problem}");
+                    }
+                    self.running = Some((config, remote));
+                    arrived = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.starting = Some((config, started));
+                    return false;
+                }
+                // The thread died: start over.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         if !self.enabled || typing {
-            return;
+            return arrived;
         }
         let want = self.settings.config();
         if self.running.as_ref().is_some_and(|(c, _)| *c == want) {
-            return;
+            return arrived;
         }
-        // Stop the old listeners first, freeing their ports, and forget
-        // what they set: a desk sends its look again within a second.
-        self.running = None;
+        // Forget what the old listeners set: a desk sends its look again
+        // within a second.
+        let old = self.running.take().map(|(_, remote)| remote);
         self.receiving_osc = false;
         self.receiving_dmx = false;
         self.end_mode = EndMode::Playlist;
@@ -191,11 +219,19 @@ impl RemoteState {
         self.levels = None;
         self.midi_inputs = None;
         self.msc_last = None;
-        let remote = Remote::start(&want, self.events.clone());
-        for (source, problem) in remote.problems() {
-            log::warn!("{source:?} remote: {problem}");
+        let (started, arrives) = std::sync::mpsc::channel();
+        let (config, events) = (want.clone(), self.events.clone());
+        let spawned = std::thread::Builder::new().name("remote-setup".into()).spawn(move || {
+            // Stop the old listeners first, freeing their ports.
+            drop(old);
+            let _ = started.send(Remote::start(&config, events));
+        });
+        match spawned {
+            Ok(_) => self.starting = Some((want, arrives)),
+            // Tried again at the next call.
+            Err(e) => log::warn!("remote: cannot start the listeners ({e})"),
         }
-        self.running = Some((want, remote));
+        true
     }
 
     /// Take in what a listener sent: the command to carry out, if it is
@@ -273,15 +309,15 @@ impl MediaPlayer {
     /// not tests, so tests open no network ports.
     pub fn enable_remote(&mut self) {
         self.remote.enabled = true;
-        self.sync_remote();
+        let _ = self.sync_remote();
     }
 
     /// Restart the listeners when their settings have changed; not while
     /// a number is being typed into them, so a half-typed port is never
     /// opened.
-    pub(super) fn sync_remote(&mut self) {
+    pub(super) fn sync_remote(&mut self) -> bool {
         let typing = self.settings.as_ref().is_some_and(|s| s.typed.is_some() && s.selected != settings::STILL_ROW);
-        self.remote.sync(typing);
+        self.remote.sync(typing)
     }
 
     pub(super) fn remote_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,7 +521,7 @@ mod tests {
 
     #[test]
     fn what_listeners_say_is_noted_and_commands_are_passed_on() {
-        let (tx, _rx) = async_channel::unbounded();
+        let (tx, _rx) = crate::remote::events();
         let mut r = RemoteState::new(&RemoteSession::default(), tx);
         assert!(r.receive(Event::Levels([1, 2, 3, 4, 5])).is_none());
         assert_eq!(r.levels, Some([1, 2, 3, 4, 5]));
@@ -495,8 +531,41 @@ mod tests {
         assert_eq!(r.status(), None, "nothing set");
         (r.end_mode, r.intensity) = (EndMode::Hold, 0.5);
         assert_eq!(r.status().as_deref(), Some("Hold at end  ·  Intensity 50%"));
+        assert!(!r.sync(false));
+        assert!(r.running.is_none() && r.starting.is_none(), "not enabled by the app: no ports opened");
+    }
+
+    /// Starting and stopping listeners is handed to a thread of its own:
+    /// the caller (the window's tick) gets them on a later call.
+    #[test]
+    fn listeners_start_and_stop_off_the_callers_thread() {
+        let wait = |r: &mut RemoteState, what: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while r.starting.is_some() {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                r.sync(false);
+            }
+        };
+        let (tx, _rx) = crate::remote::events();
+        let mut r = RemoteState::new(&RemoteSession::default(), tx);
+        r.enabled = true;
+        // Any free port.
+        (r.settings.osc, r.settings.osc_port) = (true, 0);
         r.sync(false);
-        assert!(r.running.is_none(), "not enabled by the app: no ports opened");
+        assert!(r.running.is_none() && r.starting.is_some(), "handed over, not started here");
+        wait(&mut r, "the listeners to start");
+        let (config, remote) = r.running.as_ref().expect("the listeners, once started");
+        assert_eq!(config.osc, Some(0));
+        assert!(remote.problems().is_empty(), "{:?}", remote.problems());
+        assert!(!r.sync(false), "nothing to do while the settings stay as they are");
+
+        // Switched off: the old listeners are handed over to be stopped.
+        r.settings.osc = false;
+        r.sync(false);
+        assert!(r.running.is_none() && r.starting.is_some());
+        wait(&mut r, "the listeners to stop");
+        assert_eq!(r.running.as_ref().map(|(c, _)| c.clone()), Some(Config::default()));
     }
 
     #[test]

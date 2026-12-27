@@ -144,28 +144,30 @@ pub(super) struct AudioOutputs {
     pub(super) devices: Vec<audio::OutputDevice>,
     /// When `devices` was listed.
     pub(super) listed_at: Instant,
+    /// They are being listed now, in the background: asking the system
+    /// for its devices can take a while, with a sound server that is slow
+    /// to answer.
+    listing: bool,
 }
 
 impl AudioOutputs {
     pub(super) fn new(chosen: Option<String>) -> Self {
-        Self { chosen, devices: Vec::new(), listed_at: Instant::now() }
+        Self { chosen, devices: Vec::new(), listed_at: Instant::now(), listing: false }
     }
 
-    /// List the devices again.
-    pub(super) fn refresh(&mut self) {
-        self.devices = audio::output_devices();
+    /// Whether to list the devices again: they were last listed a while
+    /// ago, and are not being listed now.
+    fn due(&self) -> bool {
+        !self.listing && self.listed_at.elapsed() >= AUDIO_DEVICE_POLL
+    }
+
+    /// Take in the devices just listed. Whether they changed.
+    fn listed(&mut self, devices: Vec<audio::OutputDevice>) -> bool {
+        self.listing = false;
         self.listed_at = Instant::now();
-    }
-
-    /// List the devices again if they were last listed a while ago.
-    /// Whether that changed them.
-    fn poll(&mut self) -> bool {
-        if self.listed_at.elapsed() < AUDIO_DEVICE_POLL {
-            return false;
-        }
-        let before = self.devices.clone();
-        self.refresh();
-        self.devices != before
+        let changed = self.devices != devices;
+        self.devices = devices;
+        changed
     }
 
     /// The choices: the system default, then each device connected, as
@@ -335,9 +337,28 @@ impl MediaPlayer {
     /// Called every tick; lists the audio outputs every
     /// [`AUDIO_DEVICE_POLL`] while the settings are open.
     pub(super) fn poll_audio_devices(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() && self.audio.poll() {
-            cx.notify();
+        if self.settings.is_some() && self.audio.due() {
+            self.list_audio_devices(cx);
         }
+    }
+
+    /// List the audio outputs on a background thread, and take the list
+    /// in when it is ready.
+    pub(super) fn list_audio_devices(&mut self, cx: &mut Context<Self>) {
+        if self.audio.listing {
+            return;
+        }
+        self.audio.listing = true;
+        let listed = cx.background_executor().spawn(async { audio::output_devices() });
+        cx.spawn(async move |this, cx| {
+            let devices = listed.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.audio.listed(devices) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Send sound to the device with stable id `id`, or the system default
@@ -354,38 +375,29 @@ impl MediaPlayer {
         }
         self.preloading = None;
         self.end_dissolve(window);
-        let installed = self.take_installed();
-        let installed = if installed.has_sound() { self.reopen(installed, false, window) } else { installed };
-        self.install(installed);
-        for ix in 0..self.tabs.open.len() {
-            if let Some(parked) = self.tabs.open[ix].parked.take() {
-                let parked = if parked.has_sound() { self.reopen(parked, true, window) } else { parked };
-                self.tabs.open[ix].parked = Some(parked);
+        // Each is opened in the background and takes over when it is
+        // ready; until then the file plays on, on the old device.
+        for t in 0..self.tabs.open.len() {
+            let tab = &self.tabs.open[t];
+            let active = self.tabs.active == Some(t);
+            // One still on its way is opened again from where it was to start.
+            let on_its_way = tab.opening.as_ref().filter(|o| !o.reopen).map(|o| o.start_at);
+            let loaded = if active { Some(&self.shown) } else { tab.parked.as_ref() };
+            if let Some(start_at) = on_its_way {
+                let play = tab.opening.as_ref().is_some_and(|o| o.play);
+                self.open_tab(t, start_at, false, window, cx);
+                if let Some(o) = self.tabs.open[t].opening.as_mut() {
+                    o.play = play;
+                }
+            } else if let Some(position) = loaded.filter(|l| l.has_sound()).and_then(|l| l.player.as_ref()).map(|p| p.position()) {
+                self.open_tab(t, position, true, window, cx);
             }
         }
         // Opened again, on the new device, when next wanted.
         if let Some((_, l)) = self.preloaded.take_if(|(_, l)| l.has_sound()) {
             l.release(window);
         }
-        self.update_title(window);
         cx.notify();
-    }
-
-    /// `old` opened again from where it was, playing or paused as it was.
-    /// Its picture stays up until the new one decodes a frame.
-    fn reopen(&self, old: Loaded, background: bool, window: &mut Window) -> Loaded {
-        let Some(player) = &old.player else { return old };
-        let (path, position, paused) = (player.info.path.clone(), player.position(), player.is_paused());
-        let mut new = if background { self.load_in_background(&path, position) } else { self.load(&path, !paused, position) };
-        // If it could not open again, its error says why.
-        if new.player.is_some() {
-            new.ended = old.ended;
-        }
-        new.frame = old.frame;
-        if let Some(cover) = old.cover {
-            let _ = window.drop_image(cover);
-        }
-        new
     }
 
     /// Open the audio output list, highlighting the current choice, or
@@ -449,6 +461,20 @@ mod tests {
         assert_eq!(o.plan(&["a", "b"]), (vec![], vec!["a".to_string()]), "off closes them all");
         o.toggle_choice("a".into());
         assert_eq!(o.chosen, ["b"]);
+    }
+
+    #[test]
+    fn the_audio_outputs_are_listed_one_listing_at_a_time() {
+        let mut a = AudioOutputs::new(None);
+        assert!(!a.due(), "just made");
+        a.listed_at = Instant::now() - AUDIO_DEVICE_POLL;
+        assert!(a.due());
+        a.listing = true;
+        assert!(!a.due(), "not while a listing is under way");
+        let desk = vec![audio::OutputDevice { id: "desk".into(), name: "Desk speakers".into() }];
+        assert!(a.listed(desk.clone()), "changed");
+        assert!(!a.listing && !a.due());
+        assert!(!a.listed(desk), "the same list again");
     }
 
     #[test]

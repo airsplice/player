@@ -1,7 +1,9 @@
 //! Remembers the playlist, position, volume and layout between launches.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use airsplice_file::store::{Loaded, Store};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
@@ -169,10 +171,18 @@ impl Default for Session {
 }
 
 impl Session {
-    /// Drop playlist entries and tabs whose files no longer exist, keeping
-    /// `current` and `active_tab` pointing at the same file (or clearing
-    /// them if that file is gone).
-    pub fn without_missing_files(mut self) -> Self {
+    /// Put right what a session read from disk may have wrong: lengths
+    /// and positions that are not numbers, a volume out of range, tabs
+    /// whose files are gone (`active_tab` follows its file, or falls to
+    /// the first tab).
+    ///
+    /// Playlist entries, followed folders and the files removed from them
+    /// are kept whether or not they are there now. A drive that is not
+    /// plugged in yet at launch would otherwise cost the show its entries
+    /// for good, the next time the session is saved. An entry whose file
+    /// is missing says so when it is played, and a followed folder that is
+    /// missing is left alone by rescans until it is back.
+    pub fn tidied(mut self) -> Self {
         let active_path = self.active_tab.and_then(|i| self.tabs.get(i)).map(|t| t.path.clone());
         self.tabs.retain(|t| t.path.exists());
         for t in &mut self.tabs {
@@ -184,39 +194,41 @@ impl Session {
         if self.active_tab.is_none() && !self.tabs.is_empty() {
             self.active_tab = Some(0);
         }
-        let current_path = self.current.and_then(|i| self.playlist.get(i).cloned());
         self.entry_dissolve.resize(self.playlist.len(), None);
-        let kept: Vec<bool> = self.playlist.iter().map(|p| p.exists()).collect();
-        let mut keep = kept.iter();
-        self.playlist.retain(|_| *keep.next().unwrap());
-        let mut keep = kept.iter();
-        self.entry_dissolve.retain(|_| *keep.next().unwrap());
         for d in self.entry_dissolve.iter_mut() {
             *d = d.filter(|s| s.is_finite() && *s >= 0.0);
         }
-        self.current = current_path.and_then(|c| self.playlist.iter().position(|p| *p == c));
+        self.current = self.current.filter(|c| *c < self.playlist.len());
         if self.current.is_none() {
             self.position = 0.0;
         }
-        self.folders.retain(|f| f.is_dir());
-        self.removed_from_folders.retain(|p| p.exists());
         self.volume = self.volume.clamp(0.0, 1.0);
         if !self.position.is_finite() || self.position < 0.0 {
             self.position = 0.0;
         }
         self
     }
+
+    /// How many playlist entries have no file now, for a notice at launch.
+    pub fn missing_entries(&self) -> usize {
+        self.playlist.iter().filter(|p| !p.exists()).count()
+    }
 }
 
-/// Where the session lives on disk.
+/// The version of the session file this build writes. A file without one
+/// (every build before files had versions) is version 1.
+const SESSION_VERSION: u64 = 1;
+
+/// Where the session lives on disk. Clones share the one store, so a file
+/// that could not be moved aside is not written over by any of them.
 #[derive(Clone, Debug)]
 pub struct SessionStore {
-    path: PathBuf,
+    store: Arc<Store>,
 }
 
 impl SessionStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { store: Arc::new(Store::new(path, SESSION_VERSION)) }
     }
 
     /// `<config dir>/airsplice-player/session.json` (e.g. `~/Library/Application
@@ -231,8 +243,8 @@ impl SessionStore {
     fn in_config_dir(config: &Path) -> Self {
         let store = Self::new(config.join("airsplice-player").join("session.json"));
         let legacy = config.join("media-play").join("session.json");
-        if !store.path.exists() && legacy.is_file() {
-            let copied = store.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(&legacy, &store.path));
+        if !store.path().exists() && legacy.is_file() {
+            let copied = store.path().parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(&legacy, store.path()));
             if let Err(e) = copied {
                 log::warn!("could not copy session from {}: {e}", legacy.display());
             }
@@ -241,30 +253,31 @@ impl SessionStore {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.store.path()
     }
 
-    /// A missing file is a fresh start; an unreadable one is logged and
-    /// treated the same way rather than blocking launch.
-    pub fn load(&self) -> Session {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice::<Session>(&bytes).unwrap_or_else(|e| {
-                log::warn!("ignoring unreadable session {}: {e}", self.path.display());
-                Session::default()
-            }),
-            Err(_) => Session::default(),
+    /// The session, and what to tell the operator if the file was there
+    /// and was not used. A missing file is a fresh start. One that cannot
+    /// be read, or that a newer version of the player wrote, is set aside
+    /// under another name rather than taken as empty and written over at
+    /// the next save: launch goes on from the defaults, and the sentence
+    /// says where the file is now.
+    pub fn load(&self) -> (Session, Option<String>) {
+        match self.store.load::<Session>() {
+            Loaded::Read(session) => (session.tidied(), None),
+            Loaded::Missing => (Session::default(), None),
+            Loaded::SetAside(aside) => {
+                let notice = aside.notice("The session kept from last time");
+                log::warn!("{notice}");
+                (Session::default(), Some(notice))
+            }
         }
-        .without_missing_files()
     }
 
-    /// Write atomically: a crash mid-write never leaves a truncated file.
+    /// Written whole or not at all: a crash mid-write never leaves a
+    /// truncated file.
     pub fn save(&self, session: &Session) -> Result<()> {
-        let dir = self.path.parent().context("session path has no parent")?;
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(session)?).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).with_context(|| format!("replacing {}", self.path.display()))?;
-        Ok(())
+        self.store.save(session).with_context(|| format!("writing {}", self.path().display()))
     }
 }
 
@@ -329,32 +342,45 @@ mod tests {
             sharing: SharingSession { syphon: true, spout: false, omt: true, width: 1280, height: 720 },
         };
         store.save(&session).unwrap();
-        assert_eq!(store.load(), session);
-        assert!(!store.path().with_extension("json.tmp").exists(), "temp file renamed away");
+        assert_eq!(store.load(), (session, None));
+        let kept: Vec<_> = std::fs::read_dir(dir.join("nested")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(kept, ["session.json"], "no temporary file is left");
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.starts_with("{\n  \"version\": 1,\n  \"playlist\""), "the file names its version: {text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn missing_files_are_dropped_and_current_follows_its_file() {
+    fn entries_whose_files_are_missing_are_kept_through_a_load_and_a_save() {
         let dir = temp_dir("missing");
-        let (a, b, c) = (dir.join("a.mp3"), dir.join("gone.mp3"), dir.join("c.mp3"));
+        let store = SessionStore::new(dir.join("session.json"));
+        // `gone.mp3` and the folder are on a drive that is not plugged in.
+        let (a, b, c) = (dir.join("a.mp3"), dir.join("drive").join("gone.mp3"), dir.join("c.mp3"));
         std::fs::write(&a, b"x").unwrap();
         std::fs::write(&c, b"x").unwrap();
-        let s = Session {
+        let session = Session {
             playlist: vec![a.clone(), b.clone(), c.clone()],
             entry_dissolve: vec![None, Some(1.0), Some(f32::NAN)],
             current: Some(2),
             position: 40.0,
+            folders: vec![dir.join("drive")],
+            removed_from_folders: vec![dir.join("drive").join("out.mp3")],
             ..Default::default()
-        }
-        .without_missing_files();
-        assert_eq!(s.playlist, vec![a.clone(), c.clone()]);
-        assert_eq!(s.entry_dissolve, vec![None, None], "kept in step with the playlist, bad lengths dropped");
-        assert_eq!((s.current, s.position), (Some(1), 40.0));
+        };
+        store.save(&session).unwrap();
+        let (s, _) = store.load();
+        assert_eq!(s.playlist, vec![a.clone(), b.clone(), c.clone()], "the missing entry keeps its place");
+        assert_eq!(s.entry_dissolve, vec![None, Some(1.0), None], "with its length; a bad length is dropped");
+        assert_eq!((s.current, s.position), (Some(2), 40.0));
+        assert_eq!((s.folders.clone(), s.removed_from_folders.clone()), (session.folders.clone(), session.removed_from_folders.clone()));
+        assert_eq!(s.missing_entries(), 1);
+        // Saved again as autosave would, nothing is lost.
+        store.save(&s).unwrap();
+        assert_eq!(store.load().0.playlist, vec![a.clone(), b, c]);
 
-        let s = Session { playlist: vec![a, b, c], current: Some(1), position: 40.0, ..Default::default() }.without_missing_files();
-        assert_eq!((s.current, s.position), (None, 0.0), "the current file itself is gone");
-        assert_eq!(s.entry_dissolve, vec![None, None], "an older session without lengths");
+        let s = Session { playlist: vec![a], current: Some(4), position: 40.0, ..Default::default() }.tidied();
+        assert_eq!((s.current, s.position), (None, 0.0), "a current entry that is not in the playlist");
+        assert_eq!(s.entry_dissolve, vec![None], "an older session without lengths");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -367,13 +393,13 @@ mod tests {
 
         let store = SessionStore::in_config_dir(&config);
         assert_eq!(store.path(), config.join("airsplice-player").join("session.json"));
-        assert_eq!(store.load().volume, 0.25, "copied from the old location");
+        assert_eq!(store.load().0.volume, 0.25, "copied from the old location");
         assert!(legacy.exists(), "the old file is left in place");
 
         // Once the new file exists it wins, even if the old one changes.
         store.save(&Session { volume: 0.5, ..Default::default() }).unwrap();
         std::fs::write(&legacy, br#"{"volume": 0.75}"#).unwrap();
-        assert_eq!(SessionStore::in_config_dir(&config).load().volume, 0.5);
+        assert_eq!(SessionStore::in_config_dir(&config).load().0.volume, 0.5);
 
         // No old session: nothing is created until the first save.
         let fresh = temp_dir("fresh");
@@ -390,35 +416,102 @@ mod tests {
         std::fs::write(&c, b"x").unwrap();
         let tab = |path: &PathBuf, position: f64| TabState { path: path.clone(), position };
         let s = Session { tabs: vec![tab(&a, 1.0), tab(&gone, 2.0), tab(&c, f64::NAN)], active_tab: Some(2), ..Default::default() }
-            .without_missing_files();
+            .tidied();
         assert_eq!(s.tabs, vec![tab(&a, 1.0), tab(&c, 0.0)], "missing file dropped, bad position reset");
         assert_eq!(s.active_tab, Some(1), "still the same file");
 
-        let s = Session { tabs: vec![tab(&a, 1.0), tab(&gone, 2.0)], active_tab: Some(1), ..Default::default() }.without_missing_files();
+        let s = Session { tabs: vec![tab(&a, 1.0), tab(&gone, 2.0)], active_tab: Some(1), ..Default::default() }.tidied();
         assert_eq!(s.active_tab, Some(0), "the active tab's file is gone: the first tab instead");
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// What is in the store's folder, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A session as the builds before files had versions wrote it: no
+    /// `version` key, and only the keys that build knew.
     #[test]
-    fn folders_that_are_gone_are_dropped() {
-        let dir = temp_dir("folders");
-        let gone = dir.join("unplugged");
-        let s = Session { folders: vec![dir.clone(), gone.clone()], removed_from_folders: vec![gone.join("a.mp4")], ..Default::default() }
-            .without_missing_files();
-        assert_eq!((s.folders, s.removed_from_folders), (vec![dir.clone()], vec![]));
+    fn a_session_written_before_versions_still_opens() {
+        let dir = temp_dir("unversioned");
+        let store = SessionStore::new(dir.join("session.json"));
+        let track = dir.join("a.mp4");
+        std::fs::write(&track, b"x").unwrap();
+        let text = serde_json::json!({
+            "playlist": [track],
+            "entry_dissolve": [2.0],
+            "playlist_file": null,
+            "current": 0,
+            "position": 12.5,
+            "volume": 0.25,
+            "muted": true,
+            "repeat": "all",
+            "tabs": [{ "path": track, "position": 12.5 }],
+            "active_tab": 0,
+            "remote": { "osc": true, "osc_port": 9000 },
+            "sharing": { "omt": true, "width": 1280, "height": 720 },
+        });
+        std::fs::write(store.path(), serde_json::to_vec_pretty(&text).unwrap()).unwrap();
+        let (s, notice) = store.load();
+        assert_eq!(notice, None);
+        assert_eq!((s.playlist.clone(), s.entry_dissolve.clone(), s.current, s.position), (vec![track.clone()], vec![Some(2.0)], Some(0), 12.5));
+        assert_eq!((s.volume, s.muted, s.repeat.as_str()), (0.25, true, "all"));
+        assert_eq!((s.tabs.clone(), s.active_tab), (vec![TabState { path: track, position: 12.5 }], Some(0)));
+        assert_eq!((s.remote.osc, s.remote.osc_port, s.sharing.omt, s.sharing.width), (true, 9000, true, 1280));
+        // What that build did not write is as it is in a fresh session.
+        assert_eq!((s.sidebar_open, s.autoplay, s.remote.dmx_address), (true, true, 1));
+        assert_eq!(names(&dir), ["a.mp4", "session.json"], "a file that is read stays where it is");
+        // Saved again it names its version, and reads back the same.
+        store.save(&s).unwrap();
+        assert!(std::fs::read_to_string(store.path()).unwrap().starts_with("{\n  \"version\": 1,"));
+        assert_eq!(store.load(), (s, None));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn corrupt_or_partial_files_fall_back_to_defaults() {
+    fn a_file_that_cannot_be_read_is_set_aside_and_reported() {
         let dir = temp_dir("corrupt");
         let store = SessionStore::new(dir.join("session.json"));
         std::fs::write(store.path(), b"{ not json").unwrap();
-        assert_eq!(store.load(), Session::default());
+        let (s, notice) = store.load();
+        assert_eq!(s, Session::default(), "launch goes on from the defaults");
+        let notice = notice.expect("the operator is told");
+        assert!(notice.starts_with("The session kept from last time was not opened (") && notice.ends_with("; it is set aside as session.rejected.json"), "{notice}");
+        assert_eq!(names(&dir), ["session.rejected.json"]);
+        assert_eq!(std::fs::read(dir.join("session.rejected.json")).unwrap(), b"{ not json", "whole, under its new name");
+        // The next save is a new file and leaves that one alone.
+        store.save(&Session { volume: 0.5, ..Default::default() }).unwrap();
+        assert_eq!(names(&dir), ["session.json", "session.rejected.json"]);
+        assert_eq!(std::fs::read(dir.join("session.rejected.json")).unwrap(), b"{ not json");
+        assert_eq!(store.load().0.volume, 0.5);
+        // JSON of the wrong shape is no more a session than half a file is.
+        std::fs::write(store.path(), br#"{"playlist": 7}"#).unwrap();
+        let (s, notice) = store.load();
+        assert_eq!(s, Session::default());
+        assert!(notice.is_some_and(|n| n.ends_with("session.rejected-2.json")));
         // Older or partial files keep what they have and default the rest.
         std::fs::write(store.path(), br#"{"volume": 0.25, "position": -3}"#).unwrap();
-        let s = store.load();
-        assert_eq!((s.volume, s.position, s.sidebar_open), (0.25, 0.0, true));
+        let (s, notice) = store.load();
+        assert_eq!((s.volume, s.position, s.sidebar_open, notice), (0.25, 0.0, true, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_session_from_a_newer_version_is_set_aside_and_reported() {
+        let dir = temp_dir("newer");
+        let store = SessionStore::new(dir.join("session.json"));
+        // Every key is one this build knows, so it would read.
+        let newer = br#"{"version": 2, "volume": 0.25}"#;
+        std::fs::write(store.path(), newer).unwrap();
+        let (s, notice) = store.load();
+        assert_eq!(s, Session::default(), "not read as far as this build can");
+        let notice = notice.expect("the operator is told");
+        assert!(notice.contains("newer version") && notice.ends_with("; it is set aside as session.rejected.json"), "{notice}");
+        assert!(!store.path().exists());
+        assert_eq!(std::fs::read(dir.join("session.rejected.json")).unwrap(), newer);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

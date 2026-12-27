@@ -18,9 +18,19 @@ fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext)
 
     // As a listener sends them: carried out as they arrive.
     let events = view.read_with(vcx, |v, _| v.remote.events.clone());
-    events.try_send(crate::remote::Event::Command(Command::Play(2))).unwrap();
+    assert!(events.send(crate::remote::Event::Command(Command::Play(2))));
     vcx.run_until_parked();
     assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(1));
+    // A sweep across the clips while the window was busy: only the clip
+    // it ended on is opened.
+    let opens = view.read_with(vcx, |v, _| v.opens);
+    for clip in [1, 2, 3, 1, 2, 3, 1] {
+        assert!(events.send(crate::remote::Event::Command(Command::Play(clip))));
+    }
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| (v.tabs.current, v.opens - opens)), (Some(0), 1), "one open, of the last clip asked for");
+    assert!(events.send(crate::remote::Event::Command(Command::Play(2))));
+    vcx.run_until_parked();
     // Clips count from 1.
     send(vcx, Command::Play(3));
     assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(2));

@@ -49,6 +49,7 @@ impl Player {
 /// next seek. Frames are decoded once, in order, and kept, so scrubbing
 /// back is instant.
 fn picture_thread(path: &Path, outline: &Outline, shared: &Shared) {
+    let _watch = shared.watch("picture");
     if outline.is_still() {
         return still_thread(path, shared);
     }
@@ -59,6 +60,8 @@ fn picture_thread(path: &Path, outline: &Outline, shared: &Shared) {
         if shared.stopped() {
             return;
         }
+        #[cfg(test)]
+        shared.trip(3);
         let generation = shared.current();
         let target = *shared.seek_target.lock().unwrap();
         let first = outline.starts.partition_point(|&s| s <= target + SAME_TIME).saturating_sub(1);

@@ -47,19 +47,72 @@ and the OS or a bundled C library where it does not.
 |---|---|---|
 | UI (main) | GPUI | Runs every view and model. A ticker task on it wakes every few milliseconds (5 ms while video plays, 33 ms for sound only, 16 ms paused, 100 ms with nothing open, 8 ms during a dissolve) and calls `MediaPlayer::tick`, which hands the presenter what is on air and takes in what it has done. While video plays in a window the display is refreshing, the window picks its frame at each refresh (`MediaPlayer::refreshed`). Nothing sent to the outputs waits for this thread. |
 | presenter | `ui::presenter::Presenter` | While a file is on screen: takes each of its decoded frames as the file's clock says its time is coming (up to 24 ms ahead), starts the clock once the first frame is decoded, hands the mixer the scene stamped with the moment it is due, and steps a dissolve (the picture's opacity, and the equal-power crossfade of the two files' sound). Sleeps until the next frame's time is near: at most 4 ms while video plays, 5 ms paused. A dissolve's picture moves on with each frame, or every 16 ms between two stills; its sound is stepped every time the thread wakes. Frames more than a frame overdue (a clock that ran on, a decoder catching up) are taken no faster than the film runs, the newest that is due each time. |
-| background executor | GPUI | Opens the entry a play command asked for, and the entry preloaded (`ui::app::opening`); probes new playlist entries; writes playlist files. |
+| background executor | GPUI | Opens the entry a play command asked for, the entry preloaded and every tab's file (`ui::app::opening`); probes new playlist entries; reads what is added to the playlist (playlist files, folders); writes playlist files and the session; lists the sound devices for the settings. |
 | demux | `Player::open_sized` | Reads packets from the file, decodes audio and queues it for the device, and forwards video packets to the video thread. Seeks happen here. |
-| audio callback | cpal (CoreAudio, WASAPI, PulseAudio or ALSA) | Drains the audio queue into the device and advances the playback clock from the samples actually played. |
-| video | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA (on Linux 4:2:0 video stays as it is, for the GPU to convert), upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
+| audio callback | cpal (CoreAudio, WASAPI, PulseAudio or ALSA) | Drains the audio queue into the device and advances the playback clock from the samples actually played. Never sleeps on a lock (see Sound, below). |
+| `audio-supervisor` | `media::audio::AudioOutput::open` | One per open output, for as long as it is open. Watches for the device or sound server going away; from then on plays the queue to nothing in real time, so the clock, the meters and the sound bus carry on, and tries the output again once a second until a stream has taken over. |
+| `audio-reopen` | the audio supervisor | Lives for one try at opening the lost output again: finding a device can take a while, and the supervisor must keep playing the queue meanwhile. |
+| `audio-close` | `media::audio` | Lives for the closing of one stream whose device went away: closing it can wait for ever on a sound server that no longer answers. |
+| video (`video-decode`) | `Player::open_sized` | Decodes video packets (software decoders, VideoToolbox, or V4L2 on the Pi), converts to BGRA (on Linux 4:2:0 video stays as it is, for the GPU to convert), upscales when switched on, and keeps a small PTS-ordered frame queue. Skips to a keyframe when it falls too far behind the clock. |
+| `video-section-{n}` | `media::video::sections` | Software H.264 on a machine with cores to spare: several decoders (one core is left for the rest of playback), each on a thread of its own, work on a section of the stream each (from one IDR picture to the next), ahead of the video thread, which takes their frames in order. |
+| `v4l2-hevc` | `media::video::hevc::v4l2` | On the Raspberry Pi: owns the V4L2 stateless HEVC decoder's devices and buffers. The video thread sends it packets and takes frames back over channels. |
+| decoder pools | rav1d | AV1 is decoded on rav1d's own worker threads, up to 8, for as long as the decoder lives. |
 | picture | `Player::open_picture` | For stills and animated GIFs, in place of the demux and video threads: decodes the picture at the size it is shown and feeds its frames into the same queue, timed by the wall clock. |
-| remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and sends `Event`s down an async channel. |
+| remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and puts `Event`s in the bounded queue to the app (`remote::Events`). |
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
+| folder watcher | `notify` (FSEvents, inotify, ReadDirectoryChangesW) | While folders are followed: the OS's change notifications arrive on the watcher's own thread, which only notes the time of the last one for `Folders::poll`. |
 | upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
 | output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds each picture until 80 ms after it is due to go with the sound, takes the sound from the bus, and passes both on. |
-| output setup | `output::Mixer` | Closes outputs that were stopped (OMT says goodbye on the network and waits over a second to be heard), and opens one started while another was still closing, in the order asked. Whoever stopped or renamed an output does not wait. |
+| output setup | `output::Mixer` | Opens every output that is started (Syphon waits for its server, OMT binds a port and announces itself) and closes those that were stopped (OMT says goodbye on the network and waits over a second to be heard), in the order asked, so one started while another is closing gets the name and port the old one let go of. Whoever started, stopped or renamed an output does not wait. |
+| remote setup | `ui::app::remote` | Lives for one restart of the remote listeners: stops the old ones (joining their threads, which frees their ports), then starts the new ones, which for MIDI can wait up to 5 s for the system. The window's tick takes the new listeners in when they are ready. |
 | one per output | `output::Mixer::start` | Each output (Syphon, Spout, OMT) works on its own thread behind a short queue. One that is behind misses pictures, but never the last: that one waits with the mixer for room, since it may be all there is for a long while (a film that cuts to a still). |
 | syphon | `output::syphon` | The server's message port. Announce requests arrive on the main thread's run loop (GPUI's). One more thread per client sends it messages. |
 | omt | `output::omt` | Accepts receivers; each connection has a reader (commands) and a writer (frames, from a short queue). |
+| mdns-sd | airsplice-common's `crates/omt` | While the OMT output is on: the DNS-SD daemon that announces the sender on the network. |
+| rayon pool | rayon | The global pool, one thread per core, started on first use: colour conversion and scaling of decoded frames (`media::video::yuv`, `hevc::col128`) and composing the outputs' canvas (`output::compose`, `output::video`) split their rows across it. Callers wait for their rows, so the work is the caller's; the pool lives until the process ends. |
+
+### How threads end
+
+There are three styles, and which one a thread has decides what waits for
+it.
+
+- **Detached, told to stop.** The engine's threads (demux, video,
+  picture) and `v4l2-hevc` are never joined. Dropping the `Player` sets a
+  stop flag and wakes them, or closes the channel they read from, and each
+  ends at its next turn. Closing a file therefore never holds up the
+  window, and a thread may outlive its `Player` by a moment.
+  `audio-reopen`, `audio-close`, `folder-scan`, `remote-setup` and
+  `upscale-probe` are detached too: each does one job and ends.
+- **Joined on drop.** The presenter, the mixer, each output's thread, the
+  output setup thread, OMT's and Syphon's threads, the remote listeners
+  (`remote-osc`, `remote-dmx`), the `video-section-{n}` workers and the
+  audio supervisor are joined by the drop of what owns them. Where that
+  can take time it is not done on the window's thread: outputs are closed
+  on the output setup thread, listeners on `remote-setup`. The audio
+  supervisor wakes at once to be joined, and the sections end with their
+  decoder on the video thread. At quit the mixer waits for every output
+  to close, so each says goodbye on the network.
+- **Never ending.** `remote-msc`, once MIDI Show Control has been switched
+  on, lives until the process ends: CoreMIDI tells a process about new
+  inputs on the run loop of the thread that first opened MIDI, so the
+  thread cannot be replaced. With no listener it lets its inputs go and
+  idles. The rayon pool and the notify watcher's back end also last as
+  long as the process (the watcher itself is dropped with the last
+  followed folder).
+
+### When a thread dies
+
+The demux, video and picture threads each hold a guard
+(`Shared::watch`). If one panics, the guard's drop records an error on the
+player and marks it dead: `Player::error` says which thread failed,
+`Player::failed` is true and `Player::is_finished` is true from then on.
+The window treats that as it treats a file that could not be read to its
+end: the entry is held, paused, with the error on screen, and the playlist
+does not move on. The locks the window, the presenter and the audio
+callback take afterwards are taken with `media::held`, which does not
+panic on a lock poisoned by the dead thread. Other threads are not
+watched: a panic on the presenter, the mixer or an output's thread is not
+reported.
 
 Seeking is driven by a generation counter: the UI bumps it and resets the
 clock at once; every sample and frame carries the generation it was
@@ -95,6 +148,17 @@ device's channel layout and rate, and queues them. The cpal callback plays
 from that queue and moves the clock on. Volume, mute and the dissolve's
 crossfade are applied on the way out. The info panel's level meters read
 the peaks the callback records.
+
+The callback never sleeps on a lock. The queue's lock (`AudioState`) is
+shared with the window, the presenter and the demux and video threads, all
+of which hold it for a few assignments or one copy of a packet's samples
+into room reserved when the output opened. The callback tries it for at
+most a millisecond (`media::held_briefly`); if it is still held then (its
+holder was taken off its processor), that block is silence, the queue and
+the clock are left as they were, and it is counted with the dropouts. The
+sound bus is taken the same way, and a block that cannot be added is left
+out of what the outputs get. The mixer makes room for what it takes from
+the bus before it takes the lock.
 
 **Pictures.** The video thread (or the picture thread) puts decoded
 frames in a queue ordered by presentation time. For the file on screen the
@@ -134,9 +198,21 @@ arrives, so two Plays in quick succession end on the later one. A pause or
 play that arrives while a file is on its way applies to that file. The
 upcoming entry is preloaded the same way 1.5 s into each entry, kept
 paused on its first frame, and taken over without opening again when the
-playlist moves on to it. Tabs (opening one in the background, restoring a
-session's, reopening after the sound device changes) are still opened on
-the UI thread: the window waits for those, the outputs do not.
+playlist moves on to it. Tabs are opened the same way
+(`MediaPlayer::open_tab`): a tab opened in the background, the tabs of a
+restored session, and every tab with sound when the sound device changes.
+The tab is there at once and its file arrives when it is ready; one
+switched to meanwhile shows the file when it arrives, one closed or played
+into meanwhile drops it. On a device change the file plays on, on the old
+device, until the one opened on the new device takes over where it is.
+
+**Other work kept off the window's thread.** Adding to the playlist reads
+playlist files and walks folders on the background executor
+(`playlist::gather`), one lot at a time, and the entries join when that is
+done. The session is written there too (`Autosave::begin`), every two
+seconds at most; quitting writes it on the window's thread, after any
+write under way, and an older write that runs later does nothing. The
+sound devices are listed there while the settings are open.
 
 **Sharing.** The presenter hands the mixer the layers on air (and the
 intensity) when they change (`output::Shower::show`), each scene stamped
@@ -154,8 +230,12 @@ sound leave together, timestamped on the same clock: a frame's time on
 that clock is when the sound that goes with it is heard.
 
 **Remote commands.** A listener thread parses a packet into an `Event` and
-sends it down an `async_channel`. A task on the UI thread receives it and
-calls `MediaPlayer::remote_event`: events about the remotes (levels,
+puts it in the queue to the app (`remote::Events`). The queue holds at
+most 256 events and never turns the newest away: a `Play` takes the place
+of any `Play` still waiting, so a fader swept across the clip channel or a
+burst of OSC opens only the clip it ends on, and when the queue is full
+the oldest event makes room. A task on the UI thread takes all that is
+waiting and calls `MediaPlayer::remote_event` for each: events about the remotes (levels,
 which inputs are live) are noted in `RemoteState`; a `Command` is carried
 out at once, through the same methods the keyboard uses.
 

@@ -201,7 +201,8 @@ impl MediaPlayer {
             return;
         }
         self.picker = None;
-        self.audio.refresh();
+        // The list as last seen shows at once; the fresh one when it is in.
+        self.list_audio_devices(cx);
         self.settings = Some(SettingsScreen::new());
         window.focus(&self.settings_focus);
         cx.notify();

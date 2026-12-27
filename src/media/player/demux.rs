@@ -101,7 +101,8 @@ impl Ahead {
                     break;
                 }
                 Err(TrySendError::Disconnected(_)) => {
-                    *shared.error.lock().unwrap() = Some("video decoder stopped".into());
+                    // The video thread says why itself, if it died.
+                    shared.fail("video decoder stopped".into());
                     self.video.clear();
                     self.video_bytes = 0;
                     break;
@@ -144,10 +145,13 @@ pub(super) fn demux_thread(
     let mut ahead = Ahead::default();
     // Set once the reader has returned end-of-stream or an error.
     let mut exhausted = false;
+    let _watch = shared.watch("demux");
     loop {
         if shared.stopped() {
             return;
         }
+        #[cfg(test)]
+        shared.trip(1);
         let current = shared.current();
         if current != generation {
             generation = current;
@@ -220,8 +224,12 @@ pub(super) fn demux_thread(
                 continue;
             }
             end => {
+                // A file that cannot be read on (a drive unplugged, a copy
+                // cut short) has not ended: what was read plays out, and
+                // the player says why it stopped there.
                 if let Err(e) = end {
-                    log::warn!("demux error, treating as end of stream: {e}");
+                    log::error!("reading {}: {e}", path.display());
+                    shared.fail(format!("Stopped early, the file could not be read: {e}"));
                 }
                 eof = true;
                 exhausted = true;
