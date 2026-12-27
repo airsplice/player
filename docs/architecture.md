@@ -60,6 +60,7 @@ and the OS or a bundled C library where it does not.
 | picture | `Player::open_picture` | For stills and animated GIFs, in place of the demux and video threads: decodes the picture at the size it is shown and feeds its frames into the same queue, timed by the wall clock. |
 | remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and puts `Event`s in the bounded queue to the app (`remote::Events`). |
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
+| `folder-watch` | `ui::folders` | Lives for one change of the folders followed: lets the old watcher go and sets the new one up (on Linux one inotify watch per folder under each root, so a large tree takes a while). `Folders::poll` takes the watcher in when it is ready and rescans once, for what changed meanwhile. |
 | folder watcher | `notify` (FSEvents, inotify, ReadDirectoryChangesW) | While folders are followed: the OS's change notifications arrive on the watcher's own thread, which only notes the time of the last one for `Folders::poll`. |
 | upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
 | output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds each picture until 80 ms after it is due to go with the sound, takes the sound from the bus, and passes both on. |
@@ -81,7 +82,7 @@ it.
   stop flag and wakes them, or closes the channel they read from, and each
   ends at its next turn. Closing a file therefore never holds up the
   window, and a thread may outlive its `Player` by a moment.
-  `audio-reopen`, `audio-close`, `folder-scan`, `remote-setup` and
+  `audio-reopen`, `audio-close`, `folder-scan`, `folder-watch`, `remote-setup` and
   `upscale-probe` are detached too: each does one job and ends.
 - **Joined on drop.** The presenter, the mixer, each output's thread, the
   output setup thread, OMT's and Syphon's threads, the remote listeners

@@ -42,6 +42,9 @@ pub struct Scan {
 pub struct Folders {
     roots: Vec<PathBuf>,
     watcher: Option<RecommendedWatcher>,
+    /// The watcher being set up on its own thread (see `rewatch`), until
+    /// `poll` takes it in.
+    arriving: Option<Receiver<RecommendedWatcher>>,
     /// When the watcher last saw a change, written from its thread.
     changed: Arc<Mutex<Option<Instant>>>,
     /// When to rescan regardless of events (at launch, or to look again at
@@ -87,7 +90,7 @@ impl Folders {
 
     pub fn clear(&mut self) {
         self.roots.clear();
-        self.watcher = None;
+        self.rewatch();
         self.due = None;
         self.scanning = None;
         *self.changed.lock().unwrap() = None;
@@ -102,6 +105,18 @@ impl Folders {
     /// A finished rescan, if one is ready; starts one when a change has
     /// settled or a rescan is due. Never blocks.
     pub fn poll(&mut self) -> Option<Scan> {
+        if let Some(rx) = &self.arriving {
+            match rx.try_recv() {
+                Ok(watcher) => {
+                    self.watcher = Some(watcher);
+                    self.arriving = None;
+                    // For whatever changed while nothing was watching.
+                    self.rescan_after(QUIET);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.arriving = None,
+            }
+        }
         if let Some(rx) = &self.scanning {
             return match rx.try_recv() {
                 Ok(scan) => {
@@ -143,35 +158,65 @@ impl Folders {
         None
     }
 
+    /// Watch the folders as they are now, in place of whatever was
+    /// watched. Setting a watch up walks every folder under each root
+    /// (inotify takes one watch per folder), which on a large or slow
+    /// tree takes a while, and letting one go can wait for its thread; so
+    /// both are done on a thread of their own and `poll` takes the new
+    /// watcher in when it is ready. The window's thread, which calls
+    /// this, waits for neither.
     fn rewatch(&mut self) {
-        self.watcher = None;
-        if self.roots.is_empty() {
+        let old = self.watcher.take();
+        // One still being set up is dropped by its thread when it finds
+        // nobody waiting for it.
+        self.arriving = None;
+        let roots = self.roots.clone();
+        if roots.is_empty() && old.is_none() {
             return;
         }
         let changed = self.changed.clone();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-            // Reads (our own playback and probing among them) change nothing.
-            Ok(e) if matches!(e.kind, EventKind::Access(_)) => {}
-            Ok(_) => *changed.lock().unwrap() = Some(Instant::now()),
-            Err(e) => {
-                log::warn!("folder watch: {e}");
-                *changed.lock().unwrap() = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("folder-watch".into()).spawn(move || {
+            drop(old);
+            if let Some(watcher) = watch(&roots, changed) {
+                let _ = tx.send(watcher);
             }
         });
-        let mut watcher = match watcher {
-            Ok(w) => w,
-            Err(e) => {
-                log::warn!("cannot watch folders for new files: {e}");
-                return;
-            }
-        };
-        for root in &self.roots {
-            if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
-                log::warn!("cannot watch {} for new files: {e}", root.display());
-            }
+        match spawned {
+            Ok(_) => self.arriving = (!self.roots.is_empty()).then_some(rx),
+            Err(e) => log::warn!("cannot watch folders for new files: {e}"),
         }
-        self.watcher = Some(watcher);
     }
+}
+
+/// A watcher on `roots` that notes the time of each change in `changed`;
+/// `None` with nothing to watch, or if the OS would not have it.
+fn watch(roots: &[PathBuf], changed: Arc<Mutex<Option<Instant>>>) -> Option<RecommendedWatcher> {
+    if roots.is_empty() {
+        return None;
+    }
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+        // Reads (our own playback and probing among them) change nothing.
+        Ok(e) if matches!(e.kind, EventKind::Access(_)) => {}
+        Ok(_) => *changed.lock().unwrap() = Some(Instant::now()),
+        Err(e) => {
+            log::warn!("folder watch: {e}");
+            *changed.lock().unwrap() = Some(Instant::now());
+        }
+    });
+    let mut watcher = match watcher {
+        Ok(w) => w,
+        Err(e) => {
+            log::warn!("cannot watch folders for new files: {e}");
+            return None;
+        }
+    };
+    for root in roots {
+        if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+            log::warn!("cannot watch {} for new files: {e}", root.display());
+        }
+    }
+    Some(watcher)
 }
 
 /// Whether a file has gone unmodified for [`SETTLE`]. A modification time
@@ -273,6 +318,41 @@ mod tests {
         assert!(settled_at(&(1, Some(now - SETTLE)), now));
         assert!(settled_at(&(1, Some(now + Duration::from_secs(3600))), now), "a date in the future does not hide the file");
         assert!(settled_at(&(1, None), now), "no modification time on this filesystem");
+    }
+
+    /// Following a folder does not set its watch up on the caller's
+    /// thread: the watcher arrives later, by `poll`, and from then on a
+    /// new file is found.
+    #[test]
+    fn the_watch_is_set_up_off_the_callers_thread() {
+        let dir = std::env::temp_dir().join(format!("airsplice-player-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let mut f = Folders::default();
+        f.add(dir.clone());
+        assert!(f.watcher.is_none() && f.arriving.is_some(), "the watch was set up before add returned");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut scans = Vec::new();
+        while f.watcher.is_none() && Instant::now() < deadline {
+            scans.extend(f.poll());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(f.watcher.is_some() && f.arriving.is_none(), "the watcher never arrived");
+        // A file that appears is found, by the watch or by the rescan
+        // made when the watcher arrived.
+        std::fs::write(dir.join("new.mp4"), b"x").unwrap();
+        let found = |scans: &[Scan]| scans.iter().any(|s| s.folders.iter().any(|(_, l)| l.as_ref().is_some_and(|files| files.iter().any(|(p, _)| p.ends_with("new.mp4")))));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !found(&scans) && Instant::now() < deadline {
+            scans.extend(f.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(found(&scans), "the new file was not found");
+        // Letting go is not done here either, and leaves nothing behind.
+        f.clear();
+        assert!(f.watcher.is_none() && f.arriving.is_none() && f.poll().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
