@@ -272,7 +272,7 @@ impl MediaPlayer {
                     self.set_upscaling(!self.upscaling, cx);
                 }
             }
-            DISSOLVE_ROW => self.set_dissolve(!self.transitions.on, window, cx),
+            DISSOLVE_ROW => self.set_dissolve(!self.transitions.on, cx),
             // Enter on the stills row starts typing seconds, or ends it.
             1 => {
                 if was_typing.is_none()

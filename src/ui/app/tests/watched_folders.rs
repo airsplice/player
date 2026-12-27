@@ -12,7 +12,7 @@ fn a_folder_in_the_playlist_follows_files_added_and_deleted(cx: &mut gpui::TestA
         let dir = dir.clone();
         |window, cx| MediaPlayer::new(vec![dir], None, window, cx)
     });
-    view.update_in(cx, |v, window, cx| v.play_index(1, window, cx));
+    view.update_in(cx, |v, _, cx| v.play_index(1, cx));
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| (names(v), v.tabs.current)), (vec!["b.mp4".into(), "d.mp4".into()], Some(1)));
 
@@ -36,7 +36,7 @@ fn a_folder_in_the_playlist_follows_files_added_and_deleted(cx: &mut gpui::TestA
     });
 
     // Removed by the user: stays out when the folder changes again.
-    view.update_in(cx, |v, window, cx| v.remove_track(1, window, cx));
+    view.update_in(cx, |v, _, cx| v.remove_track(1, cx));
     put(&dir, "a.mp4", "video_only.mp4");
     tick_until(&view, cx, "a.mp4 to appear", |v| v.playlist.entries.first().is_some_and(|p| p.ends_with("a.mp4")));
     assert_eq!(view.read_with(cx, |v, _| names(v)), ["a.mp4", "b.mp4", "d.mp4", "e.mp3"], "c.mp4 not back");
@@ -51,8 +51,8 @@ fn a_folder_in_the_playlist_follows_files_added_and_deleted(cx: &mut gpui::TestA
     });
 
     // Adding the folder again brings back what was removed, once.
-    view.update_in(cx, |v, window, cx| {
-        v.add_paths(std::slice::from_ref(&dir), window, cx);
+    view.update_in(cx, |v, _, cx| {
+        v.add_paths(std::slice::from_ref(&dir), cx);
         assert_eq!(v.playlist.entries.len(), 3, "the folder is walked in the background, not here");
     });
     cx.run_until_parked();
@@ -75,10 +75,10 @@ fn a_file_still_being_written_waits_until_it_is_done(cx: &mut gpui::TestAppConte
     // The same scan, before and after the copy has settled.
     let scan = |stamp: Stamp| Scan { folders: vec![(dir.clone(), Some(vec![(dir.join("a.mp4"), (1, None)), (fresh.clone(), stamp)]))] };
     let len = std::fs::metadata(&fresh).unwrap().len();
-    view.update_in(cx, |v, window, cx| v.apply_scan(scan((len, Some(std::time::SystemTime::now()))), window, cx));
+    view.update_in(cx, |v, _, cx| v.apply_scan(scan((len, Some(std::time::SystemTime::now()))), cx));
     assert_eq!(view.read_with(cx, |v, _| names(v)), ["a.mp4"], "not added mid-copy");
     let done = std::time::SystemTime::now() - folders::SETTLE;
-    view.update_in(cx, |v, window, cx| v.apply_scan(scan((len, Some(done))), window, cx));
+    view.update_in(cx, |v, _, cx| v.apply_scan(scan((len, Some(done))), cx));
     assert_eq!(view.read_with(cx, |v, _| names(v)), ["a.mp4", "b.mp4"]);
     // Through the watcher as well: picked up once it has been left alone.
     put(&dir, "c.mp4", "video_only.mp4");
@@ -97,8 +97,8 @@ fn files_added_while_the_app_was_closed_appear_at_launch(cx: &mut gpui::TestAppC
         let (dir, store) = (dir.clone(), store.clone());
         |window, cx| MediaPlayer::new(vec![dir], Some(store), window, cx)
     });
-    view.update_in(vcx, |v, window, cx| {
-        v.remove_track(1, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.remove_track(1, cx);
         v.save_session(true);
     });
     vcx.update(|window, _| window.remove_window());

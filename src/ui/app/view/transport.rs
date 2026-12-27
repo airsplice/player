@@ -48,7 +48,7 @@ impl MediaPlayer {
                         "repeat",
                         if self.repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat },
                         self.repeat != Repeat::Off,
-                        cx.listener(|this, _, window, cx| this.cycle_repeat(&CycleRepeat, window, cx)),
+                        cx.listener(|this, _, _, cx| this.cycle_repeat(cx)),
                     ))
                     .children(self.render_transition_button(cx)),
             )
@@ -57,8 +57,8 @@ impl MediaPlayer {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(icon_button("prev", Icon::SkipBack, false, cx.listener(|this, _, window, cx| {
-                        this.previous_track(&PreviousTrack, window, cx)
+                    .child(icon_button("prev", Icon::SkipBack, false, cx.listener(|this, _, _, cx| {
+                        this.previous_track(cx)
                     })))
                     .child(
                         div()
@@ -71,11 +71,11 @@ impl MediaPlayer {
                             .bg(Theme::text())
                             .hover(|s| s.bg(gpui::white()))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| this.play_pause(&PlayPause, window, cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.play_pause(cx)))
                             .child(icon(if paused { Icon::Play } else { Icon::Pause }, px(16.), Theme::editor_bg())),
                     )
-                    .child(icon_button("next", Icon::SkipForward, false, cx.listener(|this, _, window, cx| {
-                        this.next_track(&NextTrack, window, cx)
+                    .child(icon_button("next", Icon::SkipForward, false, cx.listener(|this, _, _, cx| {
+                        this.next_track(cx)
                     }))),
             )
             .child(
@@ -89,7 +89,7 @@ impl MediaPlayer {
                         "mute",
                         if self.muted || self.volume == 0.0 { Icon::VolumeMuted } else { Icon::Volume },
                         false,
-                        cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx)),
+                        cx.listener(|this, _, _, cx| this.toggle_mute(cx)),
                     ))
                     .child(
                         slider("volume", shown_volume, volume_bounds, true, self.pointer.drag == Some(Drag::Volume))

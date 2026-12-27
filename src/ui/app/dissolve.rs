@@ -100,8 +100,8 @@ impl MediaPlayer {
     /// Take what is on screen to dissolve from into entry `ix`, with the
     /// dissolve's length, when that dissolves and something is open. A
     /// dissolve already under way ends first.
-    pub(super) fn dissolve_from(&mut self, ix: usize, window: &mut Window) -> Option<(Loaded, f32)> {
-        self.end_dissolve(window);
+    pub(super) fn dissolve_from(&mut self, ix: usize) -> Option<(Loaded, f32)> {
+        self.end_dissolve();
         let secs = self.dissolve_into(ix)?;
         self.shown.player.as_ref()?;
         Some((self.take_installed(), secs))
@@ -109,9 +109,9 @@ impl MediaPlayer {
 
     /// Start dissolving from `from` into what is now on screen. If the new
     /// entry could not be opened, its error shows at once instead.
-    pub(super) fn begin_dissolve(&mut self, (from, secs): (Loaded, f32), window: &mut Window) {
+    pub(super) fn begin_dissolve(&mut self, (from, secs): (Loaded, f32)) {
         if self.shown.player.is_none() {
-            from.release(window);
+            from.release(&mut self.bin);
             return;
         }
         self.transitions.outgoing = Some(Outgoing { loaded: from, secs, started: None, since: Instant::now() });
@@ -119,9 +119,9 @@ impl MediaPlayer {
 
     /// Finish any dissolve now: the outgoing file closes and the new one
     /// plays at full volume.
-    pub(super) fn end_dissolve(&mut self, window: &mut Window) {
+    pub(super) fn end_dissolve(&mut self) {
         if let Some(out) = self.transitions.outgoing.take() {
-            out.loaded.release(window);
+            out.loaded.release(&mut self.bin);
             if let Some(p) = &self.shown.player {
                 p.set_volume(self.volume, self.muted);
             }
@@ -146,17 +146,17 @@ impl MediaPlayer {
     /// got, for the window's own drawing, picks up the outgoing file's
     /// picture, and closes that file once the dissolve is complete. True
     /// while one is under way, so the window redraws.
-    pub(super) fn tick_dissolve(&mut self, window: &mut Window) -> bool {
+    pub(super) fn tick_dissolve(&mut self) -> bool {
         let Some(out) = self.transitions.outgoing.as_mut() else { return false };
         if let Some(id) = out.loaded.player.as_ref().map(|p| p.id())
             && let Some((frame, _)) = self.presenter.pull(id, crate::media::EARLY).frame
             && let Some(old) = out.loaded.frame.replace(frame)
         {
-            old.release(window);
+            self.bin.put(old);
         }
         out.started = self.presenter.fade_started(out.since);
         if self.dissolve_progress().unwrap_or(1.0) >= 1.0 {
-            self.end_dissolve(window);
+            self.end_dissolve();
         }
         true
     }
@@ -211,10 +211,10 @@ impl MediaPlayer {
 
     /// Turn the dissolve on or off for entries without their own length.
     /// Remembered.
-    pub(super) fn set_dissolve(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_dissolve(&mut self, on: bool, cx: &mut Context<Self>) {
         self.transitions.on = on;
         if !on {
-            self.end_dissolve(window);
+            self.end_dissolve();
         }
         cx.notify();
     }

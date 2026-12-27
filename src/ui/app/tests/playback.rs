@@ -105,7 +105,7 @@ fn an_animated_gif_scrubs_in_the_player(cx: &mut gpui::TestAppContext) {
     assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info().duration), Some(1.0), "a timeline, like a video");
 
     // Paused, then scrubbed: the frame on screen follows the seek bar.
-    view.update_in(vcx, |v, window, cx| v.play_pause(&PlayPause, window, cx));
+    view.update_in(vcx, |v, _, cx| v.play_pause(cx));
     for (target, frame) in [(0.65, 3), (0.35, 2), (0.15, 1)] {
         view.update_in(vcx, |v, _, cx| v.seek_to(target, cx));
         tick_until(&view, vcx, &format!("frame {frame} at {target}s"), shows(frame));
@@ -146,9 +146,9 @@ fn stills_show_for_the_set_time_then_the_playlist_moves_on(cx: &mut gpui::TestAp
     assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info().path.clone()), fixture("video_only.mp4"));
 
     // Until skipped: the still stays up.
-    view.update_in(vcx, |v, window, cx| {
+    view.update_in(vcx, |v, _, cx| {
         v.set_still_seconds(0, cx);
-        v.play_index(0, window, cx);
+        v.play_index(0, cx);
     });
     tick_until(&view, vcx, "the still again", |v| v.shown.frame.is_some() && v.tabs.current == Some(0));
     assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info().duration), None);
@@ -173,9 +173,9 @@ fn autoplay_decides_whether_the_playlist_moves_on(cx: &mut gpui::TestAppContext)
     assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(1), "stayed on it");
 
     // Repeat one still loops with autoplay off.
-    view.update_in(vcx, |v, window, cx| {
+    view.update_in(vcx, |v, _, cx| {
         v.repeat = Repeat::One;
-        v.play_index(1, window, cx);
+        v.play_index(1, cx);
     });
     vcx.run_until_parked();
     let started = Instant::now();
@@ -205,7 +205,7 @@ fn the_next_entry_is_preloaded_so_moving_on_is_instant(cx: &mut gpui::TestAppCon
 
     // Nothing comes after the last entry (repeat off), so nothing is
     // preloaded; with autoplay off neither.
-    view.update_in(vcx, |v, window, cx| v.play_index(2, window, cx));
+    view.update_in(vcx, |v, _, cx| v.play_index(2, cx));
     vcx.run_until_parked();
     view.update_in(vcx, |v, window, cx| {
         v.opened_at = Instant::now() - Duration::from_secs(5);
@@ -213,9 +213,9 @@ fn the_next_entry_is_preloaded_so_moving_on_is_instant(cx: &mut gpui::TestAppCon
     });
     vcx.run_until_parked();
     assert!(view.read_with(vcx, |v, _| v.preloaded.is_none() && v.preloading.is_none()));
-    view.update_in(vcx, |v, window, cx| {
+    view.update_in(vcx, |v, _, cx| {
         v.autoplay = false;
-        v.play_index(0, window, cx);
+        v.play_index(0, cx);
     });
     vcx.run_until_parked();
     view.update_in(vcx, |v, window, cx| {

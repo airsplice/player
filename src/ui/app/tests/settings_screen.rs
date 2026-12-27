@@ -55,8 +55,8 @@ fn upscaling_is_a_setting_that_reaches_the_picture(cx: &mut gpui::TestAppContext
 
     // Paused, then switched off: the frame on screen goes back to the
     // source size without playing.
-    view.update_in(vcx, |v, window, cx| {
-        v.play_pause(&PlayPause, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.play_pause(cx);
         v.set_upscaling(false, cx);
     });
     tick_until(&view, vcx, "the paused frame at its own size", |v| v.shown.frame.as_ref().is_some_and(|f| f.size().width.0 as u32 == source.0));

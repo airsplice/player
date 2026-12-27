@@ -30,7 +30,7 @@ fn a_play_command_does_not_wait_for_the_file_and_the_later_of_two_plays(cx: &mut
     // Video only, so no audio device is needed.
     let files = vec![fixture("bframes_h264.mp4"), fixture("video_only.mp4"), fixture("hd_h264.mp4")];
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    let send = |vcx: &mut gpui::VisualTestContext, c: Command| view.update_in(vcx, |v, window, cx| v.remote_command(c, window, cx));
+    let send = |vcx: &mut gpui::VisualTestContext, c: Command| view.update_in(vcx, |v, _, cx| v.remote_command(c, cx));
     tick_until(&view, vcx, "the first file's picture", |v| v.shown.frame.is_some());
 
     // A remote's Play: it comes back at once, with the file not yet open
@@ -75,9 +75,9 @@ fn a_play_command_does_not_wait_for_the_file_and_the_later_of_two_plays(cx: &mut
     });
 
     // Next twice in quick succession moves two entries on.
-    view.update_in(vcx, |v, window, cx| {
-        v.next_track(&NextTrack, window, cx);
-        v.next_track(&NextTrack, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.next_track(cx);
+        v.next_track(cx);
     });
     vcx.run_until_parked();
     assert_eq!(view.read_with(vcx, |v, _| (v.tabs.current, path(v))), (Some(0), Some(fixture("bframes_h264.mp4"))));
@@ -119,7 +119,7 @@ fn the_next_entry_is_preloaded_without_holding_up_the_one_playing(cx: &mut gpui:
         assert!(player.is_paused());
         player.id()
     });
-    view.update_in(vcx, |v, window, cx| v.next_track(&NextTrack, window, cx));
+    view.update_in(vcx, |v, _, cx| v.next_track(cx));
     view.read_with(vcx, |v, _| {
         assert_eq!(v.shown.player.as_ref().map(|p| p.id()), Some(preloaded), "the same open file, there and then");
         assert!(v.opening.is_none() && v.tabs.current == Some(1) && !v.shown.player.as_ref().unwrap().is_paused());

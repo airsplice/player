@@ -59,13 +59,13 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
         let store = store.clone();
         |window, cx| MediaPlayer::new(files, Some(store), window, cx)
     });
-    view.update_in(vcx, |v, window, cx| {
+    view.update_in(vcx, |v, _, cx| {
         v.shown.player.as_mut().unwrap().seek(1.5);
-        v.open_in_new_tab(1, window, cx);
+        v.open_in_new_tab(1, cx);
     });
     vcx.run_until_parked();
-    view.update_in(vcx, |v, window, cx| {
-        v.activate_tab(1, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.activate_tab(1, cx);
         v.shown.player.as_mut().unwrap().seek(0.8);
         v.save_session(true);
     });
@@ -85,9 +85,9 @@ fn open_tabs_are_restored_with_their_positions(cx: &mut gpui::TestAppContext) {
     // Tabs are restored without waiting for their files. Saved again
     // before a file has arrived (a quit straight after launch), a tab is
     // where it was left, not at the start.
-    view.update_in(vcx, |v, window, cx| {
-        v.close_all_tabs(window);
-        v.restore_tabs(&[TabState { path: fixture("video_only.mp4"), position: 1.25 }], Some(0), window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.close_all_tabs();
+        v.restore_tabs(&[TabState { path: fixture("video_only.mp4"), position: 1.25 }], Some(0), cx);
         assert!(v.shown.player.is_none(), "not opened on this thread");
         let saved = v.snapshot(true);
         assert_eq!((saved.position, saved.tabs[0].position, saved.active_tab), (1.25, 1.25, Some(0)));

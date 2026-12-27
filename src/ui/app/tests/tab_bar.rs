@@ -11,7 +11,7 @@ fn tabs_cue_files_in_the_background_and_cut_between_them(cx: &mut gpui::TestAppC
     assert_eq!(view.read_with(cx, |v, _| (v.tabs.open.len(), v.tabs.active)), (1, Some(0)), "the first file opens in a tab");
 
     // Open in a new tab: cued paused in the background, nothing else changes.
-    view.update_in(cx, |v, window, cx| v.open_in_new_tab(1, window, cx));
+    view.update_in(cx, |v, _, cx| v.open_in_new_tab(1, cx));
     // The tab is there at once; its file is opened in the background.
     assert!(view.read_with(cx, |v, _| v.tabs.open.len() == 2 && v.tabs.open[1].parked.is_none() && v.tabs.open[1].opening.is_some()));
     cx.run_until_parked();
@@ -47,7 +47,7 @@ fn tabs_cue_files_in_the_background_and_cut_between_them(cx: &mut gpui::TestAppC
 
     // Cmd+number picks a tab; 9 is the last one; a number past the open
     // tabs does nothing.
-    view.update_in(cx, |v, window, cx| v.open_in_new_tab(0, window, cx));
+    view.update_in(cx, |v, _, cx| v.open_in_new_tab(0, cx));
     cx.run_until_parked();
     cx.simulate_keystrokes("secondary-3");
     assert_eq!(view.read_with(cx, |v, _| v.tabs.active), Some(2));
@@ -82,16 +82,16 @@ fn tabs_stop_at_the_limit_and_the_file_finder_opens_into_them(cx: &mut gpui::Tes
         assert_eq!(v.tabs.open[1].path, fixture("bframes_h264.mp4"));
     });
     for _ in 2..MAX_TABS {
-        view.update_in(cx, |v, window, cx| v.open_in_new_tab(0, window, cx));
+        view.update_in(cx, |v, _, cx| v.open_in_new_tab(0, cx));
     }
     assert_eq!(view.read_with(cx, |v, _| (v.tabs.open.len(), v.notice.is_none())), (MAX_TABS, true));
-    view.update_in(cx, |v, window, cx| v.open_in_new_tab(0, window, cx));
+    view.update_in(cx, |v, _, cx| v.open_in_new_tab(0, cx));
     view.read_with(cx, |v, _| {
         assert_eq!(v.tabs.open.len(), MAX_TABS, "no tab past the limit");
         assert!(v.notice.as_deref().is_some_and(|n| n.contains("close one")), "{:?}", v.notice);
     });
     // Clearing the playlist closes every tab.
-    view.update_in(cx, |v, window, cx| v.clear_playlist(&ClearPlaylist, window, cx));
+    view.update_in(cx, |v, _, cx| v.clear_playlist(cx));
     assert_eq!(view.read_with(cx, |v, _| (v.tabs.open.len(), v.tabs.active, v.shown.player.is_some())), (0, None, false));
 }
 
@@ -103,17 +103,17 @@ fn removing_a_playlist_entry_closes_its_tabs_and_renumbers_the_rest(cx: &mut gpu
         let files = vec![a.clone(), b.clone(), c.clone()];
         |window, cx| MediaPlayer::new(files, None, window, cx)
     });
-    view.update_in(cx, |v, window, cx| {
-        v.open_in_new_tab(2, window, cx);
-        v.open_in_new_tab(1, window, cx);
+    view.update_in(cx, |v, _, cx| {
+        v.open_in_new_tab(2, cx);
+        v.open_in_new_tab(1, cx);
     });
     cx.run_until_parked();
-    view.update_in(cx, |v, window, cx| v.remove_track(1, window, cx));
+    view.update_in(cx, |v, _, cx| v.remove_track(1, cx));
     view.read_with(cx, |v, _| {
         assert_eq!(v.tabs.open.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), vec![a.clone(), c.clone()], "b's tab closed");
         assert_eq!((v.tabs.active, v.tabs.current, v.tabs.open[1].track), (Some(0), Some(0), Some(1)), "c moved up to entry 1");
     });
-    view.update_in(cx, |v, window, cx| v.remove_track(0, window, cx));
+    view.update_in(cx, |v, _, cx| v.remove_track(0, cx));
     view.read_with(cx, |v, _| {
         assert_eq!((v.tabs.open.len(), v.tabs.active, v.tabs.current), (1, Some(0), Some(0)));
         assert_eq!(v.playlist.entries[0], c);
@@ -129,9 +129,9 @@ fn a_tab_shown_or_closed_while_its_file_opens(cx: &mut gpui::TestAppContext) {
     let files = vec![fixture("video_only.mp4"), fixture("bframes_h264.mp4")];
     let (view, cx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
     // Switched to at once, while the first tab plays.
-    view.update_in(cx, |v, window, cx| {
-        v.open_in_new_tab(1, window, cx);
-        v.activate_tab(1, window, cx);
+    view.update_in(cx, |v, _, cx| {
+        v.open_in_new_tab(1, cx);
+        v.activate_tab(1, cx);
         assert!(v.shown.player.is_none(), "not there yet, and the window did not wait");
         assert_eq!((v.tabs.active, v.tabs.current), (Some(1), Some(1)));
     });
@@ -143,9 +143,9 @@ fn a_tab_shown_or_closed_while_its_file_opens(cx: &mut gpui::TestAppContext) {
         assert!(v.tabs.open[1].opening.is_none());
     });
     // Closed before it arrives: nothing is put anywhere.
-    view.update_in(cx, |v, window, cx| {
-        v.open_in_new_tab(0, window, cx);
-        v.close_tab(2, window, cx);
+    view.update_in(cx, |v, _, cx| {
+        v.open_in_new_tab(0, cx);
+        v.close_tab(2, cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
@@ -153,10 +153,10 @@ fn a_tab_shown_or_closed_while_its_file_opens(cx: &mut gpui::TestAppContext) {
         assert_eq!(v.shown.player.as_ref().unwrap().info().path, fixture("bframes_h264.mp4"));
     });
     // Played into while it is on its way: the entry played is what stays.
-    view.update_in(cx, |v, window, cx| {
-        v.open_in_new_tab(0, window, cx);
-        v.activate_tab(2, window, cx);
-        v.play_index(1, window, cx);
+    view.update_in(cx, |v, _, cx| {
+        v.open_in_new_tab(0, cx);
+        v.activate_tab(2, cx);
+        v.play_index(1, cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| {

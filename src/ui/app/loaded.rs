@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui::{RenderImage, Window};
+use gpui::RenderImage;
 
 use crate::media::{Engine, Image};
 use crate::ui::frame::{self, Frame};
@@ -18,21 +18,46 @@ pub(super) struct Loaded {
     pub(super) ended: bool,
 }
 
+/// Pictures no longer shown, for the window to free what it holds for
+/// them (each window uploads the images it draws). The model only puts
+/// them here: it has no window. With no window at all (`None`, as in the
+/// model's tests) there is nothing to free and they are just dropped.
+#[derive(Default)]
+pub(super) struct Bin(Option<Vec<Frame>>);
+
+impl Bin {
+    /// A bin a window empties.
+    pub(super) fn kept() -> Self {
+        Bin(Some(Vec::new()))
+    }
+
+    pub(super) fn put(&mut self, frame: Frame) {
+        if let Some(frames) = self.0.as_mut() {
+            frames.push(frame);
+        }
+    }
+
+    /// What was put in since it was last emptied.
+    pub(super) fn empty(&mut self) -> Vec<Frame> {
+        self.0.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+}
+
 impl Loaded {
-    pub(super) fn release(self, window: &mut Window) {
+    pub(super) fn release(self, bin: &mut Bin) {
         for image in self.frame.into_iter().chain(self.cover.map(Frame::from)) {
-            image.release(window);
+            bin.put(image);
         }
     }
 
     /// Swap in the newest frame its player has decoded, if any, freeing
     /// the one it replaces.
-    pub(super) fn pick_up_frame(&mut self, window: &mut Window) {
+    pub(super) fn pick_up_frame(&mut self, bin: &mut Bin) {
         if let Some(player) = &self.player
             && let Some(frame) = player.take_frame()
             && let Some(old) = self.frame.replace(Frame::new(frame.width, frame.height, frame.picture, Some(player.draw_upscale())))
         {
-            old.release(window);
+            bin.put(old);
         }
     }
 

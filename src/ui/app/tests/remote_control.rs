@@ -11,7 +11,7 @@ fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext)
     // A clip asked for is opened in the background: each command is
     // followed here by letting that finish.
     let send = |vcx: &mut gpui::VisualTestContext, c: Command| {
-        view.update_in(vcx, |v, window, cx| v.remote_command(c, window, cx));
+        view.update_in(vcx, |v, _, cx| v.remote_command(c, cx));
         vcx.run_until_parked();
     };
     let playing = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.shown.player.as_ref().map(|p| !p.is_paused()));
@@ -73,9 +73,9 @@ fn a_remotes_play_mode_decides_how_a_clip_ends(cx: &mut gpui::TestAppContext) {
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
     view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
     let set = |vcx: &mut gpui::VisualTestContext, mode: EndMode| {
-        view.update_in(vcx, |v, window, cx| {
-            v.remote_command(crate::remote::Command::EndMode(mode), window, cx);
-            v.play_index(0, window, cx);
+        view.update_in(vcx, |v, _, cx| {
+            v.remote_command(crate::remote::Command::EndMode(mode), cx);
+            v.play_index(0, cx);
         });
         vcx.run_until_parked();
     };
@@ -102,7 +102,7 @@ fn a_remotes_play_mode_decides_how_a_clip_ends(cx: &mut gpui::TestAppContext) {
     // back on, it moves on again.
     set(vcx, EndMode::Playlist);
     assert!(view.read_with(vcx, |v, _| !v.autoplay));
-    view.update_in(vcx, |v, window, cx| v.toggle_autoplay(&ToggleAutoplay, window, cx));
+    view.update_in(vcx, |v, _, cx| v.toggle_autoplay(cx));
     tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -115,7 +115,7 @@ fn a_remote_turns_autoplay_off(cx: &mut gpui::TestAppContext) {
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
     view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
     let autoplay = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.autoplay);
-    let switch_on = |vcx: &mut gpui::VisualTestContext| view.update_in(vcx, |v, window, cx| v.toggle_autoplay(&ToggleAutoplay, window, cx));
+    let switch_on = |vcx: &mut gpui::VisualTestContext| view.update_in(vcx, |v, _, cx| v.toggle_autoplay(cx));
     assert!(autoplay(vcx), "on by default");
 
     // Switching any remote on turns it off; switching one off leaves it.
@@ -132,9 +132,9 @@ fn a_remote_turns_autoplay_off(cx: &mut gpui::TestAppContext) {
     // anything.
     view.update_in(vcx, |v, _, cx| v.remote_toggle(remote::DMX_ROW, false, cx));
     switch_on(vcx);
-    view.update_in(vcx, |v, window, cx| v.play_index(0, window, cx));
+    view.update_in(vcx, |v, _, cx| v.play_index(0, cx));
     tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
-    view.update_in(vcx, |v, window, cx| v.remote_command(Command::Play(1), window, cx));
+    view.update_in(vcx, |v, _, cx| v.remote_command(Command::Play(1), cx));
     assert!(!autoplay(vcx) && !view.read_with(vcx, |v, _| v.snapshot(false).autoplay), "off, and saved");
     tick_until(&view, vcx, "the slide to end", |v| v.shown.ended);
     assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(0), "stayed on it");
@@ -198,7 +198,7 @@ fn remote_control_is_set_up_in_the_settings(cx: &mut gpui::TestAppContext) {
     // Each channel shows its value as the desk sends it, and a dash
     // once it goes quiet.
     let send = |vcx: &mut gpui::VisualTestContext, e: crate::remote::Event| {
-        view.update_in(vcx, |v, window, cx| v.remote_event(e, window, cx));
+        view.update_in(vcx, |v, _, cx| v.remote_event(e, cx));
         vcx.run_until_parked();
     };
     send(vcx, crate::remote::Event::Levels([0, 7, 20, 128, 0]));
@@ -232,6 +232,6 @@ fn remote_control_is_set_up_in_the_settings(cx: &mut gpui::TestAppContext) {
     assert_eq!((saved.osc, saved.osc_port, saved.dmx_protocol.as_str(), saved.dmx_address), (true, 9001, "sacn", 508));
     assert!(saved.dmx_wide_clip && saved.dmx_control && saved.dmx_volume && !saved.dmx_intensity);
     // Tests never open ports.
-    view.update(vcx, |v, _| v.sync_remote());
+    view.update(vcx, |v, _| v.remote.sync(false));
     assert!(view.read_with(vcx, |v, _| v.remote.running.is_none()));
 }

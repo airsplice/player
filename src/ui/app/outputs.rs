@@ -334,10 +334,10 @@ impl MediaPlayer {
 
     // ---- audio output -------------------------------------------------------
 
-    /// Called every tick; lists the audio outputs every
-    /// [`AUDIO_DEVICE_POLL`] while the settings are open.
+    /// Called every tick while the settings are open; lists the audio
+    /// outputs every [`AUDIO_DEVICE_POLL`].
     pub(super) fn poll_audio_devices(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() && self.audio.due() {
+        if self.audio.due() {
             self.list_audio_devices(cx);
         }
     }
@@ -364,17 +364,17 @@ impl MediaPlayer {
     /// Send sound to the device with stable id `id`, or the system default
     /// for `None`. Remembered. Every open file with sound holds a stream on
     /// the old device, so each is reopened where it was.
-    pub(super) fn set_audio_output(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_audio_output(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         if self.audio.chosen == id {
             return;
         }
         self.audio.chosen = id;
         // An entry being opened is opened again, on the new device.
         if let Some(o) = self.opening.take() {
-            self.request(o.ix, o.autoplay, o.start_at, o.dissolve, window, cx);
+            self.request(o.ix, o.autoplay, o.start_at, o.dissolve, cx);
         }
         self.preloading = None;
-        self.end_dissolve(window);
+        self.end_dissolve();
         // Each is opened in the background and takes over when it is
         // ready; until then the file plays on, on the old device.
         for t in 0..self.tabs.open.len() {
@@ -385,17 +385,17 @@ impl MediaPlayer {
             let loaded = if active { Some(&self.shown) } else { tab.parked.as_ref() };
             if let Some(start_at) = on_its_way {
                 let play = tab.opening.as_ref().is_some_and(|o| o.play);
-                self.open_tab(t, start_at, false, window, cx);
+                self.open_tab(t, start_at, false, cx);
                 if let Some(o) = self.tabs.open[t].opening.as_mut() {
                     o.play = play;
                 }
             } else if let Some(position) = loaded.filter(|l| l.has_sound()).and_then(|l| l.player.as_ref()).map(|p| p.position()) {
-                self.open_tab(t, position, true, window, cx);
+                self.open_tab(t, position, true, cx);
             }
         }
         // Opened again, on the new device, when next wanted.
         if let Some((_, l)) = self.preloaded.take_if(|(_, l)| l.has_sound()) {
-            l.release(window);
+            l.release(&mut self.bin);
         }
         cx.notify();
     }
@@ -411,12 +411,12 @@ impl MediaPlayer {
     }
 
     /// Choose audio output `ix` from the list, and close it.
-    pub(super) fn pick_audio(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_audio(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.settings.as_mut() {
             s.audio_menu = None;
         }
         if let Some((id, _)) = self.audio.choices().into_iter().nth(ix) {
-            self.set_audio_output(id, window, cx);
+            self.set_audio_output(id, cx);
         }
         cx.notify();
     }

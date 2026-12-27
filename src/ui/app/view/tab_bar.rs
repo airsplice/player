@@ -37,7 +37,7 @@ impl MediaPlayer {
                 .cursor_pointer()
                 .when(active, |el| el.bg(Theme::tab_active_bg()).text_color(Theme::text()))
                 .when(!active, |el| el.text_color(Theme::text_muted()).hover(|s| s.bg(Theme::hover())))
-                .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(ix, window, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.activate_tab(ix, cx)))
                 .child(icon(glyph, px(14.), if playing { Theme::accent() } else { Theme::text_muted() }))
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(self.playlist.display_name(&tab.path)))
                 .child(
@@ -45,9 +45,9 @@ impl MediaPlayer {
                         ("tab-close", ix),
                         Icon::Close,
                         false,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.close_tab(ix, window, cx);
+                            this.close_tab(ix, cx);
                         }),
                     )),
                 )

@@ -183,7 +183,7 @@ impl RemoteState {
     /// the ports are free. This only hands them over and, on a later
     /// call, takes the new ones in. One restart runs at a time: settings
     /// changed again meanwhile are acted on when it is done.
-    fn sync(&mut self, typing: bool) -> bool {
+    pub(super) fn sync(&mut self, typing: bool) -> bool {
         let mut arrived = false;
         if let Some((config, started)) = self.starting.take() {
             match started.try_recv() {
@@ -309,34 +309,26 @@ impl MediaPlayer {
     /// not tests, so tests open no network ports.
     pub fn enable_remote(&mut self) {
         self.remote.enabled = true;
-        let _ = self.sync_remote();
+        let _ = self.remote.sync(false);
     }
 
-    /// Restart the listeners when their settings have changed; not while
-    /// a number is being typed into them, so a half-typed port is never
-    /// opened.
-    pub(super) fn sync_remote(&mut self) -> bool {
-        let typing = self.settings.as_ref().is_some_and(|s| s.typed.is_some() && s.selected != settings::STILL_ROW);
-        self.remote.sync(typing)
-    }
-
-    pub(super) fn remote_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remote_event(&mut self, event: Event, cx: &mut Context<Self>) {
         if let Some(command) = self.remote.receive(event) {
-            self.remote_command(command, window, cx);
+            self.remote_command(command, cx);
         }
         cx.notify();
     }
     /// Carry out what a remote sent. Any command turns autoplay off
     /// again: the remote says when the next entry plays, even after it
     /// was switched back on by hand.
-    pub(super) fn remote_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remote_command(&mut self, command: Command, cx: &mut Context<Self>) {
         log::info!(target: "airsplice_player::remote", "{command:?}");
         self.autoplay = false;
         let playing = self.shown.player.as_ref().is_some_and(|p| !p.is_paused()) && !self.shown.ended;
         match command {
             Command::Play(n) => {
                 if n >= 1 && n <= self.playlist.entries.len() {
-                    self.play_index(n - 1, window, cx);
+                    self.play_index(n - 1, cx);
                 } else {
                     let len = self.playlist.entries.len();
                     let has = if len == 1 { "1 entry".to_string() } else { format!("{len} entries") };
@@ -351,17 +343,17 @@ impl MediaPlayer {
                     o.autoplay = command == Command::Resume;
                 }
             }
-            Command::Pause if playing => self.play_pause(&PlayPause, window, cx),
-            Command::Resume if !playing => self.play_pause(&PlayPause, window, cx),
+            Command::Pause if playing => self.play_pause(cx),
+            Command::Resume if !playing => self.play_pause(cx),
             Command::Pause | Command::Resume => {}
             Command::Stop => {
                 self.opening = None;
                 if self.tabs.active.is_some() {
-                    self.stop(&Stop, window, cx);
+                    self.stop(cx);
                 }
             }
-            Command::Next => self.next_track(&NextTrack, window, cx),
-            Command::Previous => self.previous_track(&PreviousTrack, window, cx),
+            Command::Next => self.next_track(cx),
+            Command::Previous => self.previous_track(cx),
             Command::EndMode(mode) => self.remote.end_mode = mode,
             Command::Intensity(level) => self.remote.intensity = level.clamp(0.0, 1.0),
             Command::Volume(level) => self.set_volume(level, cx),

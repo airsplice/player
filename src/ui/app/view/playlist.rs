@@ -46,7 +46,7 @@ impl MediaPlayer {
                             .text_color(if self.autoplay { Theme::accent() } else { Theme::text_placeholder() })
                             .when(self.autoplay, |el| el.bg(Theme::selected()))
                             .hover(|s| s.bg(Theme::hover()))
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_autoplay(&ToggleAutoplay, window, cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_autoplay(cx)))
                             .child("Autoplay"),
                     )
                     .child(icon_button("pl-add", Icon::Plus, false, cx.listener(|this, _, window, cx| {
@@ -142,11 +142,11 @@ impl MediaPlayer {
                         .when(active, |el| el.bg(Theme::selected()))
                         .hover(|s| s.bg(Theme::hover()))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                             if e.modifiers().secondary() {
-                                this.open_in_new_tab(ix, window, cx);
+                                this.open_in_new_tab(ix, cx);
                             } else {
-                                this.play_index(ix, window, cx);
+                                this.play_index(ix, cx);
                             }
                         }))
                         .child(icon(row_icon, px(14.), if active { Theme::accent() } else { Theme::text_muted() }))
@@ -201,13 +201,13 @@ impl MediaPlayer {
                                 .flex()
                                 .invisible()
                                 .group_hover("track", |s| s.visible())
-                                .child(icon_button(("new-tab", ix), Icon::Plus, false, cx.listener(move |this, _, window, cx| {
+                                .child(icon_button(("new-tab", ix), Icon::Plus, false, cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.open_in_new_tab(ix, window, cx);
+                                    this.open_in_new_tab(ix, cx);
                                 })))
-                                .child(icon_button(("remove", ix), Icon::Close, false, cx.listener(move |this, _, window, cx| {
+                                .child(icon_button(("remove", ix), Icon::Close, false, cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.remove_track(ix, window, cx);
+                                    this.remove_track(ix, cx);
                                 }))),
                         )
                         .into_any_element()

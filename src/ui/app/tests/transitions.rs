@@ -7,8 +7,8 @@ fn picking_an_entry_dissolves_into_it_with_both_playing(cx: &mut gpui::TestAppCo
     cx.update(bind_keys);
     let files = vec![fixture("h264_aac.mp4"), fixture("vp8_opus.webm")];
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, window, cx| {
-        v.set_dissolve(true, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.set_dissolve(true, cx);
         v.set_dissolve_secs(0.5, cx);
     });
     tick_until(&view, vcx, "the first video", |v| v.shown.frame.is_some());
@@ -69,7 +69,7 @@ fn picking_an_entry_dissolves_into_it_with_both_playing(cx: &mut gpui::TestAppCo
     });
 
     // Off: picking an entry cuts.
-    view.update_in(vcx, |v, window, cx| v.set_dissolve(false, window, cx));
+    view.update_in(vcx, |v, _, cx| v.set_dissolve(false, cx));
     vcx.simulate_keystrokes("n");
     assert!(view.read_with(vcx, |v, _| v.transitions.outgoing.is_none() && v.tabs.current == Some(1)));
 }
@@ -79,9 +79,9 @@ fn autoplay_starts_the_dissolve_before_the_entry_ends(cx: &mut gpui::TestAppCont
     cx.update(bind_keys);
     let (dir, files) = slides("dissolve-autoplay");
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, window, cx| {
+    view.update_in(vcx, |v, _, cx| {
         v.set_still_seconds(2, cx);
-        v.set_dissolve(true, window, cx);
+        v.set_dissolve(true, cx);
         v.set_dissolve_secs(0.5, cx);
     });
     tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
@@ -132,7 +132,7 @@ fn each_clips_transition_is_set_from_the_button_beside_repeat(cx: &mut gpui::Tes
     cx.update(bind_keys);
     let (dir, files) = slides("transition-button");
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, window, cx| v.play_index(1, window, cx));
+    view.update_in(vcx, |v, _, cx| v.play_index(1, cx));
     let click = |vcx: &mut gpui::VisualTestContext, what: &'static str| {
         vcx.run_until_parked();
         let b = vcx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}"));
@@ -182,8 +182,8 @@ fn each_clips_transition_is_set_from_the_button_beside_repeat(cx: &mut gpui::Tes
 
     // Nothing on screen: no button. (Checked on the view: GPUI's test
     // map of drawn elements keeps entries from earlier frames.)
-    view.update_in(vcx, |v, window, cx| {
-        v.close_active_tab(&CloseTab, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.close_active_tab(cx);
         assert!(v.render_transition_button(cx).is_none());
     });
     let _ = std::fs::remove_dir_all(dir);

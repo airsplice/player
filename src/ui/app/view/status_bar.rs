@@ -39,8 +39,8 @@ impl MediaPlayer {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    .child(icon_button("sb-playlist", Icon::PanelLeft, self.sidebar_open, cx.listener(|this, _, window, cx| {
-                        this.toggle_sidebar(&ToggleSidebar, window, cx)
+                    .child(icon_button("sb-playlist", Icon::PanelLeft, self.sidebar_open, cx.listener(|this, _, _, cx| {
+                        this.toggle_sidebar(cx)
                     })))
                     .child(div().text_color(Theme::text()).child(state))
                     .when_some(summary, |el, s| el.child(div().overflow_hidden().whitespace_nowrap().child(s)))
@@ -84,8 +84,8 @@ impl MediaPlayer {
                             this.open_settings(&OpenSettings, window, cx)
                         }))),
                     )
-                    .child(icon_button("sb-info", Icon::PanelRight, self.info_open, cx.listener(|this, _, window, cx| {
-                        this.toggle_info(&ToggleInfoPanel, window, cx)
+                    .child(icon_button("sb-info", Icon::PanelRight, self.info_open, cx.listener(|this, _, _, cx| {
+                        this.toggle_info(cx)
                     }))),
             )
             .into_any_element()

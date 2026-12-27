@@ -54,7 +54,7 @@ pub use actions::*;
 use autosave::Autosave;
 use dissolve::Transitions;
 use frame_stats::FrameStats;
-use loaded::Loaded;
+use loaded::{Bin, Loaded};
 use opening::{OpenSpec, Opening};
 use pacing::Pacing;
 use crate::ui::frame::Frame;
@@ -68,6 +68,19 @@ use settings::{SETTINGS_CONTEXT, SettingsScreen, SettingsTab};
 
 /// How often the info panel's level meters redraw while sound plays.
 const METER_INTERVAL: Duration = Duration::from_millis(33);
+
+/// What the window tells the model at each tick.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stage {
+    /// The largest window the picture is shown in (the main window or an
+    /// output window), in physical pixels.
+    pub(crate) largest: (u32, u32),
+    /// The settings are open, so the sound devices are listed.
+    pub(crate) settings_open: bool,
+    /// A number is being typed into the remote settings: the listeners
+    /// are not restarted on a half-typed port.
+    pub(crate) typing: bool,
+}
 
 /// The main window's view: owns the models and coordinates between them.
 pub struct MediaPlayer {
@@ -141,6 +154,10 @@ pub struct MediaPlayer {
     /// What opens a file as an engine: `media::engine::player` in the
     /// app. Tests put in an opener of fakes.
     opener: Opener,
+    /// Pictures no longer shown, for the window to free.
+    bin: Bin,
+    /// The window's title as last set.
+    title: Option<String>,
     /// The file on screen: the active tab's playback state.
     shown: Loaded,
     volume: f32,
@@ -197,11 +214,11 @@ impl MediaPlayer {
         // still waiting in it, so however much arrived while this thread
         // was busy, only the last clip asked for is opened.
         let (remote_tx, remote_rx) = crate::remote::events();
-        let remote_events = cx.spawn_in(window, async move |this, cx| {
+        let remote_events = cx.spawn(async move |this, cx| {
             while let Some(events) = remote_rx.recv().await {
-                let carried_out = this.update_in(cx, |this, window, cx| {
+                let carried_out = this.update(cx, |this, cx| {
                     for event in events {
-                        this.remote_event(event, window, cx);
+                        this.remote_event(event, cx);
                     }
                 });
                 if carried_out.is_err() {
@@ -255,6 +272,8 @@ impl MediaPlayer {
             sharing,
             presenter,
             opener: crate::media::engine::player(),
+            bin: Bin::kept(),
+            title: None,
             shown: Loaded::default(),
             volume: session.volume,
             muted: session.muted,
@@ -290,9 +309,9 @@ impl MediaPlayer {
             this.playlist.folders.set(session.folders);
             this.probe_new(cx);
             if !session.tabs.is_empty() {
-                this.restore_tabs(&session.tabs, session.active_tab, window, cx);
+                this.restore_tabs(&session.tabs, session.active_tab, cx);
             } else if let Some(ix) = session.current {
-                this.open_index(ix, false, session.position, window, cx);
+                this.open_index(ix, false, session.position, cx);
             }
             this.autosave.saved = Some(this.snapshot(false));
             // Kept in the playlist (a drive not plugged in yet), and said.
@@ -302,7 +321,7 @@ impl MediaPlayer {
                 n => this.notice = Some(format!("{n} playlist entries not found")),
             }
         } else {
-            this.add_paths(&files, window, cx);
+            this.add_paths(&files, cx);
         }
         this
     }
@@ -352,14 +371,14 @@ impl MediaPlayer {
         for event in os.poll() {
             let paused = self.shown.player.as_ref().is_none_or(|p| p.is_paused() || self.shown.ended);
             match event {
-                E::Toggle => self.play_pause(&PlayPause, window, cx),
-                E::Play if paused => self.play_pause(&PlayPause, window, cx),
-                E::Pause if !paused => self.play_pause(&PlayPause, window, cx),
-                E::Next => self.next_track(&NextTrack, window, cx),
-                E::Previous => self.previous_track(&PreviousTrack, window, cx),
-                E::Stop => self.stop(&Stop, window, cx),
-                E::Seek(SeekDirection::Forward) => self.seek_forward(&SeekForward, window, cx),
-                E::Seek(SeekDirection::Backward) => self.seek_backward(&SeekBackward, window, cx),
+                E::Toggle => self.play_pause(cx),
+                E::Play if paused => self.play_pause(cx),
+                E::Pause if !paused => self.play_pause(cx),
+                E::Next => self.next_track(cx),
+                E::Previous => self.previous_track(cx),
+                E::Stop => self.stop(cx),
+                E::Seek(SeekDirection::Forward) => self.seek_forward(cx),
+                E::Seek(SeekDirection::Backward) => self.seek_backward(cx),
                 E::SeekBy(dir, by) => {
                     if let Some(pos) = self.shown.player.as_ref().map(|p| p.position()) {
                         let delta = by.as_secs_f64() * if dir == SeekDirection::Forward { 1.0 } else { -1.0 };
@@ -484,11 +503,43 @@ impl MediaPlayer {
         }
     }
 
+    /// The window's part of a tick: the output windows, the system's
+    /// media keys, the size the picture is shown at, and asking for the
+    /// display's next refresh while video plays. The rest is the model's
+    /// (`advance`).
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(scan) = self.playlist.folders.poll() {
-            self.apply_scan(scan, window, cx);
-        }
         self.poll_output(window, cx);
+        self.sync_os_media(window, cx);
+        // Video is never shown larger than the biggest window showing it:
+        // decoders that convert on the CPU skip pixels nobody would see,
+        // and upscaling stops there.
+        let size = window.viewport_size();
+        let scale = window.scale_factor();
+        let main = ((f32::from(size.width) * scale) as u32, (f32::from(size.height) * scale) as u32);
+        let largest = if self.outputs.largest.0 as u64 * self.outputs.largest.1 as u64 > main.0 as u64 * main.1 as u64 { self.outputs.largest } else { main };
+        let typing = self.settings.as_ref().is_some_and(|s| s.typed.is_some() && s.selected != settings::STILL_ROW);
+        let stage = Stage { largest, settings_open: self.settings.is_some(), typing };
+        // The presenter's thread takes each frame as its time comes and
+        // feeds the outputs. The window shows what it took: while video
+        // plays, the one that suits each refresh of the display; the
+        // model's tick when that is not happening (paused, or a window
+        // nobody can see).
+        if self.advance(stage, cx) {
+            self.await_refresh(window, cx);
+        }
+        self.sync_window(window);
+    }
+
+    /// The model's tick: what is on air is handed to the presenter and
+    /// what it has done is taken in, a followed folder's rescan joins the
+    /// playlist, the session is saved, the next entry is preloaded, and
+    /// an entry that has ended is acted on. Needs no window: `stage` says
+    /// what the window knows. True while video is playing, when the
+    /// window takes its frames at each refresh of the display.
+    fn advance(&mut self, stage: Stage, cx: &mut Context<Self>) -> bool {
+        if let Some(scan) = self.playlist.folders.poll() {
+            self.apply_scan(scan, cx);
+        }
         if self.sharing.poll() {
             cx.notify();
         }
@@ -502,20 +553,21 @@ impl MediaPlayer {
             }
             cx.notify();
         }
-        self.poll_audio_devices(cx);
+        if stage.settings_open {
+            self.poll_audio_devices(cx);
+        }
         self.save_in_background(cx);
-        self.sync_os_media(window, cx);
-        if self.sync_remote() {
+        if self.remote.sync(stage.typing) {
             cx.notify();
         }
         // Background tabs are paused; this picks up the frame each one is
         // cued on, so switching to it shows a picture at once.
-        self.preload_next(window, cx);
+        self.preload_next(cx);
         let preloaded = self.preloaded.as_mut().map(|(_, l)| l);
         for loaded in self.tabs.open.iter_mut().filter_map(|t| t.parked.as_mut()).chain(preloaded) {
-            loaded.pick_up_frame(window);
+            loaded.pick_up_frame(&mut self.bin);
         }
-        if self.tick_dissolve(window) {
+        if self.tick_dissolve() {
             cx.notify();
         }
         if self.shown.player.is_none() {
@@ -523,15 +575,9 @@ impl MediaPlayer {
                 cx.notify();
             }
             self.publish();
-            return;
+            return false;
         }
-        // Video is never shown larger than the biggest window showing it:
-        // decoders that convert on the CPU skip pixels nobody would see,
-        // and upscaling stops there.
-        let size = window.viewport_size();
-        let scale = window.scale_factor();
-        let main = ((f32::from(size.width) * scale) as u32, (f32::from(size.height) * scale) as u32);
-        let mut limit = if self.outputs.largest.0 as u64 * self.outputs.largest.1 as u64 > main.0 as u64 * main.1 as u64 { self.outputs.largest } else { main };
+        let mut limit = stage.largest;
         // Outputs to other apps take the picture at their canvas size.
         if self.sharing.running() && self.sharing.size.0 as u64 * self.sharing.size.1 as u64 > limit.0 as u64 * limit.1 as u64 {
             limit = self.sharing.size;
@@ -541,19 +587,11 @@ impl MediaPlayer {
             self.limit_changed = Instant::now();
         }
         self.refresh_paused_frame();
-        let Some(player) = &self.shown.player else { return };
+        let Some(player) = &self.shown.player else { return false };
         player.set_output_limit(limit.0, limit.1);
-        // The presenter's thread takes each frame as its time comes and
-        // feeds the outputs. The window shows what it took: while video
-        // plays, the one that suits each refresh of the display; this
-        // timer when that is not happening (paused, or a window nobody
-        // can see).
         let playing_video = !player.is_paused() && player.info().video.is_some();
-        if playing_video {
-            self.await_refresh(window, cx);
-        }
-        let mut changed = !(playing_video && self.pacing.live(Instant::now())) && self.take_frame(window, false);
-        let Some(player) = &self.shown.player else { return };
+        let mut changed = !(playing_video && self.pacing.live(Instant::now())) && self.take_frame(false);
+        let Some(player) = &self.shown.player else { return false };
         changed |= self.stats.close_window_if_due(player.as_ref(), &mut self.pacing);
         let position = player.position();
         // The clock and seek bar move every 40 ms. The info panel's level
@@ -595,19 +633,20 @@ impl MediaPlayer {
         } else if self.opening.is_none() && (finished || self.dissolve_due()) {
             // Not while an entry asked for is being opened: that is what
             // plays next, whatever the playlist would move on to.
-            self.on_track_end(window, cx);
+            self.on_track_end(cx);
             changed = true;
         }
         self.publish();
         if changed {
             cx.notify();
         }
+        playing_video
     }
 
     /// Show the newest frame the presenter has taken from the file on
     /// screen that is due, if it is a new one: due by the usual margin,
     /// or, `paced`, by the one that suits this refresh of the display.
-    fn take_frame(&mut self, window: &mut Window, paced: bool) -> bool {
+    fn take_frame(&mut self, paced: bool) -> bool {
         let Some(player) = &self.shown.player else { return false };
         let pulled = self.presenter.pull(player.id(), if paced { self.pacing.early() } else { crate::media::EARLY });
         if paced {
@@ -615,7 +654,7 @@ impl MediaPlayer {
         }
         let Some((frame, generation)) = pulled.frame else { return false };
         if let Some(old) = self.shown.frame.replace(frame) {
-            old.release(window);
+            self.bin.put(old);
         }
         self.stats.frame_taken(generation, player.is_paused());
         true
@@ -641,7 +680,7 @@ impl MediaPlayer {
         if !self.shown.player.as_ref().is_some_and(|p| !p.is_paused() && p.info().video.is_some()) {
             return;
         }
-        if self.take_frame(window, true) {
+        if self.take_frame(true) {
             cx.notify();
         }
         self.await_refresh(window, cx);
@@ -663,7 +702,7 @@ impl MediaPlayer {
     /// a while to decode). Dropped when the upcoming entry changes. It is
     /// opened on a background thread and taken in when it is ready, so
     /// neither the window nor what is playing waits for it.
-    fn preload_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn preload_next(&mut self, cx: &mut Context<Self>) {
         let want = self.upcoming().and_then(|ix| self.playlist.entries.get(ix).cloned());
         if self.preloaded.as_ref().map(|(p, _)| p) == want.as_ref() {
             return;
@@ -674,7 +713,7 @@ impl MediaPlayer {
             return;
         }
         if let Some((_, l)) = self.preloaded.take() {
-            l.release(window);
+            l.release(&mut self.bin);
         }
         let Some(path) = want else {
             self.preloading = None;
@@ -688,16 +727,16 @@ impl MediaPlayer {
         let spec = self.open_spec(&path, 0.0, true);
         self.preloading = Some((path, seq));
         let opened = cx.background_executor().spawn(async move { spec.open() });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let loaded = opened.await;
-            let _ = this.update_in(cx, |this, window, _| this.preload_opened(seq, loaded, window));
+            let _ = this.update(cx, |this, _| this.preload_opened(seq, loaded));
         })
         .detach();
     }
 
     /// The entry opened for `preloaded` is ready: kept if it is still the
     /// one that comes next.
-    fn preload_opened(&mut self, seq: u64, mut loaded: Loaded, window: &mut Window) {
+    fn preload_opened(&mut self, seq: u64, mut loaded: Loaded) {
         let Some((path, _)) = self.preloading.take_if(|(_, s)| *s == seq) else { return };
         let want = self.upcoming().and_then(|ix| self.playlist.entries.get(ix));
         if want != Some(&path) {
@@ -709,7 +748,7 @@ impl MediaPlayer {
             p.set_still_duration(self.still_duration());
         }
         if let Some((_, old)) = self.preloaded.replace((path, loaded)) {
-            old.release(window);
+            old.release(&mut self.bin);
         }
     }
 
@@ -718,7 +757,7 @@ impl MediaPlayer {
         cx.notify();
     }
 
-    fn on_track_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_track_end(&mut self, cx: &mut Context<Self>) {
         // A remote's play mode comes before the playlist's.
         match self.remote.end_mode {
             EndMode::Playlist => {}
@@ -736,7 +775,7 @@ impl MediaPlayer {
                 return;
             }
             EndMode::Black => {
-                self.stop(&Stop, window, cx);
+                self.stop(cx);
                 return;
             }
         }
@@ -757,8 +796,8 @@ impl MediaPlayer {
         };
         match self.repeat {
             Repeat::One => {}
-            Repeat::All => self.play_index((ix + 1) % len, window, cx),
-            Repeat::Off if ix + 1 < len => self.play_index(ix + 1, window, cx),
+            Repeat::All => self.play_index((ix + 1) % len, cx),
+            Repeat::Off if ix + 1 < len => self.play_index(ix + 1, cx),
             Repeat::Off => {
                 self.shown.ended = true;
                 if let Some(p) = self.shown.player.as_mut() {
@@ -770,14 +809,14 @@ impl MediaPlayer {
 
     /// Play playlist entry `ix` from its start, dissolving into it if it
     /// dissolves.
-    fn play_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.request(ix, true, 0.0, true, window, cx);
+    fn play_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.request(ix, true, 0.0, true, cx);
     }
 
     /// Open playlist entry `ix` in the active tab (a new one if none is
     /// open), replacing what it showed: a cut.
-    fn open_index(&mut self, ix: usize, autoplay: bool, start_at: f64, window: &mut Window, cx: &mut Context<Self>) {
-        self.request(ix, autoplay, start_at, false, window, cx);
+    fn open_index(&mut self, ix: usize, autoplay: bool, start_at: f64, cx: &mut Context<Self>) {
+        self.request(ix, autoplay, start_at, false, cx);
     }
 
     /// Put playlist entry `ix` on screen. The entry preloaded is taken
@@ -786,7 +825,7 @@ impl MediaPlayer {
     /// device can take a while), and what is on screen plays on until it
     /// is ready. Asked again before then, the later entry is the one that
     /// plays: the earlier one is dropped when it arrives.
-    fn request(&mut self, ix: usize, autoplay: bool, start_at: f64, dissolve: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn request(&mut self, ix: usize, autoplay: bool, start_at: f64, dissolve: bool, cx: &mut Context<Self>) {
         let Some(path) = self.playlist.entries.get(ix).cloned() else { return };
         // Now, not when the file arrives: a notice about what happens
         // next must outlast it.
@@ -796,7 +835,7 @@ impl MediaPlayer {
         {
             // Already open and cued: taken over instead of opening again.
             self.opening = None;
-            self.show_opened(ix, path, loaded, autoplay, dissolve, window, cx);
+            self.show_opened(ix, path, loaded, autoplay, dissolve, cx);
             return;
         }
         // The same entry asked for twice: the open under way serves both.
@@ -809,9 +848,9 @@ impl MediaPlayer {
         let spec = self.open_spec(&path, start_at, false);
         self.opening = Some(Opening { seq, ix, path, autoplay, start_at, dissolve });
         let opened = cx.background_executor().spawn(async move { spec.open() });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let loaded = opened.await;
-            let _ = this.update_in(cx, |this, window, cx| this.opened(seq, loaded, window, cx));
+            let _ = this.update(cx, |this, cx| this.opened(seq, loaded, cx));
         })
         .detach();
         cx.notify();
@@ -819,26 +858,26 @@ impl MediaPlayer {
 
     /// An entry asked for has been opened. It goes on screen unless
     /// another was asked for since, or it has left the playlist.
-    fn opened(&mut self, seq: u64, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+    fn opened(&mut self, seq: u64, loaded: Loaded, cx: &mut Context<Self>) {
         let Some(o) = self.opening.take_if(|o| o.seq == seq) else { return };
         // The playlist may have changed while it opened; the entry kept
         // its place in it (`entry_removed`, `entry_inserted`).
         if self.playlist.entries.get(o.ix) != Some(&o.path) {
             return;
         }
-        self.show_opened(o.ix, o.path, loaded, o.autoplay, o.dissolve, window, cx);
+        self.show_opened(o.ix, o.path, loaded, o.autoplay, o.dissolve, cx);
     }
 
     /// Put `loaded`, playlist entry `ix` opened and paused, on screen in
     /// the active tab (a new one if none is open) in place of what it
     /// showed, dissolving from that if `dissolve` and the entry dissolves.
     #[allow(clippy::too_many_arguments)]
-    fn show_opened(&mut self, ix: usize, path: PathBuf, mut loaded: Loaded, autoplay: bool, dissolve: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_dissolve(window);
+    fn show_opened(&mut self, ix: usize, path: PathBuf, mut loaded: Loaded, autoplay: bool, dissolve: bool, cx: &mut Context<Self>) {
+        self.end_dissolve();
         // One change for the presenter, from the old file to the new.
         self.presenter.hold();
-        let from = if dissolve { self.dissolve_from(ix, window) } else { None };
-        self.unload(window);
+        let from = if dissolve { self.dissolve_from(ix) } else { None };
+        self.unload();
         self.transitions.fading_in = from.is_some();
         if let Some(player) = loaded.player.as_mut() {
             // As the settings are now, whenever it was opened.
@@ -866,9 +905,8 @@ impl MediaPlayer {
                 self.tabs.active = Some(self.tabs.open.len() - 1);
             }
         }
-        self.update_title(window);
         if let Some(from) = from {
-            self.begin_dissolve(from, window);
+            self.begin_dissolve(from);
         }
         self.publish();
         cx.notify();
@@ -898,16 +936,16 @@ impl MediaPlayer {
     /// take a while, and neither the window nor what is playing waits.
     /// `reopen`, when a file is already open in the tab and this takes
     /// its place.
-    fn open_tab(&mut self, t: usize, start_at: f64, reopen: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_tab(&mut self, t: usize, start_at: f64, reopen: bool, cx: &mut Context<Self>) {
         let Some(path) = self.tabs.open.get(t).map(|tab| tab.path.clone()) else { return };
         self.opens += 1;
         let seq = self.opens;
         let spec = self.open_spec(&path, start_at, true);
         self.tabs.open[t].opening = Some(TabOpening { seq, start_at, reopen, play: false });
         let opened = cx.background_executor().spawn(async move { spec.open() });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let loaded = opened.await;
-            let _ = this.update_in(cx, |this, window, cx| this.tab_opened(seq, loaded, window, cx));
+            let _ = this.update(cx, |this, cx| this.tab_opened(seq, loaded, cx));
         })
         .detach();
     }
@@ -915,9 +953,9 @@ impl MediaPlayer {
     /// A tab's file has been opened. It goes into its tab, on screen if
     /// that is the active one, unless the tab has closed or moved on to
     /// another file since.
-    fn tab_opened(&mut self, seq: u64, mut new: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+    fn tab_opened(&mut self, seq: u64, mut new: Loaded, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.open.iter().position(|tab| tab.opening.as_ref().is_some_and(|o| o.seq == seq)) else {
-            new.release(window);
+            new.release(&mut self.bin);
             return;
         };
         let Some(opening) = self.tabs.open[t].opening.take() else { return };
@@ -935,18 +973,18 @@ impl MediaPlayer {
             {
                 p.seek(at);
             }
-            self.tabs.open[t].parked = Some(Self::in_place_of(old, new, window));
+            self.tabs.open[t].parked = Some(self.in_place_of(old, new));
             cx.notify();
             return;
         }
         // The tab is on screen: one change for the presenter, from what
         // it showed (the file this replaces, or nothing yet) to this.
-        self.end_dissolve(window);
+        self.end_dissolve();
         self.presenter.hold();
         let old = self.take_installed();
         // Where the file it replaces has got to by now, and whether it plays.
         let was = old.player.as_ref().filter(|_| opening.reopen).map(|p| (p.position(), p.is_paused()));
-        let mut new = Self::in_place_of(old, new, window);
+        let mut new = self.in_place_of(old, new);
         if let Some(p) = new.player.as_mut() {
             p.set_background(false);
             p.set_volume(self.volume, self.muted);
@@ -962,23 +1000,22 @@ impl MediaPlayer {
         }
         self.install(new);
         self.opened_at = Instant::now();
-        self.update_title(window);
         self.publish();
         cx.notify();
     }
 
     /// `new`, just opened, in place of `old` in a tab: whether it had
     /// ended stays, and `old`'s picture stays up until `new` decodes one.
-    fn in_place_of(old: Loaded, mut new: Loaded, window: &mut Window) -> Loaded {
+    fn in_place_of(&mut self, old: Loaded, mut new: Loaded) -> Loaded {
         // If it could not open, its error says why.
         if new.player.is_some() {
             new.ended = old.ended;
         }
         if let Some(frame) = std::mem::replace(&mut new.frame, old.frame) {
-            frame.release(window);
+            self.bin.put(frame);
         }
         if let Some(cover) = old.cover {
-            let _ = window.drop_image(cover);
+            self.bin.put(Frame::from(cover));
         }
         new
     }
@@ -1003,10 +1040,25 @@ impl MediaPlayer {
         std::mem::take(&mut self.shown)
     }
 
-    fn update_title(&self, window: &mut Window) {
+    /// What the window is called: after the file on screen.
+    fn title(&self) -> String {
         match &self.shown.player {
-            Some(p) => window.set_window_title(&format!("{} - Airsplice Player", p.info().title)),
-            None => window.set_window_title("Airsplice Player"),
+            Some(p) => format!("{} - Airsplice Player", p.info().title),
+            None => "Airsplice Player".to_string(),
+        }
+    }
+
+    /// Bring the window in line with the model: its title follows the
+    /// file on screen, and what it holds for pictures no longer shown is
+    /// freed.
+    fn sync_window(&mut self, window: &mut Window) {
+        let title = self.title();
+        if self.title.as_ref() != Some(&title) {
+            window.set_window_title(&title);
+            self.title = Some(title);
+        }
+        for frame in self.bin.empty() {
+            frame.release(window);
         }
     }
 
@@ -1014,10 +1066,10 @@ impl MediaPlayer {
 
     /// Open playlist entry `ix` in a new background tab, paused on its first
     /// frame, without leaving the current one.
-    fn open_in_new_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_in_new_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(path) = self.playlist.entries.get(ix).cloned() else { return };
         if self.tabs.active.is_none() {
-            self.open_index(ix, false, 0.0, window, cx);
+            self.open_index(ix, false, 0.0, cx);
             return;
         }
         if self.tabs.is_full() {
@@ -1026,23 +1078,23 @@ impl MediaPlayer {
             return;
         }
         self.tabs.open.push(Tab { path, track: Some(ix), parked: None, opening: None });
-        self.open_tab(self.tabs.open.len() - 1, 0.0, false, window, cx);
+        self.open_tab(self.tabs.open.len() - 1, 0.0, false, cx);
         self.notice = None;
         cx.notify();
     }
 
     /// Show tab `ix`. If the tab being left was playing, the new one starts
     /// playing (a cut); the old one pauses where it was.
-    fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.tabs.open.len() || self.tabs.active == Some(ix) {
             return;
         }
         // A tab switch is a cut: any dissolve finishes first.
-        self.end_dissolve(window);
+        self.end_dissolve();
         // The tab being left keeps the newest frame taken from it, and no
         // frame is taken from it as it goes.
         self.presenter.hold();
-        self.take_frame(window, false);
+        self.take_frame(false);
         let mut was_playing = false;
         // A file still on its way to the tab shown plays when it arrives,
         // if this is a cut from one that was playing.
@@ -1072,32 +1124,30 @@ impl MediaPlayer {
         }
         self.pointer.drag = None;
         self.notice = None;
-        self.update_title(window);
         self.publish();
         cx.notify();
     }
 
     /// Close tab `ix`. Closing the active tab shows its neighbour, paused.
-    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.tabs.open.len() {
             return;
         }
         let tab = self.tabs.open.remove(ix);
         match self.tabs.active {
             Some(a) if a == ix => {
-                self.unload(window);
+                self.unload();
                 self.shown.error = None;
                 self.tabs.current = None;
                 self.tabs.active = None;
                 if self.tabs.open.is_empty() {
-                    self.update_title(window);
                 } else {
-                    self.activate_tab(ix.min(self.tabs.open.len() - 1), window, cx);
+                    self.activate_tab(ix.min(self.tabs.open.len() - 1), cx);
                 }
             }
             Some(a) => {
                 if let Some(loaded) = tab.parked {
-                    loaded.release(window);
+                    loaded.release(&mut self.bin);
                 }
                 if ix < a {
                     self.tabs.active = Some(a - 1);
@@ -1110,16 +1160,15 @@ impl MediaPlayer {
         cx.notify();
     }
 
-    fn close_all_tabs(&mut self, window: &mut Window) {
+    fn close_all_tabs(&mut self) {
         self.opening = None;
-        self.unload(window);
+        self.unload();
         for loaded in self.tabs.open.drain(..).filter_map(|t| t.parked) {
-            loaded.release(window);
+            loaded.release(&mut self.bin);
         }
         self.tabs.active = None;
         self.tabs.current = None;
         self.shown.error = None;
-        self.update_title(window);
         self.publish();
     }
 
@@ -1127,25 +1176,25 @@ impl MediaPlayer {
     /// The tabs are there at once; their files are opened in the
     /// background and arrive as each is ready, so the window does not
     /// wait for up to eight files before it shows.
-    fn restore_tabs(&mut self, tabs: &[TabState], active: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_tabs(&mut self, tabs: &[TabState], active: Option<usize>, cx: &mut Context<Self>) {
         for tab in tabs.iter().take(MAX_TABS) {
             let track = self.playlist.entries.iter().position(|p| *p == tab.path);
             self.tabs.open.push(Tab { path: tab.path.clone(), track, parked: None, opening: None });
-            self.open_tab(self.tabs.open.len() - 1, tab.position, false, window, cx);
+            self.open_tab(self.tabs.open.len() - 1, tab.position, false, cx);
         }
         let active = active.filter(|a| *a < self.tabs.open.len()).or((!self.tabs.open.is_empty()).then_some(0));
         if let Some(a) = active {
-            self.activate_tab(a, window, cx);
+            self.activate_tab(a, cx);
         }
     }
 
-    fn unload(&mut self, window: &mut Window) {
-        self.end_dissolve(window);
+    fn unload(&mut self) {
+        self.end_dissolve();
         self.shown.player = None;
         self.shown.ended = false;
         self.stats.drawn_position = -1.0;
         for image in self.shown.frame.take().into_iter().chain(self.shown.cover.take().map(Frame::from)) {
-            image.release(window);
+            self.bin.put(image);
         }
     }
 
@@ -1153,37 +1202,37 @@ impl MediaPlayer {
     /// reads from the disk (playlist files, every file under a folder) is
     /// read on a background thread; the entries join the playlist when it
     /// is done, in the order they were asked for.
-    fn add_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+    fn add_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         self.adds.push_back(paths.to_vec());
-        self.start_next_add(window, cx);
+        self.start_next_add(cx);
     }
 
-    fn start_next_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_next_add(&mut self, cx: &mut Context<Self>) {
         if self.adding {
             return;
         }
         let Some(paths) = self.adds.pop_front() else { return };
         self.adding = true;
         let gathered = cx.background_executor().spawn(async move { playlist::gather(&paths) });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let gathered = gathered.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.adding = false;
-                this.add_gathered(gathered, window, cx);
-                this.start_next_add(window, cx);
+                this.add_gathered(gathered, cx);
+                this.start_next_add(cx);
             });
         })
         .detach();
     }
 
-    fn add_gathered(&mut self, gathered: playlist::Gathered, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_gathered(&mut self, gathered: playlist::Gathered, cx: &mut Context<Self>) {
         let first_new = self.playlist.entries.len();
         // A playlist file adds its entries, each with its dissolve length.
         let problems = self.playlist.take_in(gathered);
         self.sync_share_name();
         self.probe_new(cx);
         if self.shown.player.is_none() && self.opening.is_none() && self.playlist.entries.len() > first_new {
-            self.play_index(first_new, window, cx);
+            self.play_index(first_new, cx);
         }
         // After playing, which clears the notice.
         if !problems.is_empty() {
@@ -1213,20 +1262,20 @@ impl MediaPlayer {
 
     /// The user removing an entry. One inside a followed folder stays out
     /// when the folder is rescanned.
-    fn remove_track(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_track(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.playlist.keep_out(ix);
-        self.drop_entry(ix, window, cx);
+        self.drop_entry(ix, cx);
     }
 
-    fn drop_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_entry(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.playlist.remove(ix) {
-            self.entry_removed(ix, window, cx);
+            self.entry_removed(ix, cx);
         }
     }
 
     /// Entry `ix` has left the playlist: tabs showing it close, and those
     /// on later entries follow theirs down.
-    fn entry_removed(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn entry_removed(&mut self, ix: usize, cx: &mut Context<Self>) {
         // An entry being opened to play follows its file down too, and
         // is dropped if it was the one removed.
         match self.opening.as_mut() {
@@ -1237,7 +1286,7 @@ impl MediaPlayer {
         // Tabs showing the removed entry close; later entries shift down.
         for t in (0..self.tabs.open.len()).rev() {
             match self.tabs.track(t) {
-                Some(c) if c == ix => self.close_tab(t, window, cx),
+                Some(c) if c == ix => self.close_tab(t, cx),
                 Some(c) if c > ix => *self.tabs.track_mut(t) = Some(c - 1),
                 _ => {}
             }
@@ -1338,12 +1387,12 @@ impl MediaPlayer {
 
     /// Bring the playlist in line with a rescan of the followed folders,
     /// keeping files open in a tab, and every tab on its entry.
-    fn apply_scan(&mut self, scan: Scan, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_scan(&mut self, scan: Scan, cx: &mut Context<Self>) {
         let open = self.tabs.paths();
         let (changes, changed) = self.playlist.apply_scan(scan, &open);
         for change in changes {
             match change {
-                Change::Removed(ix) => self.entry_removed(ix, window, cx),
+                Change::Removed(ix) => self.entry_removed(ix, cx),
                 Change::Inserted(ix) => self.entry_inserted(ix),
             }
         }
