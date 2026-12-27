@@ -6,8 +6,9 @@
 //! is native ARM64, so the Pi builds are not emulated. Build output is kept
 //! in Docker volumes between runs.
 
-mod package;
 mod remote;
+
+use airsplice_package as package;
 
 use std::fs;
 use std::path::{Path, PathBuf};

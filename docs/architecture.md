@@ -19,8 +19,8 @@ and the OS or a bundled C library where it does not.
 | ui | `src/ui/` | The window: views, models, key bindings, the session file, OS media controls, output windows. |
 | file | airsplice-common | `.airsplice` files, the YAML documents Airsplice tools share. |
 | vp8 | `crates/vp8/` | A pure-Rust VP8 decoder, bit-exact with libvpx. |
-| vendor | `vendor/` | Patched copies of upstream crates, wired in with `[patch.crates-io]`; each has a `PATCHED.md` saying what changed and why. |
-| xtask | `xtask/` | `cargo xtask`: the Docker builds and tests for Linux and the Raspberry Pi, and a tool that sends remote control to a running player. |
+| vendor | `vendor/` | Patched copies of upstream crates, wired in with `[patch.crates-io]`; each has a `PATCHED.md` saying what changed and why. The patched GPUI, blade-graphics and xattr are in airsplice-common, shared with the other tools. |
+| xtask | `xtask/` | `cargo xtask`: the Docker builds and tests for Linux and the Raspberry Pi, and a tool that sends remote control to a running player. Icons and packages are drawn and built by airsplice-common's `airsplice-package`. |
 
 `src/main.rs` opens the window; everything else is in the library
 (`src/lib.rs`), so tests, examples and the Pi test bundle use the same code.

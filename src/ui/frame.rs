@@ -1,6 +1,7 @@
 //! A picture the windows draw: an image GPUI uploads as BGRA, or, on Linux,
-//! video the GPU converts from YUV as it draws (see vendor/gpui/PATCHED.md),
-//! which spares the CPU the conversion and uploads 12 bits a pixel, not 32.
+//! video the GPU converts from YUV as it draws (see vendor/gpui/PATCHED.md in
+//! airsplice-common), which spares the CPU the conversion and uploads 12
+//! bits a pixel, not 32.
 
 use std::sync::Arc;
 
