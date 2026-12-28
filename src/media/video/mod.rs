@@ -39,10 +39,34 @@ pub enum Picture {
     /// for each 2x2 block. Only where the GPU draws it (`yuv::GPU_YUV`),
     /// converting it as it draws.
     Nv12 { y: yuv::Plane, cb_cr: yuv::Plane },
-    /// The Raspberry Pi HEVC decoder's own buffer, lent until dropped: the
-    /// GPU reads it in place.
+    /// A hardware decoder's own buffer, lent until dropped, as the
+    /// picture GPUI draws by reading it in place. The decoder makes it, so
+    /// its buffers and their layout are known to nobody else: the windows
+    /// take GPUI's type, and what needs the pixels on the CPU asks
+    /// `lent_bgra` or `lent_nv12`.
     #[cfg(target_os = "linux")]
-    Tiled(hevc::v4l2::Tiled),
+    Lent(gpui::YuvImage),
+}
+
+/// A lent picture (`Picture::Lent`) read back as BGRA; black if it cannot
+/// be read.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn lent_bgra(image: &gpui::YuvImage) -> Vec<u8> {
+    #[cfg(target_os = "linux")]
+    return hevc::v4l2::lent_bgra(image);
+    #[cfg(not(target_os = "linux"))]
+    vec![0; image.width() as usize * image.height() as usize * 4]
+}
+
+/// A lent picture (`Picture::Lent`) read back as NV12 planes (luma, then
+/// the Cb, Cr pairs); `None` if it cannot be read.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn lent_nv12(image: &gpui::YuvImage) -> Option<(yuv::Plane, yuv::Plane)> {
+    #[cfg(target_os = "linux")]
+    return hevc::v4l2::lent_nv12(image);
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 impl Picture {
@@ -60,7 +84,7 @@ impl Picture {
             Picture::Bgra(bgra) => bgra.into(),
             Picture::Nv12 { y, cb_cr } => yuv::nv12_to_bgra(y, cb_cr, width as usize, height as usize).into(),
             #[cfg(target_os = "linux")]
-            Picture::Tiled(t) => t.to_bgra().into(),
+            Picture::Lent(image) => lent_bgra(image).into(),
         }
     }
 
@@ -70,7 +94,7 @@ impl Picture {
             Picture::Bgra(bgra) => bgra,
             Picture::Nv12 { y, cb_cr } => yuv::nv12_to_bgra(&y, &cb_cr, width as usize, height as usize),
             #[cfg(target_os = "linux")]
-            Picture::Tiled(t) => t.to_bgra(),
+            Picture::Lent(image) => lent_bgra(&image),
         }
     }
 }

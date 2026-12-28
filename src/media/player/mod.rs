@@ -40,6 +40,7 @@ use symphonia::core::formats::TrackType;
 use symphonia::core::units::TimeBase;
 
 use super::audio::{AudioOutput, Clock, Converter};
+use super::engine::Source;
 use super::held;
 pub use super::video::Picture;
 use super::picture::{self, Outline};
@@ -282,6 +283,9 @@ pub struct Player {
     /// Lets the video decoder work ahead, if it can: on while this player
     /// is the one on screen.
     read_ahead: Option<video::ReadAhead>,
+    /// Its pictures and sound level for the thread that puts it on air,
+    /// made once: every copy handed out is the same one.
+    source: Source,
 }
 
 impl Shared {
@@ -475,6 +479,7 @@ impl Player {
                 .spawn(move || demux_thread(format, path, audio_pipeline, video_route, seek_track, timestamps, shared))?;
         }
 
+        let source = Source::new(Arc::new(PlayerFrames { shared: shared.clone(), clock: clock.clone(), audio: audio_out.as_ref().map(|out| out.state.clone()) }));
         Ok(Self {
             info,
             shared,
@@ -484,6 +489,7 @@ impl Player {
             picture: None,
             still_secs: None,
             read_ahead,
+            source,
         })
     }
 
@@ -685,12 +691,12 @@ impl Player {
     /// The player's pictures and sound level, for another thread to take
     /// and set while this one keeps the player.
     pub fn source(&self) -> Source {
-        Source { shared: self.shared.clone(), clock: self.clock.clone(), audio: self.audio.as_ref().map(|out| out.state.clone()) }
+        self.source.clone()
     }
 
     /// Tells this player from every other open (see `Source::id`).
     pub fn id(&self) -> usize {
-        Arc::as_ptr(&self.shared) as usize
+        self.source.id()
     }
 
     pub fn error(&self) -> Option<String> {
@@ -742,36 +748,24 @@ impl Player {
     }
 }
 
-/// A player's pictures and its sound level, for the thread that puts it on
-/// air (see `crate::ui::presenter`) while the window keeps the player
-/// itself. Frames have one taker at a time: whoever holds the player takes
-/// them while it is off air, and the holder of this while it is on.
-#[derive(Clone)]
-pub struct Source {
+/// A player's pictures, clock and sound level, as the thread that puts
+/// it on air has them (see `crate::media::engine::Source`).
+struct PlayerFrames {
     shared: Arc<Shared>,
     clock: Arc<Clock>,
     audio: Option<Arc<Mutex<super::audio::AudioState>>>,
 }
 
-impl Source {
-    /// Tells its player from every other open, while either lives.
-    pub fn id(&self) -> usize {
-        Arc::as_ptr(&self.shared) as usize
+impl super::engine::Frames for PlayerFrames {
+    fn take(&self, early: f64, ahead: f64) -> Taken {
+        take_due(&self.shared, &self.clock, early, ahead)
     }
 
-    /// As `Player::take_frame_due`, and while the clock runs a frame not
-    /// yet due but due within `ahead` seconds is taken too, by itself and
-    /// in its turn: its time says when it is to be shown.
-    pub fn take(&self, early: f64, ahead: f64) -> Taken {
-        take_due(&self.shared, &self.clock, early, ahead.max(early))
-    }
-
-    /// The clock's time, while it runs.
-    pub fn running(&self) -> Option<f64> {
+    fn running(&self) -> Option<f64> {
         self.clock.running()
     }
 
-    pub fn set_volume(&self, volume: f32, muted: bool) {
+    fn set_volume(&self, volume: f32, muted: bool) {
         if let Some(state) = &self.audio {
             let mut st = held(state);
             st.volume = volume;

@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use super::super::perf::{self, PerfWatch};
-use crate::media::Player;
+use crate::media::Engine;
 
 pub(super) struct FrameStats {
     /// Frames shown since `fps_since`.
@@ -84,7 +84,7 @@ impl FrameStats {
     /// Once a window has passed: log its rates, judge the warning from it
     /// and `player`'s counts, and start the next. Whether the warning came
     /// or went.
-    pub(super) fn close_window_if_due(&mut self, player: &Player, pacing: &mut super::pacing::Pacing) -> bool {
+    pub(super) fn close_window_if_due(&mut self, player: &dyn Engine, pacing: &mut super::pacing::Pacing) -> bool {
         let elapsed = self.fps_since.elapsed();
         if elapsed < perf::WINDOW {
             return false;

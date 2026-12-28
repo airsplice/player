@@ -4,8 +4,8 @@ use super::*;
 
 impl MediaPlayer {
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = self.shown.player.as_ref().map(|p| p.info.title.clone()).or_else(|| {
-            self.tabs.current.and_then(|ix| self.playlist.entries.get(ix)).map(|p| file_name(p))
+        let title = self.show.read(cx).shown.player.as_ref().map(|p| p.info().title.clone()).or_else(|| {
+            self.show.read(cx).tabs.current.and_then(|ix| self.show.read(cx).playlist.entries.get(ix)).map(|p| file_name(p))
         });
         div()
             .id("title-bar")

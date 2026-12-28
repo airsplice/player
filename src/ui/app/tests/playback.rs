@@ -9,7 +9,7 @@ fn keyboard_drives_the_player(cx: &mut gpui::TestAppContext) {
     let files = vec![fixture("video_only.mp4"), fixture("h264_mp3.mkv"), fixture("tagged.mp3")];
     let (view, cx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
     let state = |cx: &mut gpui::VisualTestContext| {
-        view.read_with(cx, |v, _| (v.tabs.current, v.shown.player.as_ref().map(|p| p.is_paused()), v.picker.as_ref().map(|p| p.query.clone())))
+        view.read_with(cx, |v, cx| (v.show.read(cx).tabs.current, v.show.read(cx).shown.player.as_ref().map(|p| p.is_paused()), v.picker.as_ref().map(|p| p.query.clone())))
     };
 
     // The first file starts playing as soon as it is added.
@@ -50,27 +50,27 @@ fn keyboard_drives_the_player(cx: &mut gpui::TestAppContext) {
     // Arrow keys move the palette selection; the selection wraps.
     cx.simulate_keystrokes("secondary-shift-p");
     cx.simulate_keystrokes("up");
-    let len = view.update_in(cx, |v, window, _| v.picker_items(window).len());
+    let len = view.update_in(cx, |v, window, cx| v.picker_items(window, cx).len());
     assert_eq!(view.read_with(cx, |v, _| v.picker.as_ref().unwrap().selected), len - 1);
     cx.simulate_keystrokes("escape");
 
     // Player keys.
     cx.simulate_keystrokes("r");
-    assert_eq!(view.read_with(cx, |v, _| v.repeat), Repeat::All);
+    assert_eq!(view.read_with(cx, |v, cx| v.show.read(cx).repeat), Repeat::All);
     cx.simulate_keystrokes("m");
-    assert!(view.read_with(cx, |v, _| v.muted));
+    assert!(view.read_with(cx, |v, cx| v.show.read(cx).muted));
     cx.simulate_keystrokes("up");
-    assert!(!view.read_with(cx, |v, _| v.muted), "raising the volume unmutes");
-    let before = view.read_with(cx, |v, _| v.volume);
+    assert!(!view.read_with(cx, |v, cx| v.show.read(cx).muted), "raising the volume unmutes");
+    let before = view.read_with(cx, |v, cx| v.show.read(cx).volume);
     cx.simulate_keystrokes("down down");
-    let after = view.read_with(cx, |v, _| v.volume);
+    let after = view.read_with(cx, |v, cx| v.show.read(cx).volume);
     assert!((before - after - 2.0 * VOLUME_STEP).abs() < 1e-6, "{before} -> {after}");
 
     // Panels.
     cx.simulate_keystrokes("secondary-b");
-    assert!(!view.read_with(cx, |v, _| v.sidebar_open));
+    assert!(!view.read_with(cx, |v, cx| v.show.read(cx).sidebar_open));
     cx.simulate_keystrokes("secondary-r");
-    assert!(view.read_with(cx, |v, _| v.info_open));
+    assert!(view.read_with(cx, |v, cx| v.show.read(cx).info_open));
 }
 
 #[gpui::test]
@@ -80,35 +80,35 @@ fn an_unplayable_file_shows_an_error_and_keeps_the_app_usable(cx: &mut gpui::Tes
     std::fs::write(&bogus, b"this is not audio").unwrap();
     let files = vec![bogus.clone(), fixture("video_only.mp4")];
     let (view, cx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    let error = view.read_with(cx, |v, _| v.shown.error.clone()).expect("error shown");
+    let error = view.read_with(cx, |v, cx| v.show.read(cx).shown.error.clone()).expect("error shown");
     assert!(error.contains("airsplice-player-not-media.mp3"), "{error}");
     cx.simulate_keystrokes("n");
-    assert!(view.read_with(cx, |v, _| v.shown.player.is_some() && v.shown.error.is_none()));
+    assert!(view.read_with(cx, |v, cx| v.show.read(cx).shown.player.is_some() && v.show.read(cx).shown.error.is_none()));
     let _ = std::fs::remove_file(bogus);
 }
 
 #[gpui::test]
 fn an_animated_gif_scrubs_in_the_player(cx: &mut gpui::TestAppContext) {
     use crate::media::picture::tests::{animated_gif, colour, temp_dir};
-    cx.update(bind_keys);
     let dir = temp_dir("app");
     let gif = animated_gif(&dir);
-    let (view, vcx) = cx.add_window_view({
+    let show = cx.new({
         let gif = gif.clone();
-        |window, cx| MediaPlayer::new(vec![gif], None, window, cx)
+        |cx| Show::headless(vec![gif], None, cx)
     });
+    cx.run_until_parked();
     let shows = |i: usize| {
         let [r, g, b, a] = colour(i);
-        move |v: &MediaPlayer| v.shown.frame.as_ref().and_then(|f| f.as_bytes()).is_some_and(|px| px[..4] == [b, g, r, a])
+        move |v: &Show| v.shown.frame.as_ref().and_then(|f| f.as_bytes()).is_some_and(|px| px[..4] == [b, g, r, a])
     };
-    tick_until(&view, vcx, "the first frame", shows(0));
-    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info.duration), Some(1.0), "a timeline, like a video");
+    show_until(&show, cx, "the first frame", shows(0));
+    assert_eq!(show.read_with(cx, |v, _| v.shown.player.as_ref().unwrap().info().duration), Some(1.0), "a timeline, like a video");
 
     // Paused, then scrubbed: the frame on screen follows the seek bar.
-    view.update_in(vcx, |v, window, cx| v.play_pause(&PlayPause, window, cx));
+    show.update(cx, |v, cx| v.play_pause(cx));
     for (target, frame) in [(0.65, 3), (0.35, 2), (0.15, 1)] {
-        view.update_in(vcx, |v, _, cx| v.seek_to(target, cx));
-        tick_until(&view, vcx, &format!("frame {frame} at {target}s"), shows(frame));
+        show.update(cx, |v, cx| v.seek_to(target, cx));
+        show_until(&show, cx, &format!("frame {frame} at {target}s"), shows(frame));
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -125,33 +125,33 @@ fn stills_show_for_the_set_time_then_the_playlist_moves_on(cx: &mut gpui::TestAp
         |window, cx| MediaPlayer::new(files, None, window, cx)
     });
     tick_until(&view, vcx, "the still on screen", |v| v.shown.frame.is_some());
-    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.shown.player.as_ref().unwrap().info.duration)), (10, Some(10.0)), "10 s by default");
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).still_seconds, v.show.read(cx).shown.player.as_ref().unwrap().info().duration)), (10, Some(10.0)), "10 s by default");
 
     // Settings: the stills row is second; Left and Right change it by a
     // second, digits type it. Saved, and applied to the still on screen.
     vcx.simulate_keystrokes("secondary-, down right");
-    assert_eq!(view.read_with(vcx, |v, _| v.still_seconds), 11);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).still_seconds), 11);
     vcx.simulate_keystrokes("left left");
-    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.snapshot(false).still_seconds)), (9, 9));
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).still_seconds, v.show.read(cx).snapshot(false).still_seconds)), (9, 9));
     vcx.simulate_keystrokes("4 7");
-    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.shown.player.as_ref().unwrap().info.duration)), (47, Some(47.0)));
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).still_seconds, v.show.read(cx).shown.player.as_ref().unwrap().info().duration)), (47, Some(47.0)));
     vcx.simulate_keystrokes("backspace");
-    assert_eq!(view.read_with(vcx, |v, _| v.still_seconds), 4);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).still_seconds), 4);
     vcx.simulate_keystrokes("1 0 escape");
-    assert_eq!(view.read_with(vcx, |v, _| (v.still_seconds, v.settings.is_none())), (410, true));
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).still_seconds, v.settings.is_none())), (410, true));
 
     // At 1 s the playlist moves on to the video by itself.
-    view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
+    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.set_still_seconds(1, cx)));
     tick_until(&view, vcx, "the playlist to move past the still", |v| v.tabs.current == Some(1));
-    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info.path.clone()), fixture("video_only.mp4"));
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).shown.player.as_ref().unwrap().info().path.clone()), fixture("video_only.mp4"));
 
     // Until skipped: the still stays up.
-    view.update_in(vcx, |v, window, cx| {
-        v.set_still_seconds(0, cx);
-        v.play_index(0, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.show.update(cx, |s, cx| s.set_still_seconds(0, cx));
+        v.show.update(cx, |s, cx| s.play_index(0, cx));
     });
     tick_until(&view, vcx, "the still again", |v| v.shown.frame.is_some() && v.tabs.current == Some(0));
-    assert_eq!(view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().info.duration), None);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).shown.player.as_ref().unwrap().info().duration), None);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -160,28 +160,28 @@ fn autoplay_decides_whether_the_playlist_moves_on(cx: &mut gpui::TestAppContext)
     cx.update(bind_keys);
     let (dir, files) = slides("autoplay");
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
-    assert!(view.read_with(vcx, |v, _| v.autoplay), "on by default");
+    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.set_still_seconds(1, cx)));
+    assert!(view.read_with(vcx, |v, cx| v.show.read(cx).autoplay), "on by default");
     tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
 
     // Off (the playlist pane's switch): the slide ends and stays.
     vcx.run_until_parked();
     let switch = vcx.debug_bounds("pl-autoplay").expect("autoplay switch in the playlist pane").center();
     vcx.simulate_click(switch, gpui::Modifiers::none());
-    assert!(view.read_with(vcx, |v, _| !v.autoplay && !v.snapshot(false).autoplay), "off, and saved");
+    assert!(view.read_with(vcx, |v, cx| !v.show.read(cx).autoplay && !v.show.read(cx).snapshot(false).autoplay), "off, and saved");
     tick_until(&view, vcx, "the slide to end", |v| v.shown.ended);
-    assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(1), "stayed on it");
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).tabs.current), Some(1), "stayed on it");
 
     // Repeat one still loops with autoplay off.
-    view.update_in(vcx, |v, window, cx| {
-        v.repeat = Repeat::One;
-        v.play_index(1, window, cx);
+    view.update_in(vcx, |v, _, cx| {
+        v.show.update(cx, |s, _| s.repeat = Repeat::One);
+        v.show.update(cx, |s, cx| s.play_index(1, cx));
     });
     vcx.run_until_parked();
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(1600) {
         view.update_in(vcx, |v, window, cx| v.tick(window, cx));
-        assert!(!view.read_with(vcx, |v, _| v.shown.ended), "repeat one stopped");
+        assert!(!view.read_with(vcx, |v, cx| v.show.read(cx).shown.ended), "repeat one stopped");
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -189,41 +189,41 @@ fn autoplay_decides_whether_the_playlist_moves_on(cx: &mut gpui::TestAppContext)
 
 #[gpui::test]
 fn the_next_entry_is_preloaded_so_moving_on_is_instant(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let (dir, files) = slides("preload");
-    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, _, cx| v.set_still_seconds(2, cx));
+    let show = cx.new(|cx| Show::headless(files, None, cx));
+    cx.run_until_parked();
+    show.update(cx, |v, cx| v.set_still_seconds(2, cx));
     // While the first slide shows, the second is opened and cued.
-    tick_until(&view, vcx, "the next slide preloaded and cued", |v| {
+    show_until(&show, cx, "the next slide preloaded and cued", |v| {
         v.preloaded.as_ref().is_some_and(|(p, l)| *p == v.playlist.entries[1] && l.frame.is_some())
     });
-    tick_until(&view, vcx, "the playlist to move on", |v| v.tabs.current == Some(1));
+    show_until(&show, cx, "the playlist to move on", |v| v.tabs.current == Some(1));
     // Its picture is on screen in the same tick: nothing was loaded.
-    assert!(view.read_with(vcx, |v, _| v.shown.frame.is_some() && v.shown.player.as_ref().is_some_and(|p| !p.is_paused())));
+    assert!(show.read_with(cx, |v, _| v.shown.frame.is_some() && v.shown.player.as_ref().is_some_and(|p| !p.is_paused())));
     // The preload moves on to the entry after.
-    tick_until(&view, vcx, "the third slide preloaded", |v| v.preloaded.as_ref().is_some_and(|(p, _)| *p == v.playlist.entries[2]));
+    show_until(&show, cx, "the third slide preloaded", |v| v.preloaded.as_ref().is_some_and(|(p, _)| *p == v.playlist.entries[2]));
 
     // Nothing comes after the last entry (repeat off), so nothing is
     // preloaded; with autoplay off neither.
-    view.update_in(vcx, |v, window, cx| v.play_index(2, window, cx));
-    vcx.run_until_parked();
-    view.update_in(vcx, |v, window, cx| {
+    show.update(cx, |v, cx| v.play_index(2, cx));
+    cx.run_until_parked();
+    show.update(cx, |v, cx| {
         v.opened_at = Instant::now() - Duration::from_secs(5);
-        v.tick(window, cx);
+        v.tick(cx);
     });
-    vcx.run_until_parked();
-    assert!(view.read_with(vcx, |v, _| v.preloaded.is_none() && v.preloading.is_none()));
-    view.update_in(vcx, |v, window, cx| {
+    cx.run_until_parked();
+    assert!(show.read_with(cx, |v, _| v.preloaded.is_none() && v.preloading.is_none()));
+    show.update(cx, |v, cx| {
         v.autoplay = false;
-        v.play_index(0, window, cx);
+        v.play_index(0, cx);
     });
-    vcx.run_until_parked();
-    view.update_in(vcx, |v, window, cx| {
+    cx.run_until_parked();
+    show.update(cx, |v, cx| {
         v.opened_at = Instant::now() - Duration::from_secs(5);
-        v.tick(window, cx);
+        v.tick(cx);
     });
-    vcx.run_until_parked();
-    assert!(view.read_with(vcx, |v, _| v.preloaded.is_none() && v.preloading.is_none()));
+    cx.run_until_parked();
+    assert!(show.read_with(cx, |v, _| v.preloaded.is_none() && v.preloading.is_none()));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -232,10 +232,10 @@ fn a_double_click_on_the_video_leaves_playback_as_it_was(cx: &mut gpui::TestAppC
     cx.update(bind_keys);
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(vec![fixture("video_only.mp4")], None, window, cx));
     tick_until(&view, vcx, "the first frame", |v| v.shown.frame.is_some());
-    let paused = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.shown.player.as_ref().unwrap().is_paused());
+    let paused = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, cx| v.show.read(cx).shown.player.as_ref().unwrap().is_paused());
     // A restored or command-line file opens playing.
     for start_paused in [false, true] {
-        view.update_in(vcx, |v, _, _| v.shown.player.as_mut().unwrap().set_paused(start_paused));
+        view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, _| s.shown.player.as_mut().unwrap().set_paused(start_paused)));
         view.update_in(vcx, |v, window, cx| v.stage_clicked(1, window, cx));
         assert_eq!(paused(vcx), !start_paused, "a single click toggles playback");
         view.update_in(vcx, |v, window, cx| v.stage_clicked(2, window, cx));
@@ -275,14 +275,14 @@ fn a_big_still_is_decoded_at_the_size_it_is_shown(cx: &mut gpui::TestAppContext)
         let big = big.clone();
         |window, cx| MediaPlayer::new(vec![big], None, window, cx)
     });
-    let frame_size = |v: &MediaPlayer| v.shown.frame.as_ref().map(|f| f.size()).map(|s| (s.width.0 as u32, s.height.0 as u32));
-    let fits = |v: &MediaPlayer| {
+    let frame_size = |v: &Show| v.shown.frame.as_ref().map(|f| f.size()).map(|s| (s.width.0 as u32, s.height.0 as u32));
+    let fits = |v: &Show| {
         let (w, h) = frame_size(v).unwrap_or((0, 0));
         w > 0 && w <= v.limit.0 && h <= v.limit.1 && (w == v.limit.0 || h == v.limit.1)
     };
     vcx.simulate_resize(gpui::size(px(500.), px(400.)));
     tick_until(&view, vcx, "the still at the window's size", |v| fits(v));
-    let small = view.read_with(vcx, |v, _| frame_size(v).unwrap());
+    let small = view.read_with(vcx, |v, cx| frame_size(v.show.read(cx)).unwrap());
     assert!(small.0 < 3000, "decoded at {small:?}, not full size");
 
     // A bigger window: decoded again at the new size, on screen all along.
@@ -305,20 +305,20 @@ fn an_entry_that_breaks_off_is_held_with_its_error(cx: &mut gpui::TestAppContext
     let files = vec![cut, fixture("video_only.mp4")];
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
     tick_until(&view, vcx, "the cut file to break off", |v| v.shown.ended);
-    view.read_with(vcx, |v, _| {
-        assert_eq!(v.tabs.current, Some(0), "the playlist did not move on");
-        let error = v.shown.error.clone().expect("the reason is on screen");
+    view.read_with(vcx, |v, cx| {
+        assert_eq!(v.show.read(cx).tabs.current, Some(0), "the playlist did not move on");
+        let error = v.show.read(cx).shown.error.clone().expect("the reason is on screen");
         assert!(error.contains("could not be read"), "{error}");
-        assert!(v.shown.player.as_ref().is_some_and(|p| p.is_paused()));
+        assert!(v.show.read(cx).shown.player.as_ref().is_some_and(|p| p.is_paused()));
     });
     // It stays, and the operator moves on by hand.
     for _ in 0..20 {
         view.update_in(vcx, |v, window, cx| v.tick(window, cx));
     }
-    assert_eq!(view.read_with(vcx, |v, _| (v.tabs.current, v.shown.error.is_some())), (Some(0), true));
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).tabs.current, v.show.read(cx).shown.error.is_some())), (Some(0), true));
     vcx.simulate_keystrokes("n");
     tick_until(&view, vcx, "the next entry", |v| v.tabs.current == Some(1) && v.shown.player.is_some());
-    assert_eq!(view.read_with(vcx, |v, _| v.shown.error.clone()), None);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).shown.error.clone()), None);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -326,20 +326,22 @@ fn an_entry_that_breaks_off_is_held_with_its_error(cx: &mut gpui::TestAppContext
 /// the entry, and goes on ticking.
 #[gpui::test]
 fn a_player_whose_thread_dies_is_held_with_its_error(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let files = vec![fixture("video_only.mp4"), fixture("bframes_h264.mp4")];
-    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    tick_until(&view, vcx, "playback", |v| v.shown.player.is_some());
-    view.update_in(vcx, |v, _, _| {
-        let p = v.shown.player.as_mut().unwrap();
-        p.trip(1);
-        p.seek(0.1);
+    let show = cx.new(|cx| Show::headless(files, None, cx));
+    cx.run_until_parked();
+    show_until(&show, cx, "playback", |v| v.shown.player.is_some());
+    show.update(cx, |v, _| {
+        {
+            let p = v.shown.player.as_mut().unwrap();
+            p.trip(1);
+            p.seek(0.1);
+        };
     });
-    tick_until(&view, vcx, "the death to be noticed", |v| v.shown.ended);
+    show_until(&show, cx, "the death to be noticed", |v| v.shown.ended);
     for _ in 0..20 {
-        view.update_in(vcx, |v, window, cx| v.tick(window, cx));
+        show.update(cx, |v, cx| v.tick(cx));
     }
-    view.read_with(vcx, |v, _| {
+    show.read_with(cx, |v, _| {
         assert_eq!(v.tabs.current, Some(0), "the playlist did not move on");
         assert_eq!(v.shown.error.as_deref(), Some("Playback stopped: the demux thread failed"));
     });

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::loaded::Loaded;
-use crate::media::Player;
+use crate::media::Engine;
 
 /// Each open tab keeps a decoder, an audio stream and a few frames alive.
 pub(super) const MAX_TABS: usize = 8;
@@ -16,16 +16,16 @@ pub(super) struct Tab {
     /// `Tabs::current` is authoritative.
     pub(super) track: Option<usize>,
     /// Playback state of every tab except the active one, whose state lives
-    /// in `MediaPlayer::shown`, which the rest of the UI reads.
+    /// in `Show::shown`, which the rest of the UI reads.
     pub(super) parked: Option<Loaded>,
     /// The open under way that fills this tab, while there is one: its
     /// file is opened on a background thread and arrives when it is ready.
     pub(super) opening: Option<TabOpening>,
 }
 
-/// A tab's file on its way (see `MediaPlayer::open_tab`).
+/// A tab's file on its way (see `Show::open_tab`).
 pub(super) struct TabOpening {
-    /// Which open this is (`MediaPlayer::opens` when it was asked for).
+    /// Which open this is (`Show::opens` when it was asked for).
     pub(super) seq: u64,
     /// Where it starts: what the session saves for the tab until then.
     pub(super) start_at: f64,
@@ -79,12 +79,12 @@ impl Tabs {
     }
 
     /// The players of the tabs not on screen.
-    pub(super) fn parked_players(&self) -> impl Iterator<Item = &Player> {
+    pub(super) fn parked_players(&self) -> impl Iterator<Item = &Box<dyn Engine>> {
         self.open.iter().filter_map(|t| t.parked.as_ref().and_then(|l| l.player.as_ref()))
     }
 
     /// The players of the tabs not on screen, to change.
-    pub(super) fn parked_players_mut(&mut self) -> impl Iterator<Item = &mut Player> {
+    pub(super) fn parked_players_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn Engine>> {
         self.open.iter_mut().filter_map(|t| t.parked.as_mut().and_then(|l| l.player.as_mut()))
     }
 

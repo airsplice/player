@@ -19,8 +19,8 @@ and the OS or a bundled C library where it does not.
 | ui | `src/ui/` | The window: views, models, key bindings, the session file, OS media controls, output windows. |
 | file | airsplice-common | `.airsplice` files, the YAML documents Airsplice tools share. |
 | vp8 | `crates/vp8/` | A pure-Rust VP8 decoder, bit-exact with libvpx. |
-| vendor | `vendor/` | Patched copies of upstream crates, wired in with `[patch.crates-io]`; each has a `PATCHED.md` saying what changed and why. |
-| xtask | `xtask/` | `cargo xtask`: the Docker builds and tests for Linux and the Raspberry Pi, and a tool that sends remote control to a running player. |
+| vendor | `vendor/` | Patched copies of upstream crates, wired in with `[patch.crates-io]`; each has a `PATCHED.md` saying what changed and why. The patched GPUI, blade-graphics and xattr are in airsplice-common, shared with the other tools. |
+| xtask | `xtask/` | `cargo xtask`: the Docker builds and tests for Linux and the Raspberry Pi, and a tool that sends remote control to a running player. Icons and packages are drawn and built by airsplice-common's `airsplice-package`. |
 
 `src/main.rs` opens the window; everything else is in the library
 (`src/lib.rs`), so tests, examples and the Pi test bundle use the same code.
@@ -28,9 +28,17 @@ and the OS or a bundled C library where it does not.
 ### Dependency rules
 
 - `media` and `remote` never depend on `ui`. Nothing under them names
-  `crate::ui`. The UI calls into the engine through `media::Player` and
-  receives remote commands as values (`remote::Event`, `remote::Command`).
+  `crate::ui`. The UI holds each open file as a `media::Engine` (see
+  "The engine seam" below) and receives remote commands as values
+  (`remote::Event`, `remote::Command`).
 - `media` and `remote` do not depend on each other.
+- `media` names one GPUI type, on Linux only: `gpui::YuvImage`, the
+  picture GPUI draws from a hardware decoder's buffer in place
+  (`media::Picture::Lent`). The Pi's V4L2 HEVC decoder makes it, so its
+  buffer type (`hevc::v4l2::Tiled`) is private to that module; the UI
+  hands the image to GPUI as it is, and reads it back on the CPU for the
+  outputs through `media::video::lent_bgra` and `lent_nv12`. Nothing in
+  `ui` names a V4L2 type.
 - `output` depends on `media` for the sound bus (`media::bus`) only, and
   never on `ui`. The UI hands it pictures as `output::Pixels`.
 - The file format, OMT, Syphon and Spout are crates of
@@ -60,6 +68,7 @@ and the OS or a bundled C library where it does not.
 | picture | `Player::open_picture` | For stills and animated GIFs, in place of the demux and video threads: decodes the picture at the size it is shown and feeds its frames into the same queue, timed by the wall clock. |
 | remote listeners | `Remote::start` | One per listener switched on (`remote-osc`, `remote-dmx`, and a MIDI thread for MSC). Each parses packets and puts `Event`s in the bounded queue to the app (`remote::Events`). |
 | folder scan | `ui::folders` | Rescans a followed folder on a worker thread once it has been quiet; the UI collects the result on its next tick. |
+| `folder-watch` | `ui::folders` | Lives for one change of the folders followed: lets the old watcher go and sets the new one up (on Linux one inotify watch per folder under each root, so a large tree takes a while). `Folders::poll` takes the watcher in when it is ready and rescans once, for what changed meanwhile. |
 | folder watcher | `notify` (FSEvents, inotify, ReadDirectoryChangesW) | While folders are followed: the OS's change notifications arrive on the watcher's own thread, which only notes the time of the last one for `Folders::poll`. |
 | upscale probe | `media::upscale::warm_up` | Finds the GPU upscaler at launch, so the settings can name it. |
 | output mixer | `output::Mixer` | While a sharing output is on: composes each new scene at the canvas size, holds each picture until 80 ms after it is due to go with the sound, takes the sound from the bus, and passes both on. |
@@ -81,7 +90,7 @@ it.
   stop flag and wakes them, or closes the channel they read from, and each
   ends at its next turn. Closing a file therefore never holds up the
   window, and a thread may outlive its `Player` by a moment.
-  `audio-reopen`, `audio-close`, `folder-scan`, `remote-setup` and
+  `audio-reopen`, `audio-close`, `folder-scan`, `folder-watch`, `remote-setup` and
   `upscale-probe` are detached too: each does one job and ends.
 - **Joined on drop.** The presenter, the mixer, each output's thread, the
   output setup thread, OMT's and Syphon's threads, the remote listeners
@@ -110,9 +119,26 @@ The window treats that as it treats a file that could not be read to its
 end: the entry is held, paused, with the error on screen, and the playlist
 does not move on. The locks the window, the presenter and the audio
 callback take afterwards are taken with `media::held`, which does not
-panic on a lock poisoned by the dead thread. Other threads are not
-watched: a panic on the presenter, the mixer or an output's thread is not
-reported.
+panic on a lock poisoned by the dead thread.
+
+The presenter's thread, the mixer's and each output's hold a guard of the
+same kind, and their locks are taken with `media::held` too:
+
+- If the presenter's thread dies, `Presenter::failed` is true. Nothing
+  takes frames from then on, so the window's tick pauses the file on
+  screen and the status bar says that playback stopped and the player
+  must be opened again. The thread is not started again.
+- If an output's thread dies (a panic in Syphon, Spout or OMT code),
+  `Mixer::died` names it. The output is taken out and closed, the others
+  carry on, the status bar says which output stopped, and the settings
+  show it against that output. Switching it off and on starts it afresh.
+- If the mixer's thread dies, `Mixer::died` names every output that was
+  running; all are closed and said the same way. The next output switched
+  on starts a new mixer thread.
+
+`Sharing::poll` asks `Mixer::died` at every tick. A thread that stalls
+without dying is not noticed, and the setup threads, the remote listeners
+and the audio supervisor are not watched.
 
 Seeking is driven by a generation counter: the UI bumps it and resets the
 clock at once; every sample and frame carries the generation it was
@@ -128,7 +154,7 @@ What is sent to the outputs is kept in time without it:
 
 - Sound for the outputs comes from the audio callback by way of the bus.
 - The picture comes from the presenter's thread. The window publishes what
-  is on air (`MediaPlayer::publish`: the file on screen, the one it is
+  is on air (`Show::publish`: the file on screen, the one it is
   dissolving from, intensity, volume) whenever that changes and at every
   tick; from then on the presenter needs nothing from it.
 - A dissolve, once begun, runs to its end on the presenter's thread: the
@@ -160,6 +186,12 @@ sound bus is taken the same way, and a block that cannot be added is left
 out of what the outputs get. The mixer makes room for what it takes from
 the bus before it takes the lock.
 
+Converting sound to the device's rate and layout (`media::audio::Converter`,
+on the demux thread, or on the device's thread when a lost output came
+back on a device of another rate) asks for no memory once under way: the
+resampler writes each chunk into a buffer made with the converter, and
+the other buffers keep the size they grew to.
+
 **Pictures.** The video thread (or the picture thread) puts decoded
 frames in a queue ordered by presentation time. For the file on screen the
 presenter's thread takes them (`media::Source::take`): the newest whose
@@ -168,14 +200,14 @@ one once it is due within 24 ms. Each becomes a `ui::frame::Frame` (a GPUI
 `RenderImage`, or on Linux 4:2:0 planes the GPU converts as it draws) and
 is kept with the few before it. The window shows what was taken there:
 while video plays, a callback GPUI runs at each display refresh
-(`MediaPlayer::refreshed`) asks the presenter for the newest of those
+(`MediaPlayer::refreshed`, which calls `Show::refreshed`) asks the presenter for the newest of those
 frames due by the window's cut-off (`Presenter::pull`), and
 `ui::app::pacing` moves that cut-off so a frame due right at a refresh is
 not sometimes early and sometimes late. Paused, or in a window the display
-is not refreshing, `MediaPlayer::tick` asks instead. The frame is stored
-in the on-screen `Loaded`, and the view is notified; the draw in the same
+is not refreshing, the show's part of the tick (`Show::advance`) asks instead. The frame is stored
+in the on-screen `Loaded`, and the show notifies the view, which observes it; the draw in the same
 refresh puts it on the stage. Output windows on other displays read the
-same images through `MediaPlayer::layers`, so every screen shows the same
+same images through `Show::layers` (they observe the show too), so every screen shows the same
 frame. During a dissolve there are two layers, the outgoing picture under
 the incoming one. A window that stops asking holds nothing up: the frames
 are taken all the same.
@@ -199,7 +231,7 @@ play that arrives while a file is on its way applies to that file. The
 upcoming entry is preloaded the same way 1.5 s into each entry, kept
 paused on its first frame, and taken over without opening again when the
 playlist moves on to it. Tabs are opened the same way
-(`MediaPlayer::open_tab`): a tab opened in the background, the tabs of a
+(`Show::open_tab`): a tab opened in the background, the tabs of a
 restored session, and every tab with sound when the sound device changes.
 The tab is there at once and its file arrives when it is ready; one
 switched to meanwhile shows the file when it arrives, one closed or played
@@ -235,29 +267,83 @@ most 256 events and never turns the newest away: a `Play` takes the place
 of any `Play` still waiting, so a fader swept across the clip channel or a
 burst of OSC opens only the clip it ends on, and when the queue is full
 the oldest event makes room. A task on the UI thread takes all that is
-waiting and calls `MediaPlayer::remote_event` for each: events about the remotes (levels,
+waiting and calls `Show::remote_event` for each: events about the remotes (levels,
 which inputs are live) are noted in `RemoteState`; a `Command` is carried
 out at once, through the same methods the keyboard uses.
 
 **Keys and clicks.** GPUI dispatches key bindings (see
-`src/ui/app/actions.rs`) to action handlers on `MediaPlayer`. Single-key
+`src/ui/app/actions.rs`) to action handlers on `MediaPlayer`, which call
+the show's command of the same name. Single-key
 shortcuts are bound in the `Player` key context, which wraps the workspace
 only, so typing in the command palette or a settings field never triggers
 them.
 
 ## The UI: models and views
 
-The UI follows the model/view split GPUI apps use. `MediaPlayer`
-(`src/ui/app.rs`) is the window's view and the composition root: it owns
-plain models that hold the state, and coordinates between them where an
-action touches several at once or needs the window.
+The UI follows the model/view split GPUI apps use, in two entities.
+
+**`Show`** (`src/ui/app/show.rs`) is the model: the playlist, the tabs,
+the file on screen and what is on air, the settings that decide how they
+play, the remotes, the outputs to other apps, and the session all of it
+is kept in. It has no window and names no view type. Every command ends
+in a method on it (`play_index`, `play_pause`, `seek_to`, `open_tab`,
+`remote_command` and the rest), whoever asked: a key, a click, a remote
+or the system's media keys. It owns the plain models in the table below
+and does what needs several of them at once: opening a file into a tab,
+moving on at the end of an entry (repeat, autoplay, remote play mode,
+dissolve), keeping tabs on their entries when the playlist changes,
+reopening files when the audio device changes, and its part of the tick
+(`Show::advance`).
+
+**`MediaPlayer`** (`src/ui/app.rs`) is the main window's view. It holds
+the `Entity<Show>`, observes it and draws it, and turns input into calls
+on it. It keeps only what belongs to a window: the focus handles, the
+settings screen, the picker, the pointer, the output windows on other
+displays (`Outputs`), the system's media keys, and the ticker.
+
+Between the two:
+
+- The view's tick (`MediaPlayer::tick`) brings the output windows and the
+  media keys up to date, then calls `Show::advance` with a `Stage`: the
+  largest size the picture is shown at, and whether the settings are open
+  (the show lists sound devices only then). Nothing else about the window
+  reaches the show.
+- The show notifies; the view observes, sets the window's title from
+  `Show::title` and redraws. A change of tab is an event
+  (`ShowEvent::TabChanged`) on which the view lets go of a drag.
+- A picture no longer shown may hold GPU memory that only a window can
+  free. The show puts it in its `Bin` (`app/loaded.rs`) and the view
+  empties the bin (`MediaPlayer::sync_window`). A show with no window
+  keeps no bin and the pictures are simply dropped.
+- The displays chosen as outputs are the view's to change, since it owns
+  the windows; it tells the show (`MediaPlayer::note_outputs`), which
+  keeps them for the session.
+
+A `Show` can be made and driven with no window at all, which is how the
+tests of what plays run (see "Tests" below).
+
+### The engine seam
+
+The show does not name `media::Player`. Each open file is a
+`Box<dyn media::Engine>` (`src/media/engine.rs`): the trait is all the
+show asks of a playing file (its info, position, pause, seek, volume,
+the size it is shown at, its errors, whether it has ended, and the
+`Source` the presenter takes its frames from). Files are opened through
+an `Opener`, a function from a path and `OpenOptions` to an engine, that
+the show is given when it is made: `media::engine::player()` in the app,
+which opens a real `Player`. Tests can give it the opener of a
+`media::engine::fake::Studio` instead, whose engines need no file, no
+decoder and no sound device, and for which time passes only when the
+test moves it on.
+
+### Models
 
 | Model | File | Holds |
 |---|---|---|
 | `Playlist` | `app/playlist.rs` | Entries and each one's own dissolve length, the playlist file it came from, tags read for each entry, followed folders, files removed from them, collapsed folders. Adding paths and applying folder rescans. Reading and writing `.airsplice` files is in `app/playlist_file.rs`. |
 | `Tabs` | `app/tabs.rs` | Open tabs, each a file cued in the background, which is active, and the active tab's playlist entry. |
-| `Loaded` | `app/loaded.rs` | One file's playback state: its `Player`, current frame, cover art, error, whether it ended. The file on screen is `MediaPlayer::shown`; parked tabs and the preloaded next entry hold one each. |
-| `Outputs`, `AudioOutputs` | `app/outputs.rs` | Output windows and the displays chosen for them; the audio device chosen and those connected. |
+| `Loaded` | `app/loaded.rs` | One file's playback state: its engine, current frame, cover art, error, whether it ended. The file on screen is `Show::shown`; parked tabs and the preloaded next entry hold one each. |
+| `Outputs`, `AudioOutputs` | `app/outputs.rs` | Output windows and the displays chosen for them (the view's); the audio device chosen and those connected (the show's). |
 | `Transitions` | `app/dissolve.rs` | The dissolve setting and the dissolve under way (stepped by the presenter). |
 | `Opening`, `OpenSpec` | `app/opening.rs` | The entry being opened in the background to play, and all that opening a file takes, so it can be done on any thread. |
 | `Picker` | `app/picker.rs` | The command palette and file finder: query, matches, selection. |
@@ -271,18 +357,19 @@ action touches several at once or needs the window.
 | `Repeat` | `app/repeat.rs` | The repeat mode and which entry comes next by it. |
 
 Each model's own logic is in its module, with unit tests beside it that
-need no window. What stays on `MediaPlayer` is what needs several models or
-the window: opening a file into a tab (playlist, tabs, the player, the
-dissolve), moving on at the end of an entry (repeat, autoplay, remote play
-mode, dissolve), keeping tabs on their entries when the playlist changes,
-reopening files when the audio device changes, syncing output windows with
-the displays, and the tick.
+need no window. `Picker`, `Pointer`, `SettingsScreen` and `Outputs` are
+held by the view; the rest by the show. Several modules have a part for
+each: `actions.rs`, `outputs.rs`, `remote.rs` and `playlist_file.rs` each
+hold an `impl Show` (what the command does) and an `impl MediaPlayer`
+(the handler that needs the window, such as a file dialog or the
+settings rows).
 
 Rendering is in `src/ui/app/view/`, one file per region of the window:
 `title_bar`, `playlist`, `tab_bar`, `stage`, `transport` (with the
 transition button and its menu), `info`, `status_bar`, `picker`,
 `settings`, `remote_settings` and `sharing_settings`. `view/mod.rs` composes them and wires the
-actions. Views read the models and call back into `MediaPlayer`.
+actions. Views read the show (`self.show.read(cx)`) and call back into
+`MediaPlayer` or straight into the show (`self.show.update`).
 
 The palette, the icons, and the icon, icon button and one-line text every
 Airsplice app shares come from `airsplice-ui` in the airsplice-common
@@ -290,20 +377,39 @@ repository. Player's own small widgets (slider, level meter, caret, tick
 box) are in `src/ui/widgets.rs`; formatting of times, rates and file names
 is in `src/ui/format.rs`.
 
-The window's tests drive the real view through the real keymap on GPUI's
-test platform. They are in `src/ui/app/tests/`, one file per area, with
-shared helpers in `tests/mod.rs`.
+### Tests
+
+The app's tests are in `src/ui/app/tests/`, one file per area, with
+shared helpers in `tests/mod.rs`, on GPUI's test platform. There are
+three kinds:
+
+- Tests of what plays (the playlist, tabs, preloading, remotes, watched
+  folders, the session) make a `Show` with no window
+  (`Show::headless`) and drive it with `show_until`. They play real
+  fixtures.
+- `tests/engine.rs` gives the show a fake `Studio` for its opener: what
+  the show does when a clip ends, breaks off or loses its sound, and
+  that commands reach the engine, with no file and no waiting on a
+  decoder.
+- Tests of what is drawn, clicked and typed open a window on
+  `MediaPlayer` and drive the real view through the real keymap
+  (`tick_until`).
+
+A new test of behaviour belongs in the first two kinds unless it is
+about the window.
 
 ## Module map
 
 | Path | Contents |
 |---|---|
 | `src/main.rs` | the app: menus, the main window, quitting |
-| `src/ui/app.rs` | `MediaPlayer`: the window's view, owning the models and coordinating them |
+| `src/ui/app/show.rs` | `Show`: the model of what plays, owning the models below and coordinating them |
+| `src/ui/app.rs` | `MediaPlayer`: the main window's view of the show |
+| `src/media/engine.rs` | `Engine`, `Opener`: what the show asks of a playing file, and the fake for tests |
 | `src/ui/app/actions.rs` | actions, their key bindings, and what each does |
-| `src/ui/app/*.rs` | the window's models (see above) |
+| `src/ui/app/*.rs` | the models (see above) |
 | `src/ui/app/view/` | rendering, one file per region of the window |
-| `src/ui/app/tests/` | the window's tests on GPUI's test platform |
+| `src/ui/app/tests/` | the show's and the window's tests on GPUI's test platform |
 | `src/ui/widgets.rs`, `src/ui/format.rs` | small widgets; formatting helpers |
 | `src/ui/` (other files) | session store, OS media controls, output windows, folder watching, the playlist tree, fuzzy matching, the performance warning, letterboxing |
 | `src/remote/` | OSC, Art-Net, sACN and MIDI Show Control listeners, what each OSC address and MSC command does, and the DMX channels |

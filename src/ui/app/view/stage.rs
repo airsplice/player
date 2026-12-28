@@ -4,8 +4,8 @@ use super::*;
 
 impl MediaPlayer {
     pub(super) fn render_stage(&self, cx: &mut Context<Self>) -> AnyElement {
-        let layers = self.layers(false);
-        let intensity = self.intensity();
+        let layers = self.show.read(cx).layers(false);
+        let intensity = self.show.read(cx).intensity();
         if !layers.is_empty() {
             let top = layers.len() - 1;
             return div()
@@ -45,10 +45,10 @@ impl MediaPlayer {
                 })
                 .into_any_element();
         }
-        let content: AnyElement = match (&self.shown.player, &self.shown.error) {
+        let content: AnyElement = match (&self.show.read(cx).shown.player, &self.show.read(cx).shown.error) {
             (Some(player), _) => {
-                let info = &player.info;
-                let art: AnyElement = match &self.shown.cover {
+                let info = player.info();
+                let art: AnyElement = match &self.show.read(cx).shown.cover {
                     Some(cover) => img(cover.clone()).size(px(220.)).rounded(px(8.)).object_fit(ObjectFit::Cover).into_any_element(),
                     None => div()
                         .size(px(220.))
@@ -72,7 +72,7 @@ impl MediaPlayer {
                     .child(art)
                     .child(div().mt(px(8.)).text_xl().text_color(Theme::text()).text_center().child(info.title.clone()))
                     .when(!byline.is_empty(), |el| el.child(div().text_color(Theme::text_muted()).text_center().child(byline)))
-                    .when_some(self.shown.error.clone(), |el, e| el.child(div().text_sm().text_color(Theme::warning()).text_center().child(e)))
+                    .when_some(self.show.read(cx).shown.error.clone(), |el, e| el.child(div().text_sm().text_color(Theme::warning()).text_center().child(e)))
                     .into_any_element()
             }
             (None, Some(error)) => div()

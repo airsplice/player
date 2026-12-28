@@ -194,6 +194,76 @@ fn display_for(uuid: &str, cx: &App) -> Option<DisplayId> {
     cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == uuid)).map(|d| d.id())
 }
 
+impl Show {
+    // ---- audio output -------------------------------------------------------
+
+    /// Called every tick while the settings are open; lists the audio
+    /// outputs every [`AUDIO_DEVICE_POLL`].
+    pub(super) fn poll_audio_devices(&mut self, cx: &mut Context<Self>) {
+        if self.audio.due() {
+            self.list_audio_devices(cx);
+        }
+    }
+
+    /// List the audio outputs on a background thread, and take the list
+    /// in when it is ready.
+    pub(super) fn list_audio_devices(&mut self, cx: &mut Context<Self>) {
+        if self.audio.listing {
+            return;
+        }
+        self.audio.listing = true;
+        let listed = cx.background_executor().spawn(async { audio::output_devices() });
+        cx.spawn(async move |this, cx| {
+            let devices = listed.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.audio.listed(devices) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Send sound to the device with stable id `id`, or the system default
+    /// for `None`. Remembered. Every open file with sound holds a stream on
+    /// the old device, so each is reopened where it was.
+    pub(super) fn set_audio_output(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.audio.chosen == id {
+            return;
+        }
+        self.audio.chosen = id;
+        // An entry being opened is opened again, on the new device.
+        if let Some(o) = self.opening.take() {
+            self.request(o.ix, o.autoplay, o.start_at, o.dissolve, cx);
+        }
+        self.preloading = None;
+        self.end_dissolve();
+        // Each is opened in the background and takes over when it is
+        // ready; until then the file plays on, on the old device.
+        for t in 0..self.tabs.open.len() {
+            let tab = &self.tabs.open[t];
+            let active = self.tabs.active == Some(t);
+            // One still on its way is opened again from where it was to start.
+            let on_its_way = tab.opening.as_ref().filter(|o| !o.reopen).map(|o| o.start_at);
+            let loaded = if active { Some(&self.shown) } else { tab.parked.as_ref() };
+            if let Some(start_at) = on_its_way {
+                let play = tab.opening.as_ref().is_some_and(|o| o.play);
+                self.open_tab(t, start_at, false, cx);
+                if let Some(o) = self.tabs.open[t].opening.as_mut() {
+                    o.play = play;
+                }
+            } else if let Some(position) = loaded.filter(|l| l.has_sound()).and_then(|l| l.player.as_ref()).map(|p| p.position()) {
+                self.open_tab(t, position, true, cx);
+            }
+        }
+        // Opened again, on the new device, when next wanted.
+        if let Some((_, l)) = self.preloaded.take_if(|(_, l)| l.has_sound()) {
+            l.release(&mut self.bin);
+        }
+        cx.notify();
+    }
+}
+
 impl MediaPlayer {
     /// Connected displays, the primary one first, numbered in that order.
     pub(super) fn screens(&self, window: &Window, cx: &App) -> Vec<Screen> {
@@ -221,7 +291,7 @@ impl MediaPlayer {
     /// remembered.
     pub(super) fn toggle_output(&mut self, uuid: String, window: &mut Window, cx: &mut Context<Self>) {
         self.outputs.toggle_choice(uuid);
-        self.notice = None;
+        self.show.update(cx, |s, _| s.notice = None);
         self.sync_output(window, cx);
         cx.notify();
     }
@@ -238,7 +308,7 @@ impl MediaPlayer {
             return;
         }
         self.outputs.on = !self.outputs.on;
-        self.notice = None;
+        self.show.update(cx, |s, _| s.notice = None);
         self.sync_output(window, cx);
         cx.notify();
     }
@@ -257,6 +327,8 @@ impl MediaPlayer {
             self.outputs.chosen.retain(|u| *u != out.uuid);
             cx.notify();
         }
+        // Whatever was just chosen or switched is in the session at once.
+        self.note_outputs(cx);
 
         // The biggest output window, for the size video is decoded and
         // upscaled to.
@@ -285,7 +357,8 @@ impl MediaPlayer {
             // Still chosen, so its display went away. Closing beats letting
             // the OS move the window onto another display.
             if self.outputs.on && self.outputs.is_chosen(&out.uuid) {
-                self.notice = Some(format!("{} disconnected", out.label));
+                let notice = format!("{} disconnected", out.label);
+                self.show.update(cx, |s, _| s.notice = Some(notice));
             }
             cx.notify();
         }
@@ -300,10 +373,11 @@ impl MediaPlayer {
         self.outputs.opening.push(uuid.clone());
         let main = window.window_handle();
         let me = cx.entity();
+        let show = self.show.clone();
         // The new window draws at once and reads this view, so it opens
         // once this update is over.
         cx.defer(move |cx| {
-            let opened = output::open(display, &me, main, cx);
+            let opened = output::open(display, &show, main, cx);
             me.update(cx, |this, cx| {
                 this.outputs.opening.retain(|u| *u != uuid);
                 match opened {
@@ -315,7 +389,9 @@ impl MediaPlayer {
                     // Not retried: the user turns it on again if they want it.
                     Err(e) => {
                         this.outputs.chosen.retain(|u| *u != uuid);
-                        this.notice = Some(format!("Couldn't open the output on {label}: {e}"));
+                        this.note_outputs(cx);
+                        let notice = format!("Couldn't open the output on {label}: {e}");
+                        this.show.update(cx, |s, _| s.notice = Some(notice));
                     }
                 }
                 cx.notify();
@@ -332,78 +408,10 @@ impl MediaPlayer {
         }
     }
 
-    // ---- audio output -------------------------------------------------------
-
-    /// Called every tick; lists the audio outputs every
-    /// [`AUDIO_DEVICE_POLL`] while the settings are open.
-    pub(super) fn poll_audio_devices(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() && self.audio.due() {
-            self.list_audio_devices(cx);
-        }
-    }
-
-    /// List the audio outputs on a background thread, and take the list
-    /// in when it is ready.
-    pub(super) fn list_audio_devices(&mut self, cx: &mut Context<Self>) {
-        if self.audio.listing {
-            return;
-        }
-        self.audio.listing = true;
-        let listed = cx.background_executor().spawn(async { audio::output_devices() });
-        cx.spawn(async move |this, cx| {
-            let devices = listed.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.audio.listed(devices) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Send sound to the device with stable id `id`, or the system default
-    /// for `None`. Remembered. Every open file with sound holds a stream on
-    /// the old device, so each is reopened where it was.
-    pub(super) fn set_audio_output(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.audio.chosen == id {
-            return;
-        }
-        self.audio.chosen = id;
-        // An entry being opened is opened again, on the new device.
-        if let Some(o) = self.opening.take() {
-            self.request(o.ix, o.autoplay, o.start_at, o.dissolve, window, cx);
-        }
-        self.preloading = None;
-        self.end_dissolve(window);
-        // Each is opened in the background and takes over when it is
-        // ready; until then the file plays on, on the old device.
-        for t in 0..self.tabs.open.len() {
-            let tab = &self.tabs.open[t];
-            let active = self.tabs.active == Some(t);
-            // One still on its way is opened again from where it was to start.
-            let on_its_way = tab.opening.as_ref().filter(|o| !o.reopen).map(|o| o.start_at);
-            let loaded = if active { Some(&self.shown) } else { tab.parked.as_ref() };
-            if let Some(start_at) = on_its_way {
-                let play = tab.opening.as_ref().is_some_and(|o| o.play);
-                self.open_tab(t, start_at, false, window, cx);
-                if let Some(o) = self.tabs.open[t].opening.as_mut() {
-                    o.play = play;
-                }
-            } else if let Some(position) = loaded.filter(|l| l.has_sound()).and_then(|l| l.player.as_ref()).map(|p| p.position()) {
-                self.open_tab(t, position, true, window, cx);
-            }
-        }
-        // Opened again, on the new device, when next wanted.
-        if let Some((_, l)) = self.preloaded.take_if(|(_, l)| l.has_sound()) {
-            l.release(window);
-        }
-        cx.notify();
-    }
-
     /// Open the audio output list, highlighting the current choice, or
     /// close it.
     pub(super) fn toggle_audio_menu(&mut self, cx: &mut Context<Self>) {
-        let current = self.audio.choice_ix();
+        let current = self.show.read(cx).audio.choice_ix();
         if let Some(s) = self.settings.as_mut() {
             s.audio_menu = if s.audio_menu.is_some() { None } else { Some(current) };
             cx.notify();
@@ -411,12 +419,12 @@ impl MediaPlayer {
     }
 
     /// Choose audio output `ix` from the list, and close it.
-    pub(super) fn pick_audio(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_audio(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.settings.as_mut() {
             s.audio_menu = None;
         }
-        if let Some((id, _)) = self.audio.choices().into_iter().nth(ix) {
-            self.set_audio_output(id, window, cx);
+        if let Some((id, _)) = self.show.read(cx).audio.choices().into_iter().nth(ix) {
+            self.show.update(cx, |s, cx| s.set_audio_output(id, cx));
         }
         cx.notify();
     }

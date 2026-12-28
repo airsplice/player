@@ -61,6 +61,10 @@ there is none. Fixtures are in `tests/fixtures`; `generate.sh` there
 recreates them.
 
 Model tests sit beside each model in `src/ui/app/` and need no window.
+Tests of what plays drive a `Show` with no window either, some with a
+fake engine in place of the player (`media::engine::fake`); only tests
+of what is drawn, clicked or typed open one. See "Tests" in
+`architecture.md`.
 
 Outputs to other apps:
 
@@ -83,7 +87,7 @@ Outputs to other apps:
 - **The mixer and audio bus** have unit tests beside them, and
   `tests/sharing.rs` in the window's tests switches an output on in the
   settings and checks the picture it gets. The
-window's tests are in `src/ui/app/tests/`, one file per area. The engine's
+app's tests are in `src/ui/app/tests/`, one file per area. The engine's
 tests sit beside each part of `src/media/player/`.
 
 ## Examples
@@ -145,8 +149,9 @@ A release is three steps on `main`:
 ## Upstream issues and vendor patches
 
 Each of these is worth fixing upstream, after which the workaround can go.
-Patched crates are in `vendor/`, each with a `PATCHED.md`, and wired in
-with `[patch.crates-io]` in `Cargo.toml`.
+Patched crates are in `vendor/`, or in airsplice-common's `vendor/` where
+the other Airsplice tools need them too, each with a `PATCHED.md`, and wired
+in with `[patch.crates-io]` in `Cargo.toml`.
 
 - Symphonia 0.6.1's MP4 reader ignores composition offsets and edit lists,
   so its timestamps are decode times. `src/media/mp4_timing.rs` corrects
@@ -171,7 +176,8 @@ with `[patch.crates-io]` in `Cargo.toml`.
   them, one per section between IDR pictures, where there are cores to
   spare.
 - GPUI draws video only on macOS; elsewhere it takes BGRA images, and each
-  present says the whole window changed. Patched for Linux in `vendor/gpui`
-  (4:2:0 video converted and upscaled on the GPU, the areas a frame changed)
-  and `vendor/blade-graphics` (the Pi HEVC decoder's buffers imported
-  without a copy, the changed areas passed to the present).
+  present says the whole window changed. Patched for Linux in airsplice-common's
+  `vendor/gpui` (4:2:0 video converted and upscaled on the GPU, the areas a
+  frame changed) and `vendor/blade-graphics` (the Pi HEVC decoder's buffers
+  imported without a copy, the changed areas passed to the present). All
+  the Airsplice tools are built on those copies.

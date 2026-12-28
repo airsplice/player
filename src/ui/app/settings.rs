@@ -202,7 +202,7 @@ impl MediaPlayer {
         }
         self.picker = None;
         // The list as last seen shows at once; the fresh one when it is in.
-        self.list_audio_devices(cx);
+        self.show.update(cx, |s, cx| s.list_audio_devices(cx));
         self.settings = Some(SettingsScreen::new());
         window.focus(&self.settings_focus);
         cx.notify();
@@ -239,7 +239,7 @@ impl MediaPlayer {
 
     pub(super) fn settings_move(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         // Up and Down move through the audio output list while it is open.
-        let choices = self.audio.choices().len() as isize;
+        let choices = self.show.read(cx).audio.choices().len() as isize;
         if let Some(s) = self.settings.as_mut()
             && let Some(at) = s.audio_menu.as_mut()
         {
@@ -269,10 +269,10 @@ impl MediaPlayer {
             0 => {
                 // Nothing to switch on without a GPU that can do it.
                 if upscale::available().is_some() {
-                    self.set_upscaling(!self.upscaling, cx);
+                    self.show.update(cx, |s, cx| s.set_upscaling(!s.upscaling, cx));
                 }
             }
-            DISSOLVE_ROW => self.set_dissolve(!self.transitions.on, window, cx),
+            DISSOLVE_ROW => self.show.update(cx, |s, cx| s.set_dissolve(!s.transitions.on, cx)),
             // Enter on the stills row starts typing seconds, or ends it.
             1 => {
                 if was_typing.is_none()
@@ -289,16 +289,16 @@ impl MediaPlayer {
                 if ix >= map.remote() {
                     self.remote_toggle(ix - map.remote(), was_typing.is_some(), cx);
                 } else if let Some(kind) = map.output_at(ix) {
-                    self.toggle_sharing(kind, cx);
+                    self.show.update(cx, |s, cx| s.toggle_sharing(kind, cx));
                 } else if ix == map.sharing() {
                     // The size is stepped, not switched.
                     cx.notify();
                 } else if ix == map.name() {
                     // Enter starts typing the name, or ends it.
                     match was_typing {
-                        Some(text) => self.set_playlist_name(&text, cx),
+                        Some(text) => self.show.update(cx, |s, cx| s.set_playlist_name(&text, cx)),
                         None => {
-                            let now = self.playlist.name.clone().unwrap_or_default();
+                            let now = self.show.read(cx).playlist.name.clone().unwrap_or_default();
                             if let Some(s) = self.settings.as_mut() {
                                 s.typed = Some(now);
                             }
@@ -321,7 +321,7 @@ impl MediaPlayer {
         let first_remote = map.remote();
         match self.settings.as_mut() {
             Some(s) if s.selected == map.sharing() => {
-                self.sharing.step_size(by);
+                self.show.update(cx, |s, _| s.sharing.step_size(by));
                 cx.notify();
             }
             Some(s) if s.selected >= first_remote => {
@@ -330,9 +330,9 @@ impl MediaPlayer {
             }
             Some(s) if s.selected == 1 => {
                 s.typed = None;
-                self.set_still_seconds(step_still(self.still_seconds, by), cx);
+                self.show.update(cx, |s, cx| s.set_still_seconds(step_still(s.still_seconds, by), cx));
             }
-            Some(s) if s.selected == DISSOLVE_ROW => self.set_dissolve_secs(dissolve::step_dissolve(self.transitions.secs, by), cx),
+            Some(s) if s.selected == DISSOLVE_ROW => self.show.update(cx, |s, cx| s.set_dissolve_secs(dissolve::step_dissolve(s.transitions.secs, by), cx)),
             _ => {}
         }
     }
@@ -376,9 +376,8 @@ impl MediaPlayer {
         let secs = typed.parse().unwrap_or(0);
         s.typed = Some(typed);
         cx.stop_propagation();
-        self.set_still_seconds(secs, cx);
+        self.show.update(cx, |s, cx| s.set_still_seconds(secs, cx));
     }
-
 }
 
 #[cfg(test)]

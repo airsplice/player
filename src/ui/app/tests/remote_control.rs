@@ -11,31 +11,31 @@ fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext)
     // A clip asked for is opened in the background: each command is
     // followed here by letting that finish.
     let send = |vcx: &mut gpui::VisualTestContext, c: Command| {
-        view.update_in(vcx, |v, window, cx| v.remote_command(c, window, cx));
+        view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.remote_command(c, cx)));
         vcx.run_until_parked();
     };
-    let playing = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.shown.player.as_ref().map(|p| !p.is_paused()));
+    let playing = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, cx| v.show.read(cx).shown.player.as_ref().map(|p| !p.is_paused()));
 
     // As a listener sends them: carried out as they arrive.
-    let events = view.read_with(vcx, |v, _| v.remote.events.clone());
+    let events = view.read_with(vcx, |v, cx| v.show.read(cx).remote.events.clone());
     assert!(events.send(crate::remote::Event::Command(Command::Play(2))));
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(1));
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).tabs.current), Some(1));
     // A sweep across the clips while the window was busy: only the clip
     // it ended on is opened.
-    let opens = view.read_with(vcx, |v, _| v.opens);
+    let opens = view.read_with(vcx, |v, cx| v.show.read(cx).opens);
     for clip in [1, 2, 3, 1, 2, 3, 1] {
         assert!(events.send(crate::remote::Event::Command(Command::Play(clip))));
     }
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |v, _| (v.tabs.current, v.opens - opens)), (Some(0), 1), "one open, of the last clip asked for");
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).tabs.current, v.show.read(cx).opens - opens)), (Some(0), 1), "one open, of the last clip asked for");
     assert!(events.send(crate::remote::Event::Command(Command::Play(2))));
     vcx.run_until_parked();
     // Clips count from 1.
     send(vcx, Command::Play(3));
-    assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(2));
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).tabs.current), Some(2));
     send(vcx, Command::Play(9));
-    assert_eq!(view.read_with(vcx, |v, _| (v.tabs.current, v.notice.clone())), (Some(2), Some("No clip 9: the playlist has 3 entries".into())));
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).tabs.current, v.show.read(cx).notice.clone())), (Some(2), Some("No clip 9: the playlist has 3 entries".into())));
 
     // Pause and play set the state; they never toggle it.
     send(vcx, Command::Pause);
@@ -46,20 +46,20 @@ fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext)
     assert_eq!(playing(vcx), Some(true));
 
     send(vcx, Command::Volume(0.25));
-    assert_eq!(view.read_with(vcx, |v, _| v.volume), 0.25);
-    assert_eq!(view.read_with(vcx, |v, _| v.remote.status()), None, "nothing set yet");
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).volume), 0.25);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).remote.status()), None, "nothing set yet");
     send(vcx, Command::Intensity(0.4));
     send(vcx, Command::EndMode(EndMode::Loop));
-    assert_eq!(view.read_with(vcx, |v, _| v.remote.status()), Some("Loop  ·  Intensity 40%".into()));
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).remote.status()), Some("Loop  ·  Intensity 40%".into()));
     tick_until(&view, vcx, "the slide's picture", |v| v.shown.frame.is_some());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("sb-remote").is_some(), "shown in the status bar");
     assert!(vcx.debug_bounds("intensity").is_some(), "the picture dimmed");
-    assert_eq!(view.read_with(vcx, |v, _| v.upcoming()), None, "looping, so nothing comes next");
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).upcoming()), None, "looping, so nothing comes next");
 
     // Stop closes the clip: black.
     send(vcx, Command::Stop);
-    assert_eq!(view.read_with(vcx, |v, _| (v.tabs.active, v.shown.player.is_some())), (None, false));
+    assert_eq!(view.read_with(vcx, |v, cx| (v.show.read(cx).tabs.active, v.show.read(cx).shown.player.is_some())), (None, false));
     send(vcx, Command::Stop);
     send(vcx, Command::Next);
     assert_eq!(playing(vcx), Some(true));
@@ -68,42 +68,42 @@ fn remote_commands_play_pause_stop_and_set_levels(cx: &mut gpui::TestAppContext)
 
 #[gpui::test]
 fn a_remotes_play_mode_decides_how_a_clip_ends(cx: &mut gpui::TestAppContext) {
-    cx.update(bind_keys);
     let (dir, files) = slides("remote-end");
-    let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
-    let set = |vcx: &mut gpui::VisualTestContext, mode: EndMode| {
-        view.update_in(vcx, |v, window, cx| {
-            v.remote_command(crate::remote::Command::EndMode(mode), window, cx);
-            v.play_index(0, window, cx);
+    let show = cx.new(|cx| Show::headless(files, None, cx));
+    cx.run_until_parked();
+    show.update(cx, |v, cx| v.set_still_seconds(1, cx));
+    let set = |cx: &mut gpui::TestAppContext, mode: EndMode| {
+        show.update(cx, |v, cx| {
+            v.remote_command(crate::remote::Command::EndMode(mode), cx);
+            v.play_index(0, cx);
         });
-        vcx.run_until_parked();
+        cx.run_until_parked();
     };
 
     // Hold: the slide ends and stays, autoplay or not.
-    set(vcx, EndMode::Hold);
-    tick_until(&view, vcx, "the slide to end", |v| v.shown.ended);
-    assert_eq!(view.read_with(vcx, |v, _| (v.tabs.current, v.shown.frame.is_some())), (Some(0), true), "held on its picture");
+    set(cx, EndMode::Hold);
+    show_until(&show, cx, "the slide to end", |v| v.shown.ended);
+    assert_eq!(show.read_with(cx, |v, _| (v.tabs.current, v.shown.frame.is_some())), (Some(0), true), "held on its picture");
 
     // Loop: it plays again.
-    set(vcx, EndMode::Loop);
+    set(cx, EndMode::Loop);
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(1600) {
-        view.update_in(vcx, |v, window, cx| v.tick(window, cx));
-        assert_eq!(view.read_with(vcx, |v, _| (v.shown.ended, v.tabs.current)), (false, Some(0)), "looping");
+        show.update(cx, |v, cx| v.tick(cx));
+        assert_eq!(show.read_with(cx, |v, _| (v.shown.ended, v.tabs.current)), (false, Some(0)), "looping");
         std::thread::sleep(Duration::from_millis(5));
     }
 
     // Black: it closes.
-    set(vcx, EndMode::Black);
-    tick_until(&view, vcx, "the slide to close", |v| v.tabs.active.is_none());
+    set(cx, EndMode::Black);
+    show_until(&show, cx, "the slide to close", |v| v.tabs.active.is_none());
 
     // Playlist: as autoplay says. The command turned it off; switched
     // back on, it moves on again.
-    set(vcx, EndMode::Playlist);
-    assert!(view.read_with(vcx, |v, _| !v.autoplay));
-    view.update_in(vcx, |v, window, cx| v.toggle_autoplay(&ToggleAutoplay, window, cx));
-    tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
+    set(cx, EndMode::Playlist);
+    assert!(show.read_with(cx, |v, _| !v.autoplay));
+    show.update(cx, |v, cx| v.toggle_autoplay(cx));
+    show_until(&show, cx, "the second slide", |v| v.tabs.current == Some(1));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -113,9 +113,9 @@ fn a_remote_turns_autoplay_off(cx: &mut gpui::TestAppContext) {
     cx.update(bind_keys);
     let (dir, files) = slides("remote-autoplay");
     let (view, vcx) = cx.add_window_view(|window, cx| MediaPlayer::new(files, None, window, cx));
-    view.update_in(vcx, |v, _, cx| v.set_still_seconds(1, cx));
-    let autoplay = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.autoplay);
-    let switch_on = |vcx: &mut gpui::VisualTestContext| view.update_in(vcx, |v, window, cx| v.toggle_autoplay(&ToggleAutoplay, window, cx));
+    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.set_still_seconds(1, cx)));
+    let autoplay = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, cx| v.show.read(cx).autoplay);
+    let switch_on = |vcx: &mut gpui::VisualTestContext| view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.toggle_autoplay(cx)));
     assert!(autoplay(vcx), "on by default");
 
     // Switching any remote on turns it off; switching one off leaves it.
@@ -132,12 +132,12 @@ fn a_remote_turns_autoplay_off(cx: &mut gpui::TestAppContext) {
     // anything.
     view.update_in(vcx, |v, _, cx| v.remote_toggle(remote::DMX_ROW, false, cx));
     switch_on(vcx);
-    view.update_in(vcx, |v, window, cx| v.play_index(0, window, cx));
+    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.play_index(0, cx)));
     tick_until(&view, vcx, "the second slide", |v| v.tabs.current == Some(1));
-    view.update_in(vcx, |v, window, cx| v.remote_command(Command::Play(1), window, cx));
-    assert!(!autoplay(vcx) && !view.read_with(vcx, |v, _| v.snapshot(false).autoplay), "off, and saved");
+    view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.remote_command(Command::Play(1), cx)));
+    assert!(!autoplay(vcx) && !view.read_with(vcx, |v, cx| v.show.read(cx).snapshot(false).autoplay), "off, and saved");
     tick_until(&view, vcx, "the slide to end", |v| v.shown.ended);
-    assert_eq!(view.read_with(vcx, |v, _| v.tabs.current), Some(0), "stayed on it");
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).tabs.current), Some(0), "stayed on it");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -158,7 +158,7 @@ fn remote_control_is_set_up_in_the_settings(cx: &mut gpui::TestAppContext) {
         vcx.simulate_click(at, gpui::Modifiers::none());
         vcx.run_until_parked();
     };
-    let settings = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.remote.settings.clone());
+    let settings = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, cx| v.show.read(cx).remote.settings.clone());
     assert!(!settings(vcx).osc && !settings(vcx).dmx, "off until switched on");
     click(vcx, "settings-tab-remote");
 
@@ -198,14 +198,14 @@ fn remote_control_is_set_up_in_the_settings(cx: &mut gpui::TestAppContext) {
     // Each channel shows its value as the desk sends it, and a dash
     // once it goes quiet.
     let send = |vcx: &mut gpui::VisualTestContext, e: crate::remote::Event| {
-        view.update_in(vcx, |v, window, cx| v.remote_event(e, window, cx));
+        view.update_in(vcx, |v, _, cx| v.show.update(cx, |s, cx| s.remote_event(e, cx)));
         vcx.run_until_parked();
     };
     send(vcx, crate::remote::Event::Levels([0, 7, 20, 128, 0]));
-    assert_eq!(view.read_with(vcx, |v, _| v.remote.settings.channel_info(remote::CLIP_ROW, v.remote.levels)), Some(("Ch 508, 509".into(), Some("7".into()))));
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).remote.settings.channel_info(remote::CLIP_ROW, v.show.read(cx).remote.levels)), Some(("Ch 508, 509".into(), Some("7".into()))));
     assert!(vcx.debug_bounds("remote-clip-level").is_some() && vcx.debug_bounds("remote-volume-level").is_some());
     send(vcx, crate::remote::Event::Receiving(crate::remote::Source::Dmx, false));
-    assert_eq!(view.read_with(vcx, |v, _| v.remote.levels), None);
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).remote.levels), None);
 
     // MIDI Show Control: below DMX, so Up from the top wraps to its
     // last row and scrolls it into view.
@@ -225,13 +225,13 @@ fn remote_control_is_set_up_in_the_settings(cx: &mut gpui::TestAppContext) {
     vcx.simulate_keystrokes("1 5 0");
     assert_eq!(settings(vcx).msc_device, 111, "device IDs end at 111");
     send(vcx, crate::remote::Event::Msc("GO 3".into()));
-    assert_eq!(view.read_with(vcx, |v, _| v.remote.msc_last.clone()).as_deref(), Some("GO 3"));
+    assert_eq!(view.read_with(vcx, |v, cx| v.show.read(cx).remote.msc_last.clone()).as_deref(), Some("GO 3"));
 
-    let saved = view.read_with(vcx, |v, _| v.snapshot(false).remote);
+    let saved = view.read_with(vcx, |v, cx| v.show.read(cx).snapshot(false).remote);
     assert_eq!((saved.msc, saved.msc_device, saved.msc_any_format), (true, 111, false));
     assert_eq!((saved.osc, saved.osc_port, saved.dmx_protocol.as_str(), saved.dmx_address), (true, 9001, "sacn", 508));
     assert!(saved.dmx_wide_clip && saved.dmx_control && saved.dmx_volume && !saved.dmx_intensity);
     // Tests never open ports.
-    view.update(vcx, |v, _| v.sync_remote());
-    assert!(view.read_with(vcx, |v, _| v.remote.running.is_none()));
+    view.update(vcx, |v, cx| v.show.update(cx, |s, _| s.remote.sync(false)));
+    assert!(view.read_with(vcx, |v, cx| v.show.read(cx).remote.running.is_none()));
 }

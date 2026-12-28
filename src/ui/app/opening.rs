@@ -10,12 +10,12 @@
 use std::path::PathBuf;
 
 use super::loaded::{Loaded, image_to_render};
-use crate::media::Player;
+use crate::media::{OpenOptions, Opener};
 use crate::ui::format::file_name;
 
 /// An entry asked for, while it is being opened.
 pub(super) struct Opening {
-    /// Which open this is (`MediaPlayer::opens` when it was asked for).
+    /// Which open this is (`Show::opens` when it was asked for).
     pub(super) seq: u64,
     pub(super) ix: usize,
     pub(super) path: PathBuf,
@@ -29,6 +29,8 @@ pub(super) struct Opening {
 
 /// All that opening a file takes, so it can be done on any thread.
 pub(super) struct OpenSpec {
+    /// What opens it: the playback engine in the app, a fake in tests.
+    pub(super) opener: Opener,
     pub(super) path: PathBuf,
     /// The sound output device's stable id; `None` for the system's.
     pub(super) audio: Option<String>,
@@ -48,16 +50,17 @@ pub(super) struct OpenSpec {
 impl OpenSpec {
     /// Open the file, paused. One that cannot be opened says why.
     pub(super) fn open(self) -> Loaded {
-        match Player::open_sized(&self.path, self.audio.as_deref(), self.volume, self.muted, self.limit) {
+        let options = OpenOptions { audio: self.audio.clone(), volume: self.volume, muted: self.muted, limit: self.limit };
+        match (self.opener)(&self.path, &options) {
             Ok(mut player) => {
                 // Paused before anything else, so none of its sound is
                 // heard until it is put on screen.
                 player.set_paused(true);
                 player.set_upscaling(self.upscaling);
                 player.set_still_duration(self.still);
-                let cover = player.info.cover.as_ref().map(image_to_render);
-                let error = (player.info.video_unsupported.clone().map(|why| format!("Playing audio only: {why}")))
-                    .or_else(|| player.info.audio_unavailable.clone().map(|why| format!("Playing without sound: {why}")));
+                let cover = player.info().cover.as_ref().map(image_to_render);
+                let error = (player.info().video_unsupported.clone().map(|why| format!("Playing audio only: {why}")))
+                    .or_else(|| player.info().audio_unavailable.clone().map(|why| format!("Playing without sound: {why}")));
                 if self.start_at > 0.0 {
                     player.seek(self.start_at);
                 }

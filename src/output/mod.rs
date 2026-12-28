@@ -30,13 +30,14 @@ pub mod syphon;
 mod spout;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::media::bus::{self, Sound};
+use crate::media::held;
 
 /// How far behind real time sound is taken, and pictures held.
 pub const DELAY: Duration = Duration::from_millis(80);
@@ -187,6 +188,22 @@ struct Feed {
     thread: Option<JoinHandle<()>>,
     /// A picture the output had no room for: see `picture`.
     waiting: Option<Picture>,
+    /// The output's thread died of a panic: see `Mixer::died`.
+    dead: Arc<AtomicBool>,
+}
+
+/// Held by the mixer's thread and each output's for as long as it runs:
+/// if the thread dies of a panic, the flag says so, for `Mixer::died` to
+/// find and the window to show. Without it the pictures would stop
+/// leaving and nothing would say why.
+struct Watch(Arc<AtomicBool>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Feed {
@@ -196,9 +213,12 @@ impl Feed {
         // A few pictures' worth: enough to ride out a hiccup, little
         // enough that a slow output falls behind by no more than that.
         let (tx, rx) = sync_channel::<Item>(8);
+        let dead = Arc::new(AtomicBool::new(false));
+        let watch = Watch(dead.clone());
         let thread = std::thread::Builder::new()
             .name(format!("output-{kind:?}").to_lowercase())
             .spawn(move || {
+                let _watch = watch;
                 while let Ok(item) = rx.recv() {
                     match item {
                         Item::Picture(p) => sink.picture(&p),
@@ -207,7 +227,7 @@ impl Feed {
                 }
             })
             .expect("starting an output thread");
-        Feed { kind, tx: Some(tx), sound, demand, thread: Some(thread), waiting: None }
+        Feed { kind, tx: Some(tx), sound, demand, thread: Some(thread), waiting: None, dead }
     }
 
     /// Pass sound on, dropping it when the output is behind.
@@ -257,6 +277,9 @@ struct State {
     /// Counts each output's starts and stops, so one opened in its turn
     /// (see `Setup`) is not started after it was stopped again.
     asked: HashMap<Kind, u64>,
+    /// Makes the mixer's thread panic.
+    #[cfg(test)]
+    trip: bool,
 }
 
 /// What opens an output's sink, on whichever thread starts it.
@@ -296,6 +319,8 @@ struct Shared {
     setup: Mutex<Setup>,
     setup_wake: Condvar,
     threads: Mutex<Threads>,
+    /// The mixer's thread died of a panic: see `Mixer::died`.
+    mixer_died: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -317,7 +342,7 @@ pub struct Shower(Arc<Shared>);
 impl Shower {
     /// Hand the mixer what is on air. Call it when that changes.
     pub fn show(&self, scene: Scene) {
-        let mut st = self.0.state.lock().unwrap();
+        let mut st = held(&self.0.state);
         if st.feeds.is_empty() {
             return;
         }
@@ -328,7 +353,7 @@ impl Shower {
 
     /// Whether any output is running.
     pub fn any(&self) -> bool {
-        !self.0.state.lock().unwrap().feeds.is_empty()
+        !held(&self.0.state).feeds.is_empty()
     }
 
     /// Outputs started so far. One that starts has seen nothing yet, so
@@ -348,7 +373,7 @@ impl Shared {
     /// Take the `kind` output out, so nothing more goes to it. What is
     /// returned still has to be closed.
     fn take(&self, kind: Kind) -> Vec<Feed> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = held(&self.state);
         let (gone, kept) = std::mem::take(&mut st.feeds).into_iter().partition(|f| f.kind == kind);
         st.feeds = kept;
         if !st.feeds.iter().any(|f| f.sound) {
@@ -361,7 +386,7 @@ impl Shared {
     /// asked of it (`None`: whatever was). Any it replaces is returned, to
     /// be closed.
     fn add(self: &Arc<Self>, kind: Kind, sink: Box<dyn Sink>, asked: Option<u64>) -> Vec<Feed> {
-        if asked.is_some_and(|n| self.state.lock().unwrap().asked.get(&kind) != Some(&n)) {
+        if asked.is_some_and(|n| held(&self.state).asked.get(&kind) != Some(&n)) {
             // Stopped, or started again, while this one waited its turn.
             drop(sink);
             return Vec::new();
@@ -369,12 +394,12 @@ impl Shared {
         let gone = self.take(kind);
         let feed = Feed::start(kind, sink);
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = held(&self.state);
             st.feeds.push(feed);
             bus::bus().set_on(st.feeds.iter().any(|f| f.sound));
         }
         self.starts.fetch_add(1, Ordering::Relaxed);
-        let mut threads = self.threads.lock().unwrap();
+        let mut threads = held(&self.threads);
         if threads.mixer.is_none() {
             let shared = self.clone();
             threads.mixer = Some(std::thread::Builder::new().name("output-mixer".into()).spawn(move || mix(&shared)).expect("starting the output mixer"));
@@ -386,11 +411,11 @@ impl Shared {
 
     /// Give the setup thread a job, starting the thread if need be.
     fn later(self: &Arc<Self>, job: Job) {
-        let mut setup = self.setup.lock().unwrap();
+        let mut setup = held(&self.setup);
         setup.jobs.push_back(job);
         setup.busy += 1;
         drop(setup);
-        let mut threads = self.threads.lock().unwrap();
+        let mut threads = held(&self.threads);
         if threads.setup.is_none() {
             let shared = self.clone();
             threads.setup = Some(std::thread::Builder::new().name("output-setup".into()).spawn(move || set_up(&shared)).expect("starting the output setup thread"));
@@ -401,7 +426,7 @@ impl Shared {
 
     /// Count one more start or stop asked of `kind`.
     fn ask(&self, kind: Kind) -> u64 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = held(&self.state);
         let n = st.asked.entry(kind).or_insert(0);
         *n += 1;
         *n
@@ -410,8 +435,8 @@ impl Shared {
 
 impl Mixer {
     pub fn new() -> Self {
-        let state = State { scene: None, canvas: SIZES[1], feeds: Vec::new(), stop: false, asked: HashMap::new() };
-        let shared = Shared { state: Mutex::new(state), wake: Condvar::new(), starts: AtomicU64::new(0), setup: Mutex::default(), setup_wake: Condvar::new(), threads: Mutex::default() };
+        let state = State { scene: None, canvas: SIZES[1], feeds: Vec::new(), stop: false, asked: HashMap::new(), #[cfg(test)] trip: false };
+        let shared = Shared { state: Mutex::new(state), wake: Condvar::new(), starts: AtomicU64::new(0), setup: Mutex::default(), setup_wake: Condvar::new(), threads: Mutex::default(), mixer_died: Arc::default() };
         Mixer { shared: Arc::new(shared) }
     }
 
@@ -422,12 +447,12 @@ impl Mixer {
 
     /// Whether any output is running.
     pub fn any(&self) -> bool {
-        !self.shared.state.lock().unwrap().feeds.is_empty()
+        !held(&self.shared.state).feeds.is_empty()
     }
 
     /// The outputs running.
     pub fn running(&self) -> Vec<Kind> {
-        self.shared.state.lock().unwrap().feeds.iter().map(|f| f.kind).collect()
+        held(&self.shared.state).feeds.iter().map(|f| f.kind).collect()
     }
 
     /// Start `sink` as the `kind` output, replacing any running.
@@ -450,7 +475,7 @@ impl Mixer {
     /// How each output opened since this was last asked went: why it
     /// could not start, or `None` if it did.
     pub fn opened(&self) -> Vec<(Kind, Option<String>)> {
-        std::mem::take(&mut self.shared.setup.lock().unwrap().opened)
+        std::mem::take(&mut held(&self.shared.setup).opened)
     }
 
     /// Stop the `kind` output: nothing more goes to it from now, and it
@@ -461,6 +486,44 @@ impl Mixer {
         self.close(gone);
     }
 
+    /// The outputs that stopped since this was last asked because a
+    /// thread died of a panic, and why: the one output whose own thread
+    /// died, or every output if the mixer's did. They are taken out and
+    /// closed; switching one on again starts it afresh (and the mixer's
+    /// thread with it).
+    pub fn died(&mut self) -> Vec<(Kind, String)> {
+        let mut said = Vec::new();
+        let mut gone = Vec::new();
+        if self.shared.mixer_died.swap(false, Ordering::AcqRel) {
+            log::error!("the output mixer thread died");
+            let feeds = std::mem::take(&mut held(&self.shared.state).feeds);
+            bus::bus().set_on(false);
+            said.extend(feeds.iter().map(|f| (f.kind, "the mixer thread failed".to_string())));
+            gone.extend(feeds);
+            // It has ended, or is about to: the next output started
+            // starts another.
+            let mixer = held(&self.shared.threads).mixer.take();
+            if let Some(t) = mixer {
+                let _ = t.join();
+            }
+        }
+        let dead: Vec<Kind> = held(&self.shared.state).feeds.iter().filter(|f| f.dead.load(Ordering::Acquire)).map(|f| f.kind).collect();
+        for kind in dead {
+            log::error!("the {} output's thread died", kind.label());
+            said.push((kind, "its thread failed".to_string()));
+            gone.extend(self.shared.take(kind));
+        }
+        self.close(gone);
+        said
+    }
+
+    /// Make the mixer's thread panic.
+    #[cfg(test)]
+    pub(crate) fn trip(&self) {
+        held(&self.shared.state).trip = true;
+        self.shared.wake.notify_all();
+    }
+
     fn close(&self, gone: Vec<Feed>) {
         if !gone.is_empty() {
             self.shared.later(Job::Close(gone));
@@ -469,11 +532,11 @@ impl Mixer {
 
     /// The canvas size outputs are composed at.
     pub fn canvas(&self) -> (u32, u32) {
-        self.shared.state.lock().unwrap().canvas
+        held(&self.shared.state).canvas
     }
 
     pub fn set_canvas(&self, size: (u32, u32)) {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = held(&self.shared.state);
         st.canvas = size;
         // Compose what is up again at the new size.
         if st.scene.is_none() {
@@ -492,8 +555,8 @@ impl Mixer {
     /// to start has.
     #[cfg(test)]
     pub(crate) fn settle(&self) {
-        let setup = self.shared.setup.lock().unwrap();
-        drop(self.shared.setup_wake.wait_while(setup, |s| s.busy > 0).unwrap());
+        let setup = held(&self.shared.setup);
+        drop(self.shared.setup_wake.wait_while(setup, |s| s.busy > 0).unwrap_or_else(std::sync::PoisonError::into_inner));
     }
 }
 
@@ -501,14 +564,14 @@ impl Mixer {
 /// it went. Any output it replaces is returned, to be closed.
 fn open_now(shared: &Arc<Shared>, kind: Kind, asked: u64, open: Open) -> Vec<Feed> {
     // Stopped, or asked for again, while it waited its turn: not opened.
-    if shared.state.lock().unwrap().asked.get(&kind) != Some(&asked) {
+    if held(&shared.state).asked.get(&kind) != Some(&asked) {
         return Vec::new();
     }
     let (gone, problem) = match open() {
         Ok(sink) => (shared.add(kind, sink, Some(asked)), None),
         Err(e) => (Vec::new(), Some(format!("{e:#}"))),
     };
-    shared.setup.lock().unwrap().opened.push((kind, problem));
+    held(&shared.setup).opened.push((kind, problem));
     gone
 }
 
@@ -517,8 +580,8 @@ fn open_now(shared: &Arc<Shared>, kind: Kind, asked: u64, open: Open) -> Vec<Fee
 fn set_up(shared: &Arc<Shared>) {
     loop {
         let (job, quitting) = {
-            let setup = shared.setup.lock().unwrap();
-            let mut setup = shared.setup_wake.wait_while(setup, |s| s.jobs.is_empty() && !s.quit).unwrap();
+            let setup = held(&shared.setup);
+            let mut setup = shared.setup_wake.wait_while(setup, |s| s.jobs.is_empty() && !s.quit).unwrap_or_else(std::sync::PoisonError::into_inner);
             match setup.jobs.pop_front() {
                 Some(job) => (job, setup.quit),
                 None => return,
@@ -530,7 +593,7 @@ fn set_up(shared: &Arc<Shared>) {
             Job::Open(kind, asked, open) if !quitting => drop(open_now(shared, kind, asked, open)),
             Job::Open(..) => {}
         }
-        shared.setup.lock().unwrap().busy -= 1;
+        held(&shared.setup).busy -= 1;
         shared.setup_wake.notify_all();
     }
 }
@@ -538,14 +601,14 @@ fn set_up(shared: &Arc<Shared>) {
 impl Drop for Mixer {
     fn drop(&mut self) {
         let feeds = {
-            let mut st = self.shared.state.lock().unwrap();
+            let mut st = held(&self.shared.state);
             st.stop = true;
             std::mem::take(&mut st.feeds)
         };
         self.shared.wake.notify_all();
-        self.shared.setup.lock().unwrap().quit = true;
+        held(&self.shared.setup).quit = true;
         self.shared.setup_wake.notify_all();
-        let threads = std::mem::take(&mut *self.shared.threads.lock().unwrap());
+        let threads = std::mem::take(&mut *held(&self.shared.threads));
         if let Some(t) = threads.mixer {
             let _ = t.join();
         }
@@ -561,29 +624,36 @@ impl Drop for Mixer {
 /// The mixer thread: composes each new scene, holds pictures back by
 /// [`DELAY`], takes the sound from the bus, and passes both on.
 fn mix(shared: &Shared) {
-    let mut held: VecDeque<Picture> = VecDeque::new();
+    // First, so it is dropped last: the locks are free again by then.
+    let _watch = Watch(shared.mixer_died.clone());
+    let mut waiting: VecDeque<Picture> = VecDeque::new();
     let mut last_canvas = (0, 0);
     let mut last_scene: Option<Scene> = None;
     let mut was_wanted = false;
     loop {
         let (scene, canvas) = {
-            let st = shared.state.lock().unwrap();
-            let (mut st, _) = shared.wake.wait_timeout_while(st, Duration::from_millis(10), |s| s.scene.is_none() && !s.stop).unwrap();
+            let st = held(&shared.state);
+            let (mut st, _) = shared.wake.wait_timeout_while(st, Duration::from_millis(10), |s| s.scene.is_none() && !s.stop).unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.stop {
                 return;
+            }
+            #[cfg(test)]
+            if st.trip {
+                st.trip = false;
+                panic!("tripped by a test");
             }
             (st.scene.take(), st.canvas)
         };
         // A new canvas size composes the last scene again, as does an
         // output starting to want pictures after none did.
-        let wanted = shared.state.lock().unwrap().feeds.iter().any(|f| (f.demand)());
+        let wanted = held(&shared.state).feeds.iter().any(|f| (f.demand)());
         let refresh = canvas != last_canvas || (wanted && !was_wanted);
         was_wanted = wanted;
         let scene = scene.or_else(|| last_scene.clone().filter(|_| refresh));
         match scene {
             Some(scene) if wanted => {
                 let composed = compose::compose(&scene.layers, scene.intensity, canvas);
-                held.push_back(Picture { image: composed.image, alpha: composed.alpha, fps: scene.fps, at: scene.at });
+                waiting.push_back(Picture { image: composed.image, alpha: composed.alpha, fps: scene.fps, at: scene.at });
                 last_canvas = canvas;
                 last_scene = Some(scene);
             }
@@ -592,12 +662,12 @@ fn mix(shared: &Shared) {
             None => {}
         }
         let now = Instant::now();
-        let mut st = shared.state.lock().unwrap();
+        let mut st = held(&shared.state);
         for f in &mut st.feeds {
             f.pass_on();
         }
-        while held.front().is_some_and(|p| p.at + DELAY <= now) {
-            let p = held.pop_front().unwrap();
+        while waiting.front().is_some_and(|p| p.at + DELAY <= now) {
+            let p = waiting.pop_front().unwrap();
             for f in &mut st.feeds {
                 f.picture(p.clone());
             }
@@ -624,6 +694,71 @@ mod tests {
         fn picture(&mut self, p: &Picture) {
             self.0.lock().unwrap().push(p.image.size());
         }
+    }
+
+    /// An output that panics at its first picture.
+    struct Faulty;
+
+    impl Sink for Faulty {
+        fn picture(&mut self, _: &Picture) {
+            panic!("tripped by a test");
+        }
+    }
+
+    /// Wait, within bounds, for the mixer to say what died.
+    fn died(outputs: &mut Mixer) -> Vec<(Kind, String)> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let died = outputs.died();
+            if !died.is_empty() || Instant::now() >= deadline {
+                return died;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn an_output_whose_thread_dies_is_reported_and_taken_out() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Mixer::new();
+        outputs.set_canvas((64, 36));
+        outputs.start(Kind::Omt, Box::new(Faulty));
+        outputs.start(Kind::Syphon, Box::new(Recorder(got.clone())));
+        assert!(outputs.died().is_empty());
+        outputs.show(Scene { layers: Vec::new(), intensity: 1.0, fps: 30.0, at: Instant::now() });
+        assert_eq!(died(&mut outputs), vec![(Kind::Omt, "its thread failed".to_string())]);
+        assert_eq!(outputs.running(), vec![Kind::Syphon], "the other output carries on");
+        assert!(outputs.died().is_empty(), "said once");
+        // And still gets pictures.
+        let before = got.lock().unwrap().len();
+        outputs.show(Scene { layers: Vec::new(), intensity: 0.5, fps: 30.0, at: Instant::now() });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got.lock().unwrap().len() == before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got.lock().unwrap().len() > before);
+    }
+
+    #[test]
+    fn a_mixer_thread_that_dies_is_reported_and_outputs_can_start_again() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Mixer::new();
+        outputs.set_canvas((64, 36));
+        outputs.start(Kind::Omt, Box::new(Recorder(got.clone())));
+        outputs.trip();
+        assert_eq!(died(&mut outputs), vec![(Kind::Omt, "the mixer thread failed".to_string())]);
+        // None of this panics on the lock the dead thread held.
+        assert!(!outputs.any() && outputs.running().is_empty());
+        outputs.show(Scene { layers: Vec::new(), intensity: 1.0, fps: 30.0, at: Instant::now() });
+        // Switched on again, it runs on a new mixer thread.
+        outputs.start(Kind::Omt, Box::new(Recorder(got.clone())));
+        outputs.show(Scene { layers: Vec::new(), intensity: 1.0, fps: 30.0, at: Instant::now() });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!got.lock().unwrap().is_empty(), "no picture after the mixer was started again");
+        assert!(outputs.died().is_empty());
     }
 
     #[test]

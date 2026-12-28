@@ -85,29 +85,27 @@ const IMPORT_SLACK_BYTES: u64 = 4096;
 
 /// A picture lent out of the decoder's buffer: the GPU reads it in place
 /// (GPUI's `YuvPlanes::Col128`), so the CPU never touches it. The buffer
-/// stays out of use until this is dropped.
-pub struct Tiled {
-    pub luma: DmaPlane,
-    pub chroma: DmaPlane,
-    pub width: u32,
-    pub height: u32,
+/// stays out of use until this is dropped. It leaves this module only
+/// inside the GPUI picture made from it (`into_image`), so nothing
+/// outside knows the decoder's buffers or their layout.
+struct Tiled {
+    luma: DmaPlane,
+    chroma: DmaPlane,
+    width: u32,
+    height: u32,
     /// Rows per luma column.
-    pub column_height: u32,
-    pub ten_bit: bool,
-    pub lease: Lease,
+    column_height: u32,
+    ten_bit: bool,
+    /// Held, never read: its drop gives the buffer back to the decoder.
+    _lease: Lease,
 }
 
-/// One plane's dma-buf.
-#[derive(Clone)]
-pub struct DmaPlane {
-    pub fd: Arc<OwnedFd>,
-    pub size: u64,
-    /// Unique to this buffer for the life of the process.
-    pub key: u64,
-}
+/// One plane's dma-buf, as GPUI imports it: `key` is unique to the buffer
+/// for the life of the process.
+use gpui::DmaPlane;
 
 /// Marks a lent buffer as out of use until dropped.
-pub struct Lease(Arc<AtomicBool>);
+struct Lease(Arc<AtomicBool>);
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -115,17 +113,49 @@ impl Drop for Lease {
     }
 }
 
+/// The picture `image` was made from, if it is one of this decoder's.
+fn lent(image: &gpui::YuvImage) -> Option<&Tiled> {
+    match image.planes() {
+        gpui::YuvPlanes::Col128 { hold, .. } => hold.downcast_ref::<Tiled>(),
+        _ => None,
+    }
+}
+
+/// A lent picture as BGRA, read back on the CPU for what needs it (sharing
+/// with other apps); black if it is not one of this decoder's or cannot
+/// be read.
+pub fn lent_bgra(image: &gpui::YuvImage) -> Vec<u8> {
+    lent(image).map_or_else(|| vec![0; image.width() as usize * image.height() as usize * 4], Tiled::to_bgra)
+}
+
+/// A lent picture as NV12, read back on the CPU for what sends video as
+/// planes; `None` if it is not one of this decoder's or cannot be read.
+pub fn lent_nv12(image: &gpui::YuvImage) -> Option<(super::super::yuv::Plane, super::super::yuv::Plane)> {
+    lent(image)?.to_nv12()
+}
+
 impl Tiled {
+    /// The picture as GPUI draws it, reading the buffer in place. The
+    /// picture itself rides along as what holds the buffer, so it goes
+    /// back to the decoder when GPUI lets the image go, and the CPU can
+    /// still read it meanwhile (`lent_bgra`, `lent_nv12`).
+    fn into_image(self) -> gpui::YuvImage {
+        let matrix = super::super::yuv::gpu_matrix(self.height as usize);
+        let (width, height, column_height, ten_bit) = (self.width, self.height, self.column_height, self.ten_bit);
+        let (luma, chroma) = (self.luma.clone(), self.chroma.clone());
+        gpui::YuvImage::col128(width, height, luma, chroma, column_height, ten_bit, Box::new(self), matrix)
+    }
+
     /// BGRA on the CPU, for what needs it (sharing with other apps,
     /// upscaling).
-    pub fn to_bgra(&self) -> Vec<u8> {
+    fn to_bgra(&self) -> Vec<u8> {
         self.read(|tiles| tiles.to_bgra()).unwrap_or_else(|| vec![0; self.width as usize * self.height as usize * 4])
     }
 
     /// NV12 on the CPU (luma, then the Cb, Cr pairs), 10-bit samples
     /// shifted to 8, for what sends video as planes. `None` if the buffer
     /// cannot be read.
-    pub fn to_nv12(&self) -> Option<(super::super::yuv::Plane, super::super::yuv::Plane)> {
+    fn to_nv12(&self) -> Option<(super::super::yuv::Plane, super::super::yuv::Plane)> {
         match self.read(|tiles| tiles.to_nv12())? {
             Picture::Nv12 { y, cb_cr } => Some((y, cb_cr)),
             _ => None,
@@ -669,7 +699,7 @@ impl Device {
             height: self.height,
             column_height: self.column_height as u32,
             ten_bit: self.ten_bit,
-            lease: Lease(c.lent.clone()),
+            _lease: Lease(c.lent.clone()),
         })
     }
 
@@ -828,7 +858,7 @@ impl Worker {
         let frame = (pts >= self.discard_before).then(|| {
             if let Some(tiled) = dev.lend(index) {
                 let (width, height) = (tiled.width, tiled.height);
-                return DecodedFrame { pts, width, height, picture: Picture::Tiled(tiled) };
+                return DecodedFrame { pts, width, height, picture: Picture::Lent(tiled.into_image()) };
             }
             let scale = super::super::yuv::scale_for(w, h, self.limit);
             let (picture, width, height) = dev.picture(index, scale);
@@ -965,5 +995,46 @@ mod tests {
         assert_eq!(super::CID_HEVC_SPS, 0x00a4_0a90);
         assert_eq!(super::CID_HEVC_START_CODE, 0x00a4_0a96);
         assert_eq!(super::FMT_HEVC_SLICE, u32::from_le_bytes(*b"S265"));
+    }
+
+    /// A plane of `bytes`, each `value`, in an anonymous file standing in
+    /// for the decoder's dma-buf.
+    fn plane(bytes: usize, value: u8, key: u64) -> super::DmaPlane {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        // SAFETY: a new anonymous file, owned from here on.
+        let fd = unsafe { libc::memfd_create(c"airsplice-test-plane".as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create");
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.write_all(&vec![value; bytes]).unwrap();
+        super::DmaPlane { fd: std::sync::Arc::new(file.into()), size: bytes as u64, key }
+    }
+
+    /// The lent picture leaves the decoder as GPUI's own picture type and
+    /// nothing else: what draws it needs no V4L2 type, the pixels can be
+    /// read back through the image alone, and the buffer goes back to the
+    /// decoder when the image is let go.
+    #[test]
+    fn a_lent_picture_is_gpuis_picture_and_gives_its_buffer_back() {
+        use std::sync::atomic::Ordering;
+        let lent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // One 128-pixel column, 16 rows: mid grey.
+        let tiled = super::Tiled { luma: plane(128 * 16, 128, 1), chroma: plane(128 * 8, 128, 2), width: 128, height: 16, column_height: 16, ten_bit: false, _lease: super::Lease(lent.clone()) };
+        let image = tiled.into_image();
+        assert_eq!((image.width(), image.height()), (128, 16));
+        assert!(matches!(image.planes(), gpui::YuvPlanes::Col128 { column_height: 16, ten_bit: false, .. }));
+        let bgra = super::lent_bgra(&image);
+        assert_eq!(bgra.len(), 128 * 16 * 4);
+        let px = &bgra[..4];
+        assert!(px[..3].iter().all(|c| (120..=140).contains(c)) && px[3] == 255, "mid grey, opaque: {px:?}");
+        let (y, cb_cr) = super::lent_nv12(&image).expect("read back as planes");
+        assert!(y.len() == 128 * 16 && cb_cr.len() == 64 * 8 * 2 && y.iter().all(|v| *v == 128));
+        assert!(lent.load(Ordering::Acquire), "still lent while the image lives");
+        drop(image);
+        assert!(!lent.load(Ordering::Acquire), "the buffer went back when the image was dropped");
+        // An image that is not one of this decoder's reads as black, and has no planes to give.
+        let other = gpui::YuvImage::new(2, 2, vec![0u8; 4], vec![0u8; 2], crate::media::video::yuv::gpu_matrix(2));
+        assert_eq!(super::lent_bgra(&other), vec![0; 16]);
+        assert!(super::lent_nv12(&other).is_none());
     }
 }

@@ -34,13 +34,13 @@ gif = "0.14"
 # VP8 video: our own decoder (crates/vp8).
 airsplice-vp8 = { path = "crates/vp8" }
 # Art-Net and sACN packets (airsplice-common).
-airsplice-dmx = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+airsplice-dmx = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 # .airsplice playlist files (airsplice-common).
-airsplice-file = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+airsplice-file = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 # The palette, icons and small components the apps share, the macOS screen
 # covering, and the allocator setting.
-airsplice-ui = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
-airsplice-memory = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+airsplice-ui = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
+airsplice-memory = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 rayon = "1.10"
 anyhow = "1"
 log = "0.4"
@@ -66,13 +66,13 @@ pollster = "1"
 # listening ports with other show software on the same machine; if-addrs
 # lists the network interfaces, so sACN's multicast is joined on each one
 # and not just the default.
-airsplice-remote = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
-airsplice-midi = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+airsplice-remote = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
+airsplice-midi = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 socket2 = { version = "0.6.5", features = ["all"] }
 if-addrs = "0.15.0"
 async-channel = "2.5.0"
 # OMT output (airsplice-common).
-airsplice-omt = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+airsplice-omt = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 
 [profile.dev]
 # This crate too: per-pixel work and the image crate's generic code (built
@@ -109,7 +109,7 @@ cpal = { version = "0.18.2", features = ["pulseaudio"] }
 # The window handle souvlaki needs for Windows media controls.
 raw-window-handle = "0.6"
 # Spout output (airsplice-common).
-airsplice-spout = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+airsplice-spout = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 
 # The Windows exe's icon and title: see build.rs.
 [target.'cfg(windows)'.build-dependencies]
@@ -127,7 +127,7 @@ objc2-core-foundation = "0.3.2"
 # The output windows' native window, to place them over the menu bar.
 raw-window-handle = "0.6"
 # Syphon output (airsplice-common).
-airsplice-syphon = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+airsplice-syphon = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 # Real-time upscaling with MetalFX, the system's GPU upscaler.
 objc2 = "0.6"
 objc2-metal = "0.3.2"
@@ -149,12 +149,14 @@ symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }
 symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
 # Builds on Linux with current libc; see vendor/xattr/PATCHED.md in
 # airsplice-common.
-xattr = { git = "https://github.com/airsplice/common", tag = "v0.2.0" }
+xattr = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 # Parses 4K wavefront HEVC streams; see vendor/cros-codecs/PATCHED.md.
 cros-codecs = { path = "vendor/cros-codecs" }
-# Draws 4:2:0 video on the GPU on Linux; see vendor/gpui/PATCHED.md.
-gpui = { path = "vendor/gpui" }
-# Imports the HEVC decoder's buffers for GPUI; see vendor/blade-graphics/PATCHED.md.
-blade-graphics = { path = "vendor/blade-graphics" }
+# Draws 4:2:0 video on the GPU on Linux; see vendor/gpui/PATCHED.md in
+# airsplice-common. Every Airsplice tool is built on this copy.
+gpui = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
+# Imports the HEVC decoder's buffers for GPUI; see
+# vendor/blade-graphics/PATCHED.md in airsplice-common.
+blade-graphics = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
 # Adds a header the ARM assembly needs; see vendor/rav1d/PATCHED.md.
 rav1d = { path = "vendor/rav1d" }

@@ -18,12 +18,12 @@ impl MediaPlayer {
                     .text_color(Theme::text_muted())
                     .child({
                         // Stills count for the time they show, when timed.
-                        let durations: Option<f64> = self.playlist.entries.iter().map(|p| self.entry_duration(p)).sum();
+                        let durations: Option<f64> = self.show.read(cx).playlist.entries.iter().map(|p| self.show.read(cx).entry_duration(p)).sum();
                         match durations {
-                            Some(total) if !self.playlist.entries.is_empty() => {
-                                format!("PLAYLIST  {}  ·  {}", self.playlist.entries.len(), format_length(total))
+                            Some(total) if !self.show.read(cx).playlist.entries.is_empty() => {
+                                format!("PLAYLIST  {}  ·  {}", self.show.read(cx).playlist.entries.len(), format_length(total))
                             }
-                            _ => format!("PLAYLIST  {}", self.playlist.entries.len()),
+                            _ => format!("PLAYLIST  {}", self.show.read(cx).playlist.entries.len()),
                         }
                     }),
             )
@@ -43,10 +43,10 @@ impl MediaPlayer {
                             .rounded(px(4.))
                             .text_xs()
                             .cursor_pointer()
-                            .text_color(if self.autoplay { Theme::accent() } else { Theme::text_placeholder() })
-                            .when(self.autoplay, |el| el.bg(Theme::selected()))
+                            .text_color(if self.show.read(cx).autoplay { Theme::accent() } else { Theme::text_placeholder() })
+                            .when(self.show.read(cx).autoplay, |el| el.bg(Theme::selected()))
                             .hover(|s| s.bg(Theme::hover()))
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_autoplay(&ToggleAutoplay, window, cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.show.update(cx, |s, cx| s.toggle_autoplay(cx))))
                             .child("Autoplay"),
                     )
                     .child(icon_button("pl-add", Icon::Plus, false, cx.listener(|this, _, window, cx| {
@@ -54,7 +54,7 @@ impl MediaPlayer {
                     }))),
             );
 
-        let body: AnyElement = if self.playlist.entries.is_empty() {
+        let body: AnyElement = if self.show.read(cx).playlist.entries.is_empty() {
             div()
                 .flex_1()
                 .flex()
@@ -73,10 +73,12 @@ impl MediaPlayer {
             // the monospaced font's character width; none if no entry has
             // a time.
             let time_column = self
+                .show
+                .read(cx)
                 .playlist
                 .entries
                 .iter()
-                .filter_map(|p| self.entry_duration(p))
+                .filter_map(|p| self.show.read(cx).entry_duration(p))
                 .map(|d| format_length(d).chars().count())
                 .max()
                 .map(|chars| px(chars as f32 * MONO_XS_CHAR + 1.));
@@ -85,7 +87,7 @@ impl MediaPlayer {
                 .flex_1()
                 .overflow_y_scroll()
                 .py(px(2.))
-                .children(self.playlist.rows().into_iter().map(|row| {
+                .children(self.show.read(cx).playlist.rows().into_iter().map(|row| {
                     let (ix, depth) = match row {
                         Row::Entry { ix, depth } => (ix, depth),
                         Row::Folder { path, name, depth, count, collapsed } => {
@@ -105,20 +107,20 @@ impl MediaPlayer {
                                 .border_color(gpui::transparent_black())
                                 .hover(|s| s.bg(Theme::hover()))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(path.clone(), cx)))
+                                .on_click(cx.listener(move |this, _, _, cx| this.show.update(cx, |s, cx| s.toggle_folder(path.clone(), cx))))
                                 .child(icon(if collapsed { Icon::Folder } else { Icon::FolderOpen }, px(14.), Theme::text_muted()))
                                 .child(one_line(div().text_sm().text_color(Theme::text_muted()).child(name)))
                                 .child(div().flex_none().text_xs().text_color(Theme::text_placeholder()).child(count.to_string()))
                                 .into_any_element();
                         }
                     };
-                    let path = &self.playlist.entries[ix];
-                    let active = self.tabs.current == Some(ix);
+                    let path = &self.show.read(cx).playlist.entries[ix];
+                    let active = self.show.read(cx).tabs.current == Some(ix);
                     let time_width = time_column;
-                    let playing = active && self.shown.player.as_ref().is_some_and(|p| !p.is_paused());
-                    let summary = self.playlist.summaries.get(path);
+                    let playing = active && self.show.read(cx).shown.player.as_ref().is_some_and(|p| !p.is_paused());
+                    let summary = self.show.read(cx).playlist.summaries.get(path);
                     let video = summary.is_some_and(|s| s.has_video);
-                    let duration = self.entry_duration(path);
+                    let duration = self.show.read(cx).entry_duration(path);
                     let row_icon = if playing {
                         Icon::Play
                     } else if video {
@@ -142,23 +144,23 @@ impl MediaPlayer {
                         .when(active, |el| el.bg(Theme::selected()))
                         .hover(|s| s.bg(Theme::hover()))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                             if e.modifiers().secondary() {
-                                this.open_in_new_tab(ix, window, cx);
+                                this.show.update(cx, |s, cx| s.open_in_new_tab(ix, cx));
                             } else {
-                                this.play_index(ix, window, cx);
+                                this.show.update(cx, |s, cx| s.play_index(ix, cx));
                             }
                         }))
                         .child(icon(row_icon, px(14.), if active { Theme::accent() } else { Theme::text_muted() }))
                         .child(one_line(div().debug_selector(move || format!("entry-title {ix}")).text_sm().text_color(if active { Theme::text() } else { Theme::text_muted() }).child({
-                            let title = gpui::StyledText::new(self.playlist.display_name(path));
+                            let title = gpui::StyledText::new(self.show.read(cx).playlist.display_name(path));
                             #[cfg(test)]
                             self.title_layouts.borrow_mut().insert(ix, title.layout().clone());
                             title
                         })))
                         // Its own dissolve length, from a playlist file. One
                         // width for every length, so they line up.
-                        .when_some(self.playlist.own_dissolve(ix), |el, secs| {
+                        .when_some(self.show.read(cx).playlist.own_dissolve(ix), |el, secs| {
                             el.child(
                                 div()
                                     .debug_selector(move || format!("entry-dissolve {ix}"))
@@ -201,13 +203,13 @@ impl MediaPlayer {
                                 .flex()
                                 .invisible()
                                 .group_hover("track", |s| s.visible())
-                                .child(icon_button(("new-tab", ix), Icon::Plus, false, cx.listener(move |this, _, window, cx| {
+                                .child(icon_button(("new-tab", ix), Icon::Plus, false, cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.open_in_new_tab(ix, window, cx);
+                                    this.show.update(cx, |s, cx| s.open_in_new_tab(ix, cx));
                                 })))
-                                .child(icon_button(("remove", ix), Icon::Close, false, cx.listener(move |this, _, window, cx| {
+                                .child(icon_button(("remove", ix), Icon::Close, false, cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.remove_track(ix, window, cx);
+                                    this.show.update(cx, |s, cx| s.remove_track(ix, cx));
                                 }))),
                         )
                         .into_any_element()
@@ -217,7 +219,7 @@ impl MediaPlayer {
 
         div()
             .relative()
-            .w(px(self.sidebar_width))
+            .w(px(self.show.read(cx).sidebar_width))
             .flex_none()
             .flex()
             .flex_col()
@@ -240,7 +242,7 @@ impl MediaPlayer {
                     }))
                     .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
                         if e.click_count() == 2 {
-                            this.sidebar_width = 240.0;
+                            this.show.update(cx, |s, _| s.sidebar_width = 240.0);
                             cx.notify();
                         }
                     })),

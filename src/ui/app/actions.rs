@@ -119,47 +119,47 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-impl MediaPlayer {
-    pub(super) fn toggle_autoplay(&mut self, _: &ToggleAutoplay, _: &mut Window, cx: &mut Context<Self>) {
+impl Show {
+    pub(super) fn toggle_autoplay(&mut self, cx: &mut Context<Self>) {
         self.autoplay = !self.autoplay;
         cx.notify();
     }
 
-    pub(super) fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         // Closing (or Stop) is the last word: an entry being opened to
         // play does not arrive after it.
         self.opening = None;
         if let Some(a) = self.tabs.active {
-            self.close_tab(a, window, cx);
+            self.close_tab(a, cx);
         }
     }
 
-    pub(super) fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn next_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.tabs.step(1) {
-            self.activate_tab(next, window, cx);
+            self.activate_tab(next, cx);
         }
     }
 
     /// Cmd/Ctrl+1 to 8: tab `n` (1-based), if open.
-    pub(super) fn activate_tab_number(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn activate_tab_number(&mut self, n: usize, cx: &mut Context<Self>) {
         if n >= 1 && n <= self.tabs.open.len() {
-            self.activate_tab(n - 1, window, cx);
+            self.activate_tab(n - 1, cx);
         }
     }
 
-    pub(super) fn activate_last_tab(&mut self, _: &ActivateLastTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn activate_last_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(last) = self.tabs.open.len().checked_sub(1) {
-            self.activate_tab(last, window, cx);
+            self.activate_tab(last, cx);
         }
     }
 
-    pub(super) fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn previous_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(previous) = self.tabs.step(-1) {
-            self.activate_tab(previous, window, cx);
+            self.activate_tab(previous, cx);
         }
     }
 
-    pub(super) fn play_pause(&mut self, _: &PlayPause, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn play_pause(&mut self, cx: &mut Context<Self>) {
         // An entry on its way is what this is about: it comes in paused,
         // or playing, as now asked.
         if let Some(o) = self.opening.as_mut() {
@@ -168,7 +168,7 @@ impl MediaPlayer {
             return;
         }
         // Pausing mid-dissolve settles on the new entry.
-        self.end_dissolve(window);
+        self.end_dissolve();
         match self.shown.player.as_mut() {
             Some(p) if self.shown.ended => {
                 p.seek(0.0);
@@ -179,21 +179,21 @@ impl MediaPlayer {
                 let paused = !p.is_paused();
                 p.set_paused(paused);
             }
-            None if !self.playlist.entries.is_empty() => self.play_index(self.tabs.current.unwrap_or(0), window, cx),
+            None if !self.playlist.entries.is_empty() => self.play_index(self.tabs.current.unwrap_or(0), cx),
             None => {}
         }
         cx.notify();
     }
 
-    pub(super) fn next_track(&mut self, _: &NextTrack, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn next_track(&mut self, cx: &mut Context<Self>) {
         if self.playlist.entries.is_empty() {
             return;
         }
         let next = self.heading_for().map_or(0, |c| (c + 1) % self.playlist.entries.len());
-        self.play_index(next, window, cx);
+        self.play_index(next, cx);
     }
 
-    pub(super) fn previous_track(&mut self, _: &PreviousTrack, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn previous_track(&mut self, cx: &mut Context<Self>) {
         if self.playlist.entries.is_empty() {
             return;
         }
@@ -209,7 +209,7 @@ impl MediaPlayer {
         }
         let len = self.playlist.entries.len();
         let prev = self.heading_for().map_or(0, |c| (c + len - 1) % len);
-        self.play_index(prev, window, cx);
+        self.play_index(prev, cx);
     }
 
     /// The entry that next and previous step from: the one being opened
@@ -219,27 +219,27 @@ impl MediaPlayer {
         self.opening.as_ref().map(|o| o.ix).or(self.tabs.current)
     }
 
-    pub(super) fn seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pos) = self.shown.player.as_ref().map(Player::position) {
+    pub(super) fn seek_forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(pos) = self.shown.player.as_ref().map(|p| p.position()) {
             self.seek_to(pos + SEEK_STEP, cx);
         }
     }
 
-    pub(super) fn seek_backward(&mut self, _: &SeekBackward, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pos) = self.shown.player.as_ref().map(Player::position) {
+    pub(super) fn seek_backward(&mut self, cx: &mut Context<Self>) {
+        if let Some(pos) = self.shown.player.as_ref().map(|p| p.position()) {
             self.seek_to(pos - SEEK_STEP, cx);
         }
     }
 
-    pub(super) fn volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn volume_up(&mut self, cx: &mut Context<Self>) {
         self.set_volume(self.volume + VOLUME_STEP, cx);
     }
 
-    pub(super) fn volume_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn volume_down(&mut self, cx: &mut Context<Self>) {
         self.set_volume(self.volume - VOLUME_STEP, cx);
     }
 
-    pub(super) fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.muted = !self.muted;
         if let Some(p) = &self.shown.player {
             p.set_volume(self.volume, self.muted);
@@ -248,11 +248,35 @@ impl MediaPlayer {
         cx.notify();
     }
 
-    pub(super) fn cycle_repeat(&mut self, _: &CycleRepeat, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
         self.repeat = self.repeat.next();
         cx.notify();
     }
 
+    pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
+        self.info_open = !self.info_open;
+        cx.notify();
+    }
+
+    /// Stop: the file is closed along with its tab.
+    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+        self.close_active_tab(cx);
+    }
+
+    pub(super) fn clear_playlist(&mut self, cx: &mut Context<Self>) {
+        self.close_all_tabs();
+        self.playlist.clear();
+        self.sync_share_name();
+        cx.notify();
+    }
+}
+
+impl MediaPlayer {
     pub(super) fn open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -262,20 +286,10 @@ impl MediaPlayer {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| this.add_paths(&paths, window, cx));
+                let _ = this.update_in(cx, |this, _, cx| this.show.update(cx, |s, cx| s.add_paths(&paths, cx)));
             }
         })
         .detach();
-    }
-
-    pub(super) fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
-        cx.notify();
-    }
-
-    pub(super) fn toggle_info(&mut self, _: &ToggleInfoPanel, _: &mut Window, cx: &mut Context<Self>) {
-        self.info_open = !self.info_open;
-        cx.notify();
     }
 
     /// A click on the video plays or pauses it; a double-click toggles full
@@ -284,13 +298,17 @@ impl MediaPlayer {
     pub(super) fn stage_clicked(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
         match count {
             1 => {
-                self.paused_before_click = self.shown.player.as_ref().map(Player::is_paused);
-                self.play_pause(&PlayPause, window, cx);
+                self.paused_before_click = self.show.read(cx).shown.player.as_ref().map(|p| p.is_paused());
+                self.show.update(cx, |s, cx| s.play_pause(cx));
             }
             2 => {
                 window.toggle_fullscreen();
-                if let (Some(p), Some(paused)) = (self.shown.player.as_mut(), self.paused_before_click.take()) {
-                    p.set_paused(paused);
+                if let Some(paused) = self.paused_before_click.take() {
+                    self.show.update(cx, |s, _| {
+                        if let Some(p) = s.shown.player.as_mut() {
+                            p.set_paused(paused);
+                        }
+                    });
                 }
                 cx.notify();
             }
@@ -300,18 +318,6 @@ impl MediaPlayer {
 
     pub(super) fn toggle_fullscreen(&mut self, _: &ToggleFullscreen, window: &mut Window, _: &mut Context<Self>) {
         window.toggle_fullscreen();
-    }
-
-    /// Stop: the file is closed along with its tab.
-    pub(super) fn stop(&mut self, _: &Stop, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_active_tab(&CloseTab, window, cx);
-    }
-
-    pub(super) fn clear_playlist(&mut self, _: &ClearPlaylist, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_all_tabs(window);
-        self.playlist.clear();
-        self.sync_share_name();
-        cx.notify();
     }
 
     pub(super) fn open_picker(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,20 +337,20 @@ impl MediaPlayer {
         cx.notify();
     }
 
-    pub(super) fn picker_items(&self, window: &Window) -> Vec<PickerItem> {
+    pub(super) fn picker_items(&self, window: &Window, cx: &App) -> Vec<PickerItem> {
         let Some(picker) = &self.picker else { return Vec::new() };
-        picker.items(&self.playlist, |action| window.keystroke_text_for(action))
+        picker.items(&self.show.read(cx).playlist, |action| window.keystroke_text_for(action))
     }
 
     pub(super) fn picker_up(&mut self, _: &PickerUp, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.picker_items(window).len();
+        let len = self.picker_items(window, cx).len();
         if self.picker.as_mut().is_some_and(|p| p.step(-1, len)) {
             cx.notify();
         }
     }
 
     pub(super) fn picker_down(&mut self, _: &PickerDown, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.picker_items(window).len();
+        let len = self.picker_items(window, cx).len();
         if self.picker.as_mut().is_some_and(|p| p.step(1, len)) {
             cx.notify();
         }
@@ -352,13 +358,13 @@ impl MediaPlayer {
 
     pub(super) fn picker_confirm(&mut self, _: &PickerConfirm, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.picker.as_ref().map_or(0, |p| p.selected);
-        let item = self.picker_items(window).into_iter().nth(selected);
+        let item = self.picker_items(window, cx).into_iter().nth(selected);
         self.run_picker_item(item, false, window, cx);
     }
 
     pub(super) fn picker_confirm_in_new_tab(&mut self, _: &PickerConfirmInNewTab, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.picker.as_ref().map_or(0, |p| p.selected);
-        let item = self.picker_items(window).into_iter().nth(selected);
+        let item = self.picker_items(window, cx).into_iter().nth(selected);
         self.run_picker_item(item, true, window, cx);
     }
 
@@ -366,8 +372,8 @@ impl MediaPlayer {
         self.close_picker(window, cx);
         match item.map(|i| i.target) {
             Some(PickerTarget::Action(action)) => window.dispatch_action(action, cx),
-            Some(PickerTarget::Track(ix)) if new_tab => self.open_in_new_tab(ix, window, cx),
-            Some(PickerTarget::Track(ix)) => self.play_index(ix, window, cx),
+            Some(PickerTarget::Track(ix)) if new_tab => self.show.update(cx, |s, cx| s.open_in_new_tab(ix, cx)),
+            Some(PickerTarget::Track(ix)) => self.show.update(cx, |s, cx| s.play_index(ix, cx)),
             None => {}
         }
     }
