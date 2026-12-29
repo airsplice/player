@@ -65,6 +65,14 @@ pub struct AudioState {
     /// the second block it is asked for: a stream can open a second or two
     /// before it plays, and the stand-in plays until then.
     heir: Option<u64>,
+    /// Blocks the stream playing the queue has asked for, and the sound
+    /// they hold in microseconds, played or silence: how the supervisor
+    /// tells a device that keeps time from one that does not.
+    blocks: u64,
+    asked_micros: u64,
+    /// The device was given up on for not keeping time, so a stream
+    /// opened in its place has to keep time before it takes over.
+    wary: bool,
 }
 
 impl AudioState {
@@ -90,6 +98,9 @@ impl AudioState {
             tapped: Vec::new(),
             stream: 0,
             heir: None,
+            blocks: 0,
+            asked_micros: 0,
+            wary: false,
         }
     }
 
@@ -395,7 +406,7 @@ where
         None => None,
     };
     let errors = (state.clone(), health.clone());
-    let mut feed = Feed { state, health, serial, asked: 0, adapter, channels, rate };
+    let mut feed = Feed { state, health, serial, asked: 0, since: None, adapter, channels, rate };
     let stream = device.build_output_stream(
         *config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -430,6 +441,9 @@ struct Feed {
     serial: u64,
     /// Blocks asked for so far.
     asked: u32,
+    /// When the second block was asked for, and the microseconds of sound
+    /// asked for since: what a stream on probation is judged by.
+    since: Option<(Instant, u64)>,
     adapter: Option<Adapter>,
     channels: usize,
     rate: u32,
@@ -459,8 +473,20 @@ impl Feed {
         };
         // A sound server can ask for one block as a stream opens and
         // the next a second or two later, when it starts for real.
+        let micros = (out.len() / self.channels) as u64 * 1_000_000 / self.rate as u64;
         if st.heir == Some(self.serial) && self.asked > 0 {
-            (st.stream, st.heir) = (self.serial, None);
+            // After a device that did not keep time, not until this one
+            // has: it may be the same device, doing the same.
+            let proven = !st.wary || {
+                let (at, asked) = self.since.get_or_insert((Instant::now(), 0));
+                *asked += micros;
+                let over = at.elapsed();
+                over >= PROBATION && *asked as f64 >= over.as_micros() as f64 * PACE_LEAST
+            };
+            if proven {
+                (st.stream, st.heir) = (self.serial, None);
+                (st.blocks, st.asked_micros) = (0, 0);
+            }
         }
         self.asked = self.asked.saturating_add(1);
         if st.stream != self.serial {
@@ -468,6 +494,8 @@ impl Feed {
             return;
         }
         self.health.errored.store(false, Ordering::Relaxed);
+        st.blocks += 1;
+        st.asked_micros += micros;
         match &mut self.adapter {
             Some(adapter) => adapter.play(&mut st, out, latency),
             None => play(&mut st, out, self.channels, self.rate, latency),
@@ -566,6 +594,55 @@ const SILENT: Duration = Duration::from_secs(1);
 /// before another is tried.
 const SLOW_START: Duration = Duration::from_secs(5);
 
+/// A stream that has played steadily and then nothing for `SILENT` has
+/// stalled, error or not; before its third block it has `SLOW_START`, as
+/// a sound server can ask for one block and the next a second or two on.
+const STARTED: u64 = 3;
+/// A stream is judged over this long, and keeps time if it asked for at
+/// least this much of it in sound. A device's own clock is within a
+/// thousandth of real time, so less means blocks are being missed.
+const PACE_WINDOW: Duration = Duration::from_secs(3);
+const PACE_LEAST: f64 = 0.85;
+/// How long a device given up on for not keeping time is left alone
+/// before it is tried again: this at first, doubling to `DISTRUST_MOST`
+/// each time it does so again before `TRUSTED` has passed with it in charge.
+const DISTRUST: Duration = Duration::from_secs(5);
+const DISTRUST_MOST: Duration = Duration::from_secs(60);
+const TRUSTED: Duration = Duration::from_secs(30);
+/// How long a stream opened in place of one that did not keep time has to
+/// keep time itself, playing nothing, before it takes over.
+const PROBATION: Duration = Duration::from_secs(2);
+
+/// Whether a stream asks for sound at the pace of real time. The clock
+/// the picture is timed by moves as the device takes sound, so a device
+/// that takes it late or in bursts, without reporting anything wrong (a
+/// Bluetooth sink with nothing listening, a sound server short of
+/// processor time), slows the clock and makes it jump, and pictures are
+/// skipped. Such a stream is given up on like a lost one.
+#[derive(Default)]
+struct Pace {
+    /// When each look was taken, and the microseconds asked for by then.
+    marks: VecDeque<(Instant, u64)>,
+}
+
+impl Pace {
+    fn clear(&mut self) {
+        self.marks.clear();
+    }
+
+    /// Notes that the stream had asked for `asked` microseconds by `now`.
+    /// False once a whole window is known and too little was asked for in it.
+    fn keeps_time(&mut self, now: Instant, asked: u64) -> bool {
+        self.marks.push_back((now, asked));
+        while self.marks.len() > 1 && now.saturating_duration_since(self.marks[1].0) >= PACE_WINDOW {
+            self.marks.pop_front();
+        }
+        let (then, was) = self.marks[0];
+        let over = now.saturating_duration_since(then);
+        over < PACE_WINDOW || asked.saturating_sub(was) as f64 >= over.as_micros() as f64 * PACE_LEAST
+    }
+}
+
 /// Plays the queue to nothing, at the device's rate, while there is no
 /// device: the clock, the meters and the sound bus all carry on, so the
 /// picture keeps moving and outputs that carry sound still have it.
@@ -607,7 +684,9 @@ impl StandIn {
 /// Watches over an output for as long as it is open. When its device or
 /// sound server goes away (an interface unplugged, a sound server
 /// restarted, a client dropped for being slow), the stream stops asking
-/// for sound, and with it the clock everything is timed by would stop. So
+/// for sound, and with it the clock everything is timed by would stop.
+/// The same goes for a device that stops asking and reports nothing, and
+/// one that asks too slowly to keep time (see [`Pace`]). So
 /// from then on the queue is played to nothing here, in real time, and
 /// once a second the output is opened again: the device asked for if it is
 /// back, else the system's default, at the rate and layout the queue is
@@ -620,6 +699,10 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
     // Every stream and stand-in has its own; the first stream's is 0.
     let mut serials = 0u64;
     let mut last_tick = Instant::now();
+    let mut pace = Pace::default();
+    // How long a device that did not keep time is left alone, and when
+    // the stream now playing took over.
+    let (mut distrust, mut took_over) = (Duration::ZERO, last_tick);
     loop {
         std::thread::park_timeout(if standing.is_some() { STAND_IN_BLOCK } else { STAND_IN_MOST });
         if health.stop.load(Ordering::Relaxed) {
@@ -631,21 +714,53 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
         let awake = now.saturating_duration_since(last_tick) < SILENT / 2;
         last_tick = now;
         let Some(stand_in) = &mut standing else {
-            let (playing, last_fill) = {
+            let (playing, last_fill, blocks, asked) = {
                 let st = held(state);
-                (st.stream, st.last_fill)
+                (st.stream, st.last_fill, st.blocks, st.asked_micros)
             };
-            let silent = || last_fill.is_some_and(|at| now.saturating_duration_since(at) > SILENT);
-            if health.lost.swap(0, Ordering::Relaxed) == playing + 1 || (awake && health.errored.load(Ordering::Relaxed) && silent()) {
-                log::warn!("audio output lost; playing on without it until it can be opened again");
+            let errored = health.errored.load(Ordering::Relaxed);
+            let patience = if errored || blocks >= STARTED { SILENT } else { SLOW_START };
+            let silent = last_fill.is_some_and(|at| now.saturating_duration_since(at) > patience);
+            // Judged only while this thread is itself on time, and once
+            // the stream is past its start.
+            if !awake || blocks < STARTED {
+                pace.clear();
+            }
+            if distrust > Duration::ZERO && now.saturating_duration_since(took_over) >= TRUSTED {
+                distrust = Duration::ZERO;
+                held(state).wary = false;
+            }
+            let slow = awake && blocks >= STARTED && !pace.keeps_time(now, asked);
+            let gone = health.lost.swap(0, Ordering::Relaxed) == playing + 1;
+            if gone || (awake && silent) || slow {
+                // A device that said nothing was wrong is as likely to do
+                // the same again at once, so it is left alone for a while.
+                let unreported = !gone && !errored;
+                if unreported {
+                    distrust = (distrust * 2).clamp(DISTRUST, DISTRUST_MOST);
+                }
+                match (gone || errored, slow) {
+                    (true, _) => log::warn!("audio output lost; playing on without it until it can be opened again"),
+                    (false, true) => log::warn!("audio output is not keeping time; playing on without it, and trying it again in {} s", distrust.as_secs()),
+                    (false, false) => log::warn!("audio output stopped taking sound; playing on without it, and trying it again in {} s", distrust.as_secs()),
+                }
                 serials += 1;
-                held(state).stream = serials;
+                {
+                    let mut st = held(state);
+                    (st.stream, st.blocks, st.asked_micros) = (serials, 0, 0);
+                    st.wary |= unreported;
+                }
                 health.errored.store(false, Ordering::Relaxed);
+                pace.clear();
                 match reopened.take() {
                     Some(stream) => discard(stream),
                     None => health.first_lost.store(true, Ordering::Relaxed),
                 }
-                standing = Some(StandIn::new(serials, now));
+                let mut stand_in = StandIn::new(serials, now);
+                if unreported {
+                    stand_in.next_try = now + distrust;
+                }
+                standing = Some(stand_in);
                 health.standing.store(true, Ordering::Relaxed);
             }
             continue;
@@ -683,19 +798,25 @@ fn supervise(state: &Arc<Mutex<AudioState>>, health: &Arc<Health>, device: Optio
         if st.stream == stand_in.serial {
             stand_in.play(&mut st, now, rate, channels);
             drop(st);
-            // Opened, yet it asks for nothing: try another.
+            // Opened, yet it asks for nothing, or not at the pace asked
+            // of it: try another.
             if stand_in.opened.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) > SLOW_START) {
-                log::warn!("audio output opened again but does not play; trying once more");
+                if distrust > Duration::ZERO {
+                    log::debug!("audio output opened again but does not keep time; trying again in {} s", distrust.as_secs());
+                } else {
+                    log::warn!("audio output opened again but does not play; trying once more");
+                }
                 if let Some((stream, _)) = stand_in.opened.take() {
                     discard(stream);
                 }
-                stand_in.next_try = now + RETRY;
+                stand_in.next_try = now + distrust.max(RETRY);
             }
         } else if let Some((stream, _)) = stand_in.opened.take() {
             // It has taken over.
             drop(st);
             log::warn!("audio output opened again");
             drop(reopened.replace(stream));
+            took_over = now;
             standing = None;
             health.standing.store(false, Ordering::Relaxed);
         }
@@ -1118,7 +1239,7 @@ mod feed_tests {
 
     fn feed(queued: usize) -> Feed {
         let state = Arc::new(Mutex::new(AudioState::new(1.0, false, std::iter::repeat_n(0.5, queued).collect())));
-        Feed { state, health: Arc::default(), serial: 0, asked: 0, adapter: None, channels: 2, rate: 48_000 }
+        Feed { state, health: Arc::default(), serial: 0, asked: 0, since: None, adapter: None, channels: 2, rate: 48_000 }
     }
 
     /// The device's thread does not wait on a lock that stays held: that
@@ -1158,6 +1279,25 @@ mod feed_tests {
 
     /// Playing a block asks for no memory once the output is open: the
     /// queue and the block kept for the sound bus have their room already.
+    /// A stream opened in place of a lost one takes over with its second
+    /// block; after a device that did not keep time, not until it has
+    /// kept time itself.
+    #[test]
+    fn a_stream_opened_after_one_that_did_not_keep_time_is_on_probation() {
+        for (wary, takes_over) in [(false, true), (true, false)] {
+            let mut f = feed(48_000);
+            f.serial = 2;
+            {
+                let mut st = held(&f.state);
+                (st.stream, st.heir, st.wary) = (1, Some(2), wary);
+            }
+            let mut out = [0.0f32; 960];
+            f.block(&mut out, Duration::ZERO);
+            f.block(&mut out, Duration::ZERO);
+            assert_eq!(held(&f.state).stream == 2, takes_over, "wary: {wary}");
+        }
+    }
+
     #[test]
     fn a_block_fits_the_room_made_when_the_output_opened() {
         let feed = feed(0);
@@ -1222,6 +1362,39 @@ mod lost_output_tests {
         let before = st.consumed_frames;
         stand_in.play(&mut st, t0 + Duration::from_secs(10), 44_100, 2);
         assert_eq!(st.consumed_frames - before, 4_410, "at most a tenth of a second at once");
+    }
+
+    /// What a supervisor's looks, a tenth of a second apart, make of a
+    /// stream that asks for `per_look` microseconds of sound between them.
+    fn kept(per_look: impl Fn(u64) -> u64, looks: u64) -> bool {
+        let (t0, mut pace, mut asked) = (Instant::now(), Pace::default(), 0);
+        (1..=looks).all(|look| {
+            asked += per_look(look);
+            pace.keeps_time(t0 + Duration::from_millis(100 * look), asked)
+        })
+    }
+
+    /// A device on its own clock, blocks landing unevenly, keeps time.
+    #[test]
+    fn a_steady_device_keeps_time() {
+        assert!(kept(|_| 100_000, 600));
+        assert!(kept(|look| if look % 2 == 0 { 200_000 } else { 0 }, 600), "blocks twice as long as a look");
+        assert!(kept(|_| 99_000, 600), "a clock a hundredth slow");
+    }
+
+    /// One that takes sound in bursts, two thirds of real time in all,
+    /// does not, and is found out within a window or so.
+    #[test]
+    fn a_device_that_takes_sound_too_slowly_does_not_keep_time() {
+        assert!(!kept(|look| if look % 3 == 0 { 0 } else { 100_000 }, 45));
+        assert!(kept(|look| if look % 3 == 0 { 0 } else { 100_000 }, 29), "not judged before a whole window is known");
+    }
+
+    /// A short gap, such as one late block, is not held against a device
+    /// that otherwise keeps time.
+    #[test]
+    fn one_late_block_is_forgiven() {
+        assert!(kept(|look| if (100..103).contains(&look) { 0 } else { 100_000 }, 600));
     }
 
     /// The pause and the wait for a first picture hold the stand-in's
