@@ -164,8 +164,8 @@ where
 }
 
 /// Whether the GPU converts 4:2:0 pictures as it draws them (GPUI's
-/// renderer on Linux), so decoders hand over NV12 rather than BGRA.
-pub const GPU_YUV: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+/// renderer on Linux and Windows), so decoders hand over NV12 rather than BGRA.
+pub const GPU_YUV: bool = cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "windows"));
 
 /// The picture to show for `p` at `scale`: NV12 for the GPU to convert
 /// and scale when it can (4:2:0, always at full size: the GPU shrinks it
