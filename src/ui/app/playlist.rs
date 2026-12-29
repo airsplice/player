@@ -58,12 +58,12 @@ pub(super) struct Gathered {
 /// adds what it found.
 pub(super) fn gather(paths: &[PathBuf]) -> Gathered {
     let playlist_file::Expanded { items, problems, name } = playlist_file::expand(paths);
-    let file = paths.iter().rev().find(|p| airsplice_file::is_airsplice_file(p) && p.is_file()).map(|file| std::fs::canonicalize(file).ok());
+    let file = paths.iter().rev().find(|p| airsplice_file::is_airsplice_file(p) && p.is_file()).map(|file| airsplice_file::canonical(file).ok());
     let items = items
         .into_iter()
         .map(|(p, dissolve)| {
             // Absolute paths, so the saved session works from any directory.
-            let path = std::fs::canonicalize(&p).or_else(|_| std::path::absolute(&p)).unwrap_or(p);
+            let path = airsplice_file::canonical(&p).or_else(|_| std::path::absolute(&p)).unwrap_or(p);
             let listing = path.is_dir().then(|| folders::list(&path));
             (path, dissolve, listing)
         })
