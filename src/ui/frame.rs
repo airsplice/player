@@ -1,4 +1,4 @@
-//! A picture the windows draw: an image GPUI uploads as BGRA, or, on Linux,
+//! A picture the windows draw: an image GPUI uploads as BGRA, or, on Linux and Windows,
 //! video the GPU converts from YUV as it draws (see vendor/gpui/PATCHED.md in
 //! airsplice-common), which spares the CPU the conversion and uploads 12
 //! bits a pixel, not 32.
@@ -14,22 +14,23 @@ use crate::output::Pixels;
 #[derive(Clone)]
 pub enum Frame {
     Image(Arc<RenderImage>),
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     Yuv(Arc<Yuv>),
 }
 
 /// 4:2:0 video for the GPU, and its BGRA once something on the CPU needs
 /// it (sharing with other apps).
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub struct Yuv {
     image: Arc<gpui::YuvImage>,
     bgra: std::sync::OnceLock<Vec<u8>>,
     /// A hardware decoder's picture copied out as NV12, once something
     /// sends it as planes; `None` inside if it could not be read.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     nv12: std::sync::OnceLock<Option<(crate::media::video::yuv::Plane, crate::media::video::yuv::Plane)>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl Yuv {
     fn new(image: gpui::YuvImage) -> Arc<Yuv> {
         Arc::new(Yuv {
@@ -41,10 +42,10 @@ impl Yuv {
 }
 
 /// The player's upscaling, as GPUI's renderer asks for it.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 struct UpscaleLink(Arc<crate::media::upscale::DrawUpscale>);
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl gpui::Upscale for UpscaleLink {
     fn budget(&self) -> Option<std::time::Duration> {
         self.0.budget()
@@ -63,9 +64,9 @@ impl gpui::Upscale for UpscaleLink {
 impl Frame {
     /// A decoded picture, `width` x `height`; `upscale`, the player's, for
     /// pictures upscaled where they are drawn.
-    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(unused_variables))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd", target_os = "windows")), allow(unused_variables))]
     pub fn new(width: u32, height: u32, picture: Picture, upscale: Option<Arc<crate::media::upscale::DrawUpscale>>) -> Self {
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
         let link = |image: gpui::YuvImage| match &upscale {
             Some(u) => image.with_upscale(Arc::new(UpscaleLink(u.clone()))),
             None => image,
@@ -73,7 +74,7 @@ impl Frame {
         let _t = crate::media::timing::IMAGE.time();
         match picture {
             Picture::Bgra(bgra) => Frame::Image(image(width, height, bgra)),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Picture::Nv12 { y, cb_cr } => {
                 let matrix = crate::media::video::yuv::gpu_matrix(height as usize);
                 Frame::Yuv(Yuv::new(link(gpui::YuvImage::new(width, height, y, cb_cr, matrix))))
@@ -81,7 +82,7 @@ impl Frame {
             // Already GPUI's picture, made by the decoder that lent it.
             #[cfg(target_os = "linux")]
             Picture::Lent(image) => Frame::Yuv(Yuv::new(link(image))),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "windows")))]
             nv12 @ Picture::Nv12 { .. } => Frame::Image(image(width, height, nv12.into_bgra(width, height))),
         }
     }
@@ -90,7 +91,7 @@ impl Frame {
     pub fn is_drawn_yuv(&self) -> bool {
         match self {
             Frame::Image(_) => false,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Frame::Yuv(_) => true,
         }
     }
@@ -98,7 +99,7 @@ impl Frame {
     pub fn size(&self) -> Size<DevicePixels> {
         match self {
             Frame::Image(image) => image.size(0),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Frame::Yuv(yuv) => gpui::size(DevicePixels(yuv.image.width() as i32), DevicePixels(yuv.image.height() as i32)),
         }
     }
@@ -112,7 +113,7 @@ impl Frame {
     pub fn id(&self) -> usize {
         match self {
             Frame::Image(image) => Arc::as_ptr(image) as usize,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Frame::Yuv(yuv) => Arc::as_ptr(yuv) as usize,
         }
     }
@@ -121,7 +122,7 @@ impl Frame {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Frame::Image(image) => image.as_bytes(0),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Frame::Yuv(yuv) => Some(yuv.bgra()),
         }
     }
@@ -130,7 +131,7 @@ impl Frame {
     pub fn pixels(&self) -> Arc<dyn Pixels> {
         match self {
             Frame::Image(image) => image.clone(),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Frame::Yuv(yuv) => yuv.clone(),
         }
     }
@@ -139,7 +140,7 @@ impl Frame {
     pub fn element(&self) -> AnyElement {
         match self {
             Frame::Image(image) => img(image.clone()).absolute().inset_0().size_full().object_fit(ObjectFit::Contain).into_any_element(),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Frame::Yuv(yuv) => gpui::surface(yuv.image.clone()).absolute().inset_0().size_full().object_fit(ObjectFit::Contain).into_any_element(),
         }
     }
@@ -151,7 +152,7 @@ impl Frame {
             Frame::Image(image) => {
                 let _ = window.drop_image(image);
             }
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             Frame::Yuv(_) => {}
         }
     }
@@ -170,7 +171,7 @@ pub fn image(width: u32, height: u32, bgra: Vec<u8>) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl Yuv {
     fn bgra(&self) -> &[u8] {
         let image = &self.image;
@@ -178,13 +179,15 @@ impl Yuv {
             let (w, h) = (image.width() as usize, image.height() as usize);
             match image.planes() {
                 gpui::YuvPlanes::Nv12 { y, cb_cr } => crate::media::video::yuv::nv12_to_bgra((**y).as_ref(), (**cb_cr).as_ref(), w, h),
+                // The Raspberry Pi HEVC decoder's own buffers.
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 gpui::YuvPlanes::Col128 { .. } => crate::media::video::lent_bgra(image),
             }
         })
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl Pixels for Yuv {
     fn size(&self) -> (u32, u32) {
         (self.image.width(), self.image.height())
@@ -203,6 +206,8 @@ impl Pixels for Yuv {
         }
         match self.image.planes() {
             gpui::YuvPlanes::Nv12 { y, cb_cr } => Some(Planes { y: (**y).as_ref(), chroma: Chroma::Pairs((**cb_cr).as_ref()) }),
+            // The Raspberry Pi HEVC decoder's own buffers.
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             gpui::YuvPlanes::Col128 { .. } => {
                 let copied = self.nv12.get_or_init(|| crate::media::video::lent_nv12(&self.image));
                 copied.as_ref().map(|(y, cb_cr)| Planes { y, chroma: Chroma::Pairs(cb_cr) })
@@ -211,7 +216,7 @@ impl Pixels for Yuv {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd", target_os = "windows")))]
 mod tests {
     use super::*;
     use crate::media::video::yuv::Plane;

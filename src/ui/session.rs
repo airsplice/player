@@ -234,7 +234,7 @@ impl SessionStore {
     /// `<config dir>/airsplice-player/session.json` (e.g. `~/Library/Application
     /// Support` on macOS, `~/.config` on Linux, `%APPDATA%` on Windows).
     pub fn default_location() -> Option<Self> {
-        Some(Self::in_config_dir(&dirs::config_dir()?))
+        Some(Self::in_config_dir(&airsplice_file::store::config_dir(dirs::config_dir())?))
     }
 
     /// The session file under `config`. A session saved under the player's

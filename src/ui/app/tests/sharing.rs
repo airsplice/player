@@ -159,7 +159,7 @@ fn hd_video_reaches_an_output_in_its_colours_at_any_canvas_size(cx: &mut gpui::T
         for (got, want) in bgr.iter().zip([192u8, 96, 32]) {
             assert!(got.abs_diff(want) <= 6, "{bgr:?} at {size:?}");
         }
-        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        if cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "windows")) {
             assert!(luma.is_some_and(|y| y.abs_diff(93) <= 2), "planes with luma 93 at {size:?}, not {luma:?}");
         }
     };

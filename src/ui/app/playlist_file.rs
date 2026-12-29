@@ -206,7 +206,7 @@ impl SaveJob {
         let folder = path.parent().ok_or_else(|| format!("{name} has no folder"))?;
         // Playlist paths are canonical; so is the folder they are made
         // relative to.
-        let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let folder = airsplice_file::canonical(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let path = folder.join(path.file_name().ok_or_else(|| format!("{name} has no name"))?);
         // Over an existing file, what other tools wrote in it stays. One
         // that cannot be read is left alone rather than lose its contents.
@@ -226,7 +226,7 @@ impl SaveJob {
             .filter(|e| !e.other.is_empty())
             .map(|e| {
                 let file = e.resolve(&folder);
-                (std::fs::canonicalize(&file).unwrap_or(file), e.other)
+                (airsplice_file::canonical(&file).unwrap_or(file), e.other)
             })
             .collect();
         let entries = self
